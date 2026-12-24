@@ -1,0 +1,748 @@
+/* swarmboard minimal UI (vanilla JS, no build step) */
+(function () {
+  'use strict';
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  const state = {
+    token: localStorage.getItem('swarmboard_token') || '',
+    actor: null,
+    boards: [],
+    stats: null,
+    view: { type: 'board', boardId: null },
+    currentBoard: null,
+    currentCards: [],
+    cardDetail: null,
+    claimTokens: JSON.parse(localStorage.getItem('swarmboard_claim_tokens') || '{}'),
+  };
+
+  // ------------------------------------------------------------------ utils
+  function esc(value) {
+    return String(value == null ? '' : value).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[c]));
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '—';
+    try { return new Date(ts * 1000).toLocaleString(); } catch (e) { return String(ts); }
+  }
+
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB';
+    return (n / (1024 * 1024)).toFixed(1) + ' MiB';
+  }
+
+  let toastTimer = null;
+  function toast(message, isError) {
+    const el = $('#toast');
+    el.textContent = message;
+    el.className = 'toast' + (isError ? ' error' : '');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.className = 'toast hidden'; }, 3500);
+  }
+
+  async function api(path, opts) {
+    opts = opts || {};
+    const headers = Object.assign({}, opts.headers || {});
+    if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    let body = opts.body;
+    if (opts.json !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(opts.json);
+    }
+    const res = await fetch(path, { method: opts.method || 'GET', headers, body });
+    const ct = res.headers.get('content-type') || '';
+    let data = null;
+    if (ct.indexOf('application/json') !== -1) data = await res.json();
+    else data = await res.text();
+    if (!res.ok) {
+      const msg = (data && data.error && data.error.message) || res.statusText || ('HTTP ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  function saveClaimTokens() {
+    localStorage.setItem('swarmboard_claim_tokens', JSON.stringify(state.claimTokens));
+  }
+
+  function updateActorBadge() {
+    $('#actor-badge').textContent = state.actor ? (state.actor.handle + ' (' + state.actor.kind + ')') : 'not signed in';
+  }
+
+  // ------------------------------------------------------------- modal/toast
+  function openModal(html) {
+    const root = $('#modal-root');
+    root.innerHTML = '<div class="modal-backdrop"><div class="modal">' + html + '</div></div>';
+    const backdrop = $('.modal-backdrop', root);
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeModal(); });
+    return $('.modal', root);
+  }
+
+  function closeModal() { $('#modal-root').innerHTML = ''; }
+
+  function openTokenModal() {
+    openModal(
+      '<h2>Bearer token</h2>' +
+      '<p class="small muted">Paste an actor token created with <span class="mono">python -m swarmboard actor create ...</span>. It is stored in this browser\'s localStorage.</p>' +
+      '<form id="token-form">' +
+      '<div class="field"><label>Token</label><input id="token-input" type="password" autocomplete="off" value="' + esc(state.token) + '"></div>' +
+      '<div class="modal-actions"><button type="button" id="token-cancel">Cancel</button><button class="primary" type="submit">Save</button></div>' +
+      '</form>'
+    );
+    $('#token-cancel').onclick = closeModal;
+    $('#token-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const val = $('#token-input').value.trim();
+      if (!val) return;
+      state.token = val;
+      localStorage.setItem('swarmboard_token', val);
+      closeModal();
+      await boot();
+    };
+  }
+
+  function openNewCardModal(boardId, status) {
+    const board = state.currentBoard;
+    const columns = board && board.columns ? board.columns : ['Backlog', 'Ready', 'In Progress', 'Review', 'Blocked', 'Done', 'Cancelled'];
+    openModal(
+      '<h2>New card</h2>' +
+      '<form id="new-card-form">' +
+      '<div class="field"><label>Title</label><input id="nc-title" required></div>' +
+      '<div class="field"><label>Description (Markdown)</label><textarea id="nc-desc" rows="6"></textarea></div>' +
+      '<div class="field"><label>Status</label><select id="nc-status">' + columns.map((c) => '<option' + (c === status ? ' selected' : '') + '>' + esc(c) + '</option>').join('') + '</select></div>' +
+      '<div class="field"><label>Priority</label><input id="nc-priority" type="number" value="0"></div>' +
+      '<div class="field"><label>Labels (comma separated)</label><input id="nc-labels"></div>' +
+      '<div class="modal-actions"><button type="button" id="nc-cancel">Cancel</button><button class="primary" type="submit">Create</button></div>' +
+      '</form>'
+    );
+    $('#nc-cancel').onclick = closeModal;
+    $('#new-card-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const payload = {
+        title: $('#nc-title').value.trim(),
+        description: $('#nc-desc').value,
+        status: $('#nc-status').value,
+        priority: parseInt($('#nc-priority').value || '0', 10) || 0,
+        labels: $('#nc-labels').value.split(',').map((s) => s.trim()).filter(Boolean),
+      };
+      try {
+        const card = await api('/api/boards/' + boardId + '/cards', { method: 'POST', json: payload });
+        closeModal();
+        toast('Created card #' + card.id);
+        await renderBoard(boardId);
+        refreshStats();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  }
+
+  // --------------------------------------------------------------- sidebar
+  function boardDepth(board) {
+    let depth = 0;
+    let parent = board.parent_board_id;
+    const seen = new Set();
+    while (parent && !seen.has(parent)) {
+      seen.add(parent);
+      const pb = state.boards.find((b) => b.id === parent);
+      if (!pb) break;
+      depth += 1;
+      parent = pb.parent_board_id;
+    }
+    return depth;
+  }
+
+  function renderBoardList() {
+    const el = $('#board-list');
+    if (!state.boards.length) {
+      el.innerHTML = '<div class="muted small">No boards yet.</div>';
+      return;
+    }
+    el.innerHTML = state.boards.map((b) => {
+      const active = state.view.type === 'board' && state.view.boardId === b.id;
+      const depth = boardDepth(b);
+      return '<button class="board-btn' + (active ? ' active' : '') + '" data-board-id="' + b.id + '" style="padding-left:' + (8 + depth * 14) + 'px">' +
+        '<span>' + esc(b.name) + '</span><span class="count-pill">' + (b.card_count || 0) + '</span></button>';
+    }).join('');
+  }
+
+  function renderSidebarStats(stats) {
+    const el = $('#sidebar-stats');
+    if (!stats) { el.innerHTML = ''; return; }
+    const tokens = stats.tokens || {};
+    el.innerHTML =
+      '<div class="sidebar-title">System</div>' +
+      '<div class="sidebar-stat"><span>Ready queue</span><b>' + stats.ready_queue + '</b></div>' +
+      '<div class="sidebar-stat"><span>Active claims</span><b>' + stats.active_claims + '</b></div>' +
+      '<div class="sidebar-stat"><span>Running attempts</span><b>' + stats.active_attempts + '</b></div>' +
+      '<div class="sidebar-stat"><span>Cards</span><b>' + stats.cards_total + '</b></div>' +
+      '<div class="sidebar-stat"><span>Tokens (p/c)</span><b>' + (tokens.prompt || 0) + '/' + (tokens.completion || 0) + '</b></div>';
+  }
+
+  async function refreshStats() {
+    try {
+      state.stats = await api('/api/stats');
+      renderSidebarStats(state.stats);
+    } catch (e) { /* ignore */ }
+  }
+
+  async function loadBoards() {
+    const data = await api('/api/boards');
+    state.boards = data.boards || [];
+    renderBoardList();
+  }
+
+  // ------------------------------------------------------------- board view
+  function cardHtml(c) {
+    const labels = (c.labels || []).filter((l) => l.indexOf('seed:') !== 0);
+    const badges = [];
+    if (c.priority) badges.push('<span class="badge priority">P' + c.priority + '</span>');
+    if (c.is_blocked) badges.push('<span class="badge blocked">blocked</span>');
+    if (c.owner) badges.push('<span class="badge owner">' + esc(c.owner.handle) + (c.lease_active ? '' : ' (expired)') + '</span>');
+    if (c.child_count) badges.push('<span class="badge">' + c.child_count + ' child' + (c.child_count === 1 ? '' : 'ren') + '</span>');
+    if (c.outcome) badges.push('<span class="badge">' + esc(c.outcome) + '</span>');
+    return '<div class="card" draggable="true" data-card-id="' + c.id + '">' +
+      '<div class="card-title">' + esc(c.title) + '</div>' +
+      (labels.length ? '<div class="card-meta">' + labels.map((l) => '<span class="badge">' + esc(l) + '</span>').join('') + '</div>' : '') +
+      (badges.length ? '<div class="card-meta">' + badges.join('') + '</div>' : '') +
+      '</div>';
+  }
+
+  async function renderBoard(boardId) {
+    const content = $('#content');
+    content.innerHTML = '<div class="muted">Loading board…</div>';
+    let board, cardsRes;
+    try {
+      const results = await Promise.all([
+        api('/api/boards/' + boardId),
+        api('/api/boards/' + boardId + '/cards?limit=1000'),
+      ]);
+      board = results[0];
+      cardsRes = results[1];
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+      return;
+    }
+    state.currentBoard = board;
+    state.currentCards = cardsRes.cards || [];
+    const byStatus = {};
+    board.columns.forEach((c) => { byStatus[c] = []; });
+    state.currentCards.forEach((c) => {
+      if (!byStatus[c.status]) byStatus[c.status] = [];
+      byStatus[c.status].push(c);
+    });
+    const subBoards = (board.child_boards || []).length
+      ? '<div class="small" style="margin-top:6px">Sub-boards: ' + board.child_boards.map((b) => '<button class="ghost small" data-subboard="' + b.id + '">' + esc(b.name) + '</button>').join(' ') + '</div>'
+      : '';
+    content.innerHTML =
+      '<div class="view-header">' +
+        '<div><h1>' + esc(board.name) + '</h1><div class="sub">' + esc(board.description || '') + '</div>' + subBoards + '</div>' +
+        '<div class="spacer"></div>' +
+        '<button class="primary" id="new-card-top">New card</button>' +
+      '</div>' +
+      '<div class="board-columns">' +
+        board.columns.map((col) => {
+          const list = byStatus[col] || [];
+          return '<div class="column" data-status="' + esc(col) + '">' +
+            '<div class="column-header"><span>' + esc(col) + '</span><span class="count-pill">' + list.length + '</span></div>' +
+            '<div class="column-cards">' + list.map(cardHtml).join('') + '</div>' +
+            '<button class="add-card-btn" data-add-status="' + esc(col) + '">+ Add card</button>' +
+            '</div>';
+        }).join('') +
+      '</div>';
+
+    $$('.card', content).forEach((cardEl) => {
+      cardEl.addEventListener('dragstart', (e) => {
+        e.dataTransfer.setData('text/plain', cardEl.dataset.cardId);
+        e.dataTransfer.effectAllowed = 'move';
+        cardEl.classList.add('dragging');
+      });
+      cardEl.addEventListener('dragend', () => cardEl.classList.remove('dragging'));
+    });
+    $$('.column', content).forEach((colEl) => {
+      colEl.addEventListener('dragover', (e) => { e.preventDefault(); colEl.classList.add('drag-over'); });
+      colEl.addEventListener('dragleave', () => colEl.classList.remove('drag-over'));
+      colEl.addEventListener('drop', async (e) => {
+        e.preventDefault();
+        colEl.classList.remove('drag-over');
+        const cardId = e.dataTransfer.getData('text/plain');
+        if (!cardId) return;
+        const card = state.currentCards.find((c) => String(c.id) === String(cardId));
+        if (!card || card.status === colEl.dataset.status) return;
+        await moveCard(cardId, colEl.dataset.status);
+      });
+    });
+  }
+
+  async function moveCard(cardId, status) {
+    try {
+      await api('/api/cards/' + cardId, { method: 'PATCH', json: { status } });
+      toast('Moved card #' + cardId + ' to ' + status);
+      await renderBoard(state.view.boardId);
+      refreshStats();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  // -------------------------------------------------------------- card view
+  function eventsHtml(events) {
+    if (!events || !events.length) return '<div class="muted small">No events yet.</div>';
+    return events.slice().reverse().map((ev) =>
+      '<div class="event-row">' +
+        '<span class="event-time">' + esc(fmtTime(ev.created_at)) + '</span>' +
+        '<span class="event-type">' + esc(ev.type) + '</span>' +
+        '<span class="muted small">' + esc(ev.actor ? ev.actor.handle : 'system') + '</span>' +
+        '<span class="event-payload">' + esc(JSON.stringify(ev.payload)) + '</span>' +
+      '</div>'
+    ).join('');
+  }
+
+  function attemptsHtml(card) {
+    if (!card.attempts || !card.attempts.length) return '<div class="muted small">No attempts yet.</div>';
+    return card.attempts.map((a) => {
+      const transcript = (card.artifacts || []).find((ar) => ar.attempt_id === a.id && ar.kind === 'transcript');
+      const duration = a.ended_at ? Math.round(a.ended_at - a.started_at) + 's' : 'running';
+      return '<div class="attempt">' +
+        '<div class="attempt-head">' +
+          '<b>#' + a.id + '</b>' +
+          '<span class="badge">' + esc(a.status) + '</span>' +
+          '<span class="muted small">' + esc(a.runner || 'runner') + (a.model ? ' · ' + esc(a.model) : '') + ' · ' + duration + '</span>' +
+          '<span class="badge">' + a.prompt_tokens + '+' + a.completion_tokens + ' tok</span>' +
+          (a.cost_usd ? '<span class="badge">$' + Number(a.cost_usd).toFixed(4) + '</span>' : '') +
+          (transcript ? '<button class="ghost small" data-download-artifact="' + transcript.id + '" data-filename="' + esc(transcript.filename) + '">transcript</button>' : '') +
+        '</div>' +
+        (a.summary ? '<div class="attempt-summary">' + esc(a.summary) + '</div>' : '') +
+        '</div>';
+    }).join('');
+  }
+
+  function artifactsHtml(card) {
+    if (!card.artifacts || !card.artifacts.length) return '<div class="muted small">No artifacts yet.</div>';
+    return card.artifacts.map((ar) =>
+      '<div class="list-row">' +
+        '<div class="grow">' +
+          '<div><b>' + esc(ar.filename) + '</b> <span class="badge">' + esc(ar.kind) + '</span> <span class="muted small">' + fmtBytes(ar.size_bytes) + '</span></div>' +
+          '<div class="mono muted">sha256 ' + esc((ar.sha256 || '').slice(0, 24)) + '…' + (ar.attempt_id ? ' · attempt #' + ar.attempt_id : '') + '</div>' +
+        '</div>' +
+        '<button class="ghost small" data-download-artifact="' + ar.id + '" data-filename="' + esc(ar.filename) + '">download</button>' +
+      '</div>'
+    ).join('');
+  }
+
+  function linksHtml(card) {
+    const out = (card.links.outgoing || []).map((l) =>
+      '<div class="small" style="margin-bottom:4px"><span class="badge kind">' + esc(l.kind) + '</span> → ' +
+      '<button class="ghost small" data-open-card="' + l.card_id + '">#' + l.card_id + ' ' + esc(l.title) + '</button> ' +
+      '<span class="muted">(' + esc(l.status) + ')</span></div>'
+    ).join('');
+    const inc = (card.links.incoming || []).map((l) =>
+      '<div class="small" style="margin-bottom:4px">' +
+      '<button class="ghost small" data-open-card="' + l.card_id + '">#' + l.card_id + ' ' + esc(l.title) + '</button> ' +
+      '<span class="badge kind">' + esc(l.kind) + '</span> → this</div>'
+    ).join('');
+    return (out || inc) ? (out + inc) : '<div class="muted small">No links.</div>';
+  }
+
+  function commentsHtml(comments) {
+    if (!comments || !comments.length) return '<div class="muted small">No comments yet.</div>';
+    return comments.map((c) =>
+      '<div class="comment' + (c.reply_to ? ' reply' : '') + '">' +
+        '<div class="comment-head"><span class="comment-author">' + esc(c.author && c.author.handle ? c.author.handle : 'unknown') + '</span>' +
+        '<span class="muted small">' + esc(fmtTime(c.created_at)) + (c.reply_to ? ' · reply to #' + c.reply_to : '') + '</span></div>' +
+        '<div class="comment-body">' + esc(c.body) + '</div>' +
+      '</div>'
+    ).join('');
+  }
+
+  async function openCard(cardId) {
+    state.view = { type: 'card', cardId: Number(cardId) };
+    renderBoardList();
+    await renderCard(Number(cardId));
+  }
+
+  async function renderCard(cardId) {
+    const content = $('#content');
+    content.innerHTML = '<div class="muted">Loading card…</div>';
+    let card;
+    try {
+      card = await api('/api/cards/' + cardId);
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+      return;
+    }
+    state.cardDetail = card;
+    const hasToken = !!state.claimTokens[card.id];
+    const isOwner = card.owner && state.actor && card.owner.id === state.actor.id;
+    content.innerHTML =
+      '<div class="view-header">' +
+        '<button id="back-btn">← Board</button>' +
+        '<div><h1>' + esc(card.title) + ' <span class="muted small">#' + card.id + '</span></h1>' +
+        '<div class="sub">' + esc(card.board.name) + ' · ' + esc(card.status) +
+        ' · owner: ' + (card.owner ? esc(card.owner.handle) + (card.lease_active ? ' (lease active)' : ' (lease expired)') : 'none') + '</div></div>' +
+        '<div class="spacer"></div>' +
+        '<button id="refresh-card">Refresh</button>' +
+        '<button id="claim-btn" class="primary">' + (isOwner ? 'Re-claim' : 'Claim') + '</button>' +
+        (hasToken ? '<button id="heartbeat-btn">Heartbeat</button><button id="release-btn" class="danger">Release</button>' : '') +
+      '</div>' +
+      '<div class="grid-2">' +
+        '<div>' +
+          '<div class="panel">' +
+            '<div class="toolbar">' +
+              '<label class="small muted" for="status-select">Status</label>' +
+              '<select id="status-select">' + card.board.columns.map((col) => '<option' + (col === card.status ? ' selected' : '') + '>' + esc(col) + '</option>').join('') + '</select>' +
+              '<span class="badge priority">P' + card.priority + '</span>' +
+              (card.outcome ? '<span class="badge">' + esc(card.outcome) + '</span>' : '') +
+              (card.is_blocked ? '<span class="badge blocked">blocked</span>' : '') +
+              (card.is_ready ? '<span class="badge verified">ready</span>' : '') +
+              (card.labels || []).filter((l) => l.indexOf('seed:') !== 0).map((l) => '<span class="badge">' + esc(l) + '</span>').join('') +
+            '</div>' +
+            '<div class="pre" style="margin-top:10px">' + esc(card.description || '(no description)') + '</div>' +
+            (card.result_summary ? '<h3>Result summary</h3><div class="pre">' + esc(card.result_summary) + '</div>' : '') +
+          '</div>' +
+          '<div class="panel">' +
+            '<h2>Comments (' + card.comments.length + ')</h2>' +
+            '<div id="comments">' + commentsHtml(card.comments) + '</div>' +
+            '<form id="comment-form" style="margin-top:10px">' +
+              '<textarea id="comment-body" rows="3" placeholder="Add a comment..."></textarea>' +
+              '<div class="modal-actions" style="justify-content:flex-start"><button class="primary" type="submit">Comment</button></div>' +
+            '</form>' +
+          '</div>' +
+          '<div class="panel"><h2>Attempts (' + card.attempts.length + ')</h2>' + attemptsHtml(card) + '</div>' +
+          '<div class="panel"><h2>Artifacts (' + card.artifacts.length + ')</h2>' + artifactsHtml(card) + '</div>' +
+        '</div>' +
+        '<div>' +
+          '<div class="panel"><h2>Details</h2>' +
+            '<dl class="kv">' +
+              '<dt>Board</dt><dd>' + esc(card.board.name) + '</dd>' +
+              '<dt>Parent</dt><dd>' + (card.parent_card ? '<button class="ghost small" data-open-card="' + card.parent_card.id + '">#' + card.parent_card.id + ' ' + esc(card.parent_card.title) + '</button>' : '—') + '</dd>' +
+              '<dt>Owner</dt><dd>' + (card.owner ? esc(card.owner.handle) : '—') + '</dd>' +
+              '<dt>Lease</dt><dd>' + (card.lease_expires_at ? esc(fmtTime(card.lease_expires_at)) + (card.lease_active ? ' (active)' : ' (expired)') : '—') + '</dd>' +
+              '<dt>Claim version</dt><dd>' + card.claim_version + '</dd>' +
+              '<dt>Created</dt><dd>' + esc(fmtTime(card.created_at)) + '</dd>' +
+              '<dt>Updated</dt><dd>' + esc(fmtTime(card.updated_at)) + '</dd>' +
+            '</dl>' +
+          '</div>' +
+          '<div class="panel"><h2>Children (' + card.children.length + ')</h2>' +
+            (card.children.length
+              ? card.children.map((ch) => '<div class="list-row clickable" data-open-card="' + ch.id + '"><div class="grow"><b>#' + ch.id + '</b> ' + esc(ch.title) + '</div><span class="badge">' + esc(ch.status) + '</span></div>').join('')
+              : '<div class="muted small">No child cards.</div>') +
+          '</div>' +
+          '<div class="panel"><h2>Links</h2>' + linksHtml(card) +
+            '<form id="link-form" style="margin-top:10px"><div class="toolbar">' +
+              '<input id="link-to" type="number" min="1" placeholder="card id" style="width:90px">' +
+              '<select id="link-kind">' + ['needs', 'blocked_by', 'blocks', 'related', 'duplicate_of', 'review_of', 'parent_of'].map((k) => '<option>' + k + '</option>').join('') + '</select>' +
+              '<button type="submit">Add link</button>' +
+            '</div></form>' +
+          '</div>' +
+          '<div class="panel"><h2>Timeline (' + card.events.length + ')</h2><div class="timeline">' + eventsHtml(card.events) + '</div></div>' +
+        '</div>' +
+      '</div>';
+
+    $('#status-select').onchange = async (e) => {
+      try {
+        await api('/api/cards/' + card.id, { method: 'PATCH', json: { status: e.target.value } });
+        toast('Status changed to ' + e.target.value);
+        await renderCard(card.id);
+        refreshStats();
+      } catch (err) { toast(err.message, true); e.target.value = card.status; }
+    };
+    $('#comment-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const body = $('#comment-body').value.trim();
+      if (!body) return;
+      try {
+        await api('/api/cards/' + card.id + '/comment', { method: 'POST', json: { body } });
+        await renderCard(card.id);
+        refreshStats();
+      } catch (err) { toast(err.message, true); }
+    };
+    $('#link-form').onsubmit = async (e) => {
+      e.preventDefault();
+      const toId = parseInt($('#link-to').value || '0', 10);
+      if (!toId) { toast('Enter a target card id', true); return; }
+      try {
+        await api('/api/cards/' + card.id + '/link', { method: 'POST', json: { to_card_id: toId, kind: $('#link-kind').value } });
+        toast('Link added');
+        await renderCard(card.id);
+      } catch (err) { toast(err.message, true); }
+    };
+  }
+
+  async function claimCard(cardId) {
+    try {
+      const res = await api('/api/cards/' + cardId + '/claim', { method: 'POST', json: { lease_seconds: 1800 } });
+      state.claimTokens[cardId] = res.claim_token;
+      saveClaimTokens();
+      toast('Claimed until ' + fmtTime(res.lease_expires_at));
+      await renderCard(cardId);
+      refreshStats();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function heartbeatCard(cardId) {
+    const token = state.claimTokens[cardId];
+    if (!token) { toast('No claim token stored in this browser', true); return; }
+    try {
+      const res = await api('/api/cards/' + cardId + '/heartbeat', { method: 'POST', json: { claim_token: token, lease_seconds: 3600 } });
+      toast('Lease extended until ' + fmtTime(res.lease_expires_at));
+      await renderCard(cardId);
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function releaseCard(cardId) {
+    const token = state.claimTokens[cardId];
+    if (!token) { toast('No claim token stored in this browser', true); return; }
+    try {
+      await api('/api/cards/' + cardId + '/release', { method: 'POST', json: { claim_token: token } });
+      delete state.claimTokens[cardId];
+      saveClaimTokens();
+      toast('Released claim');
+      await renderCard(cardId);
+      refreshStats();
+    } catch (err) { toast(err.message, true); }
+  }
+
+  async function downloadArtifact(artifactId, filename) {
+    try {
+      const res = await fetch('/api/artifacts/' + artifactId + '/download', {
+        headers: state.token ? { Authorization: 'Bearer ' + state.token } : {},
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename || ('artifact-' + artifactId);
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) { toast('Download failed: ' + err.message, true); }
+  }
+
+  // ------------------------------------------------------------ other views
+  async function openBoard(boardId) {
+    state.view = { type: 'board', boardId: Number(boardId) };
+    state.cardDetail = null;
+    renderBoardList();
+    await renderBoard(Number(boardId));
+  }
+
+  async function openReady() {
+    state.view = { type: 'ready' };
+    renderBoardList();
+    const content = $('#content');
+    content.innerHTML = '<div class="muted">Loading ready queue…</div>';
+    try {
+      const data = await api('/api/cards?ready=1&limit=200');
+      const cards = data.cards || [];
+      content.innerHTML =
+        '<div class="view-header"><div><h1>Ready queue</h1><div class="sub">Unclaimed Ready cards (and expired In Progress leases) whose dependencies are all Done.</div></div></div>' +
+        (cards.length
+          ? '<div class="list">' + cards.map((c) => {
+              const b = state.boards.find((x) => x.id === c.board_id);
+              return '<div class="list-row clickable" data-open-card="' + c.id + '">' +
+                '<div class="grow"><div><b>#' + c.id + '</b> ' + esc(c.title) + '</div>' +
+                '<div class="muted small">' + esc(b ? b.name : 'board ' + c.board_id) + ' · ' + esc(c.status) + (c.owner ? ' · owner ' + esc(c.owner.handle) : '') + '</div></div>' +
+                (c.priority ? '<span class="badge priority">P' + c.priority + '</span>' : '') +
+                '</div>';
+            }).join('') + '</div>'
+          : '<div class="panel muted">Nothing ready right now.</div>');
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+    }
+  }
+
+  async function openStats() {
+    state.view = { type: 'stats' };
+    renderBoardList();
+    const content = $('#content');
+    content.innerHTML = '<div class="muted">Loading stats…</div>';
+    try {
+      const s = await api('/api/stats');
+      state.stats = s;
+      renderSidebarStats(s);
+      const statusRows = Object.keys(s.cards_by_status || {}).map((k) => '<tr><td>' + esc(k) + '</td><td>' + s.cards_by_status[k] + '</td></tr>').join('');
+      const attemptRows = Object.keys(s.attempts_by_status || {}).map((k) => '<tr><td>' + esc(k) + '</td><td>' + s.attempts_by_status[k] + '</td></tr>').join('');
+      content.innerHTML =
+        '<div class="view-header"><div><h1>Stats</h1><div class="sub">Derived from the ledger (cards, claims, attempts, events, artifacts).</div></div></div>' +
+        '<div class="grid-2"><div>' +
+          '<div class="panel"><h2>Cards by status</h2><table class="kv"><tbody>' + (statusRows || '<tr><td class="muted">No cards</td></tr>') + '</tbody></table></div>' +
+          '<div class="panel"><h2>Attempts by status</h2><table class="kv"><tbody>' + (attemptRows || '<tr><td class="muted">No attempts</td></tr>') + '</tbody></table></div>' +
+        '</div><div>' +
+          '<div class="panel"><h2>Overview</h2><dl class="kv">' +
+            '<dt>Boards</dt><dd>' + s.boards + '</dd>' +
+            '<dt>Cards total</dt><dd>' + s.cards_total + '</dd>' +
+            '<dt>Ready queue</dt><dd>' + s.ready_queue + '</dd>' +
+            '<dt>Active claims</dt><dd>' + s.active_claims + '</dd>' +
+            '<dt>Running attempts</dt><dd>' + s.active_attempts + '</dd>' +
+            '<dt>Attempts total</dt><dd>' + s.attempts_total + '</dd>' +
+            '<dt>Prompt tokens</dt><dd>' + (s.tokens.prompt || 0) + '</dd>' +
+            '<dt>Completion tokens</dt><dd>' + (s.tokens.completion || 0) + '</dd>' +
+            '<dt>Cost (USD)</dt><dd>$' + Number(s.tokens.cost_usd || 0).toFixed(4) + '</dd>' +
+            '<dt>Comments</dt><dd>' + s.comments + '</dd>' +
+            '<dt>Events</dt><dd>' + s.events + '</dd>' +
+            '<dt>Artifacts</dt><dd>' + s.artifacts + '</dd>' +
+          '</dl></div>' +
+        '</div></div>';
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+    }
+  }
+
+  function highlightSnippet(snippet) {
+    const escaped = esc(snippet || '');
+    return escaped.replace(/\[([^\]]*)\]/g, '<mark>$1</mark>');
+  }
+
+  async function openSearch(query) {
+    state.view = { type: 'search', query };
+    renderBoardList();
+    const content = $('#content');
+    content.innerHTML = '<div class="muted">Searching…</div>';
+    try {
+      const data = await api('/api/search?q=' + encodeURIComponent(query) + '&limit=100');
+      const hits = data.hits || [];
+      content.innerHTML =
+        '<div class="view-header"><div><h1>Search: ' + esc(query) + '</h1><div class="sub">' + hits.length + ' hit(s) across cards, comments, attempts, and artifacts.</div></div></div>' +
+        (hits.length ? hits.map((h) =>
+          '<div class="search-hit">' +
+            '<div><span class="badge kind">' + esc(h.kind) + '</span> ' +
+            '<span class="hit-title" data-open-card="' + h.card_id + '">' + esc(h.title) + '</span></div>' +
+            '<div class="muted small">' + esc(h.board_name || '') + (h.status ? ' · ' + esc(h.status) : '') + (h.author ? ' · ' + esc(h.author) : '') + '</div>' +
+            '<div class="small" style="margin-top:4px">' + highlightSnippet(h.snippet) + '</div>' +
+          '</div>'
+        ).join('') : '<div class="panel muted">No results.</div>');
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+    }
+  }
+
+  // ------------------------------------------------------------------- boot
+  function renderSignedOut() {
+    $('#content').innerHTML =
+      '<div class="panel" style="max-width:620px">' +
+        '<h2>Welcome to swarmboard</h2>' +
+        '<p>This UI talks to the swarmboard API with a bearer token. Create one on the server host:</p>' +
+        '<pre class="mono pre">python -m swarmboard actor create --db data/swarmboard.db --handle my-name --kind human</pre>' +
+        '<p>Then paste it here.</p>' +
+        '<button class="primary" id="signed-out-token-btn">Set token</button>' +
+      '</div>';
+    const btn = $('#signed-out-token-btn');
+    if (btn) btn.onclick = openTokenModal;
+  }
+
+  async function renderCurrent() {
+    if (!state.actor) { renderSignedOut(); return; }
+    if (state.view.type === 'board') {
+      if (!state.view.boardId) {
+        if (state.boards.length) state.view.boardId = state.boards[0].id;
+        else {
+          $('#content').innerHTML = '<div class="panel muted">No boards yet. Create one via the API (<span class="mono">POST /api/boards</span>) or bootstrap the seed.</div>';
+          return;
+        }
+      }
+      await renderBoard(state.view.boardId);
+    } else if (state.view.type === 'card') {
+      await renderCard(state.view.cardId);
+    } else if (state.view.type === 'search') {
+      await openSearch(state.view.query);
+    } else if (state.view.type === 'ready') {
+      await openReady();
+    } else if (state.view.type === 'stats') {
+      await openStats();
+    }
+  }
+
+  async function boot() {
+    if (!state.token) {
+      updateActorBadge();
+      renderSignedOut();
+      openTokenModal();
+      return;
+    }
+    try {
+      state.actor = await api('/api/me');
+    } catch (err) {
+      if (err.status === 401) {
+        state.token = '';
+        state.actor = null;
+        localStorage.removeItem('swarmboard_token');
+        updateActorBadge();
+        renderSignedOut();
+        openTokenModal();
+        return;
+      }
+      toast(err.message, true);
+      return;
+    }
+    updateActorBadge();
+    try {
+      await loadBoards();
+      await refreshStats();
+    } catch (err) {
+      toast(err.message, true);
+    }
+    await renderCurrent();
+  }
+
+  // ----------------------------------------------------------- global wiring
+  function bind() {
+    $('#token-btn').addEventListener('click', openTokenModal);
+    $('#refresh-btn').addEventListener('click', async () => {
+      try { await loadBoards(); await refreshStats(); await renderCurrent(); }
+      catch (err) { toast(err.message, true); }
+    });
+    $('#search-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const q = $('#search-input').value.trim();
+      if (q) openSearch(q);
+    });
+    $('#board-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('.board-btn');
+      if (btn) openBoard(Number(btn.dataset.boardId));
+    });
+    $$('.nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.view === 'ready') openReady();
+        else if (btn.dataset.view === 'stats') openStats();
+      });
+    });
+    $('#content').addEventListener('click', (e) => {
+      const openCardBtn = e.target.closest('[data-open-card]');
+      if (openCardBtn) { e.preventDefault(); openCard(Number(openCardBtn.dataset.openCard)); return; }
+      const addBtn = e.target.closest('[data-add-status]');
+      if (addBtn) { e.preventDefault(); openNewCardModal(state.currentBoard.id, addBtn.dataset.addStatus); return; }
+      if (e.target.closest('#new-card-top')) { openNewCardModal(state.currentBoard.id, state.currentBoard.columns[0] || 'Backlog'); return; }
+      const subBtn = e.target.closest('[data-subboard]');
+      if (subBtn) { openBoard(Number(subBtn.dataset.subboard)); return; }
+      const dlBtn = e.target.closest('[data-download-artifact]');
+      if (dlBtn) { e.preventDefault(); downloadArtifact(Number(dlBtn.dataset.downloadArtifact), dlBtn.dataset.filename); return; }
+      if (e.target.closest('#back-btn')) {
+        const boardId = (state.cardDetail && state.cardDetail.board && state.cardDetail.board.id) || state.view.boardId;
+        if (boardId) openBoard(boardId);
+        return;
+      }
+      if (e.target.closest('#refresh-card')) { renderCard(state.view.cardId); return; }
+      if (e.target.closest('#claim-btn')) { claimCard(state.view.cardId); return; }
+      if (e.target.closest('#heartbeat-btn')) { heartbeatCard(state.view.cardId); return; }
+      if (e.target.closest('#release-btn')) { releaseCard(state.view.cardId); return; }
+      const cardEl = e.target.closest('.card[data-card-id]');
+      if (cardEl) { openCard(Number(cardEl.dataset.cardId)); return; }
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    bind();
+    boot();
+  });
+})();

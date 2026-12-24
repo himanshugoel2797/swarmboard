@@ -1,0 +1,326 @@
+{
+  "board": {
+    "name": "Swarm Build",
+    "slug": "swarm-build",
+    "description": "Self-building swarm substrate: minimal kanban + discussion + logs + runtime. Tasks build the full system from the seed kit; each task has a nested verification child."
+  },
+  "tasks": [
+    {
+      "key": "kanban-core",
+      "title": "Stand up minimal kanban + API + seed import",
+      "priority": 100,
+      "labels": [
+        "core",
+        "seed"
+      ],
+      "needs": [],
+      "description": "## Goal\nDeliver the minimal seed substrate that everything else is built on: a zero-dependency\nPython 3.10+ SQLite-backed kanban/record ledger with a JSON REST API, a tiny vanilla-JS UI,\nand a seed importer that loads this task queue (including nested verification children).\n\n## What the seed kit provides\n- `swarmboard/db.py`: full SQLite schema (actors, nested boards, cards with parent/lease/outcome,\n  card_links, comments, channels/messages tables, attempts, append-only events, artifacts, FTS5).\n- `swarmboard/service.py`: domain logic with atomic claim/heartbeat/release leases, dependency\n  readiness (`needs`/`blocked_by`/`blocks`), auto-promotion of Backlog cards to Ready when blockers\n  complete, comments, links, attempts/events/artifacts/transcript/finish, FTS search, stats.\n- `swarmboard/api.py`: bearer-token REST API + static UI server.\n- `swarmboard/static/`: minimal kanban board view, card detail (comments, attempts, artifacts,\n  timeline), search, token login.\n- `swarmboard/seed.py` + `seeds/seed_tasks.json`: importer creating 15 main cards + 15 nested\n  verification child cards, dependency links, and initial Ready/Backlog states.\n- `swarmboard/cli.py`: `init`, `bootstrap`, `actor create/list`, `seed import`, `serve`.\n- `tests/`: unittest coverage for auth, boards/cards, claims/leases, deps/auto-ready, comments,\n  links, attempts/events/artifacts/transcript/finish, search, seed import, UI/static serving.\n\n## Notes for verifiers\nThe base is intentionally minimal. Discussion board (task 2), full nested-kanban UI/rollup/WIP\n(task 3), rich timeline/mentions (task 4), full log/metrics viewer (task 5), hardened search\n(task 6), RAG (task 7), agent client/CLI (task 8), runner/dispatcher (9-10), automatic\nverification workflow (11), monitoring (12), human-priority gateway (13), planner (14) and the\nself-hosting test (15) are the remaining seed tasks.",
+      "acceptance_criteria": [
+        "`python -m unittest discover -s tests -v` passes from a clean checkout.",
+        "`python -m swarmboard bootstrap --db data/swarmboard.db --seed seeds/seed_tasks.json` creates the board, 15 main cards, 15 verification child cards, dependency links, and prints an admin token once.",
+        "Claim/heartbeat/release are atomic and reject conflicting active claims (HTTP 409); expired leases can be reclaimed.",
+        "`GET /api/cards?ready=1` returns unclaimed Ready cards whose dependencies are Done; completing a blocker promotes dependent Backlog cards to Ready.",
+        "Card detail exposes comments, links, attempts, artifacts (with sha256 + download), and events; no token hashes are ever exposed.",
+        "Serving `GET /` returns the UI; `GET /api/health` works without auth and all other API routes require a bearer token.",
+        "README documents quickstart, API overview, repo layout, and the seed task queue."
+      ],
+      "verification": "- Read README.md, docs/SPEC.md, and skim swarmboard/{db,service,api,seed,cli}.py.\n- Run the unit tests and the bootstrap command in a temporary directory; confirm 15 main + 15\n  verification cards, task 1 is Done, its verification child is Ready, and cards with unmet deps are Backlog.\n- Start the server and smoke-test with curl: health, login/me, list cards, claim conflict, comment,\n  search, stats, static UI.\n- Check that no secrets/token hashes leak in API responses.",
+      "status": "Done",
+      "outcome": "done",
+      "result_summary": "Seed kit implemented: SQLite schema, REST API, minimal kanban UI, seed importer (15 tasks + verification children), admin CLI, and unit tests. This card is pre-completed by the seed; independent verification is the ready verification child."
+    },
+    {
+      "key": "discussion-board",
+      "title": "Discussion board + card links",
+      "priority": 90,
+      "labels": [
+        "substrate",
+        "discussion"
+      ],
+      "needs": [
+        "kanban-core"
+      ],
+      "description": "## Goal\nAdd the global discussion surface alongside the kanban: channels, threaded messages, and links\nbetween messages and cards. The schema already has `channels` and `messages` tables; this task\nimplements the API, FTS indexing, and UI.\n\n## Deliverables\n- REST API: `POST/GET /api/channels`, `GET/PATCH /api/channels/{id}`,\n  `POST /api/channels/{id}/messages` (`body`, optional `reply_to`, optional `card_id`),\n  `GET /api/channels/{id}/messages` (with `thread` / `limit` / `after` filters),\n  `GET /api/messages/{id}`, and `POST /api/messages/{id}/promote` (`board_id`, optional `title`)\n  which creates a card, sets `messages.card_id`, and returns the new card.\n- Index message bodies in FTS (`kind='message'`) and enrich `/api/search` hits with channel/message/card links.\n- UI: channels list + message thread view + post form + \"promote to card\" action + linked-card chips.\n- Tests covering channel creation, threading, promote, FTS search, and authorization/validation errors.\n\n## Notes\nKeep task-specific discussion in card comments; use channels for cross-task/open-question talk.\nPromoting a message should be idempotent-safe (do not silently create duplicate cards if already linked).",
+      "acceptance_criteria": [
+        "Channels and threaded messages can be created/read via the API and UI.",
+        "Messages are searchable via FTS and search hits link back to the channel/thread.",
+        "Promoting a message creates a card on the requested board and links message.card_id; the card shows the link.",
+        "Validation errors return structured JSON errors (400/404/409) and tests cover them."
+      ],
+      "verification": "- Exercise the API with two actors: create a channel, post a top-level message, reply in-thread,\n  promote a message to a card, and verify the card exists and the message carries card_id.\n- Search for a word from the message and confirm it is returned with a link.\n- Open the UI discussion view, post a reply, and promote a message."
+    },
+    {
+      "key": "nested-kanban",
+      "title": "Nested kanban: sub-boards, child cards, dependency UI, rollup, WIP limits",
+      "priority": 85,
+      "labels": [
+        "substrate",
+        "kanban"
+      ],
+      "needs": [
+        "kanban-core"
+      ],
+      "description": "## Goal\nMake the kanban genuinely nested and project-shaped. The base already supports `parent_card_id`,\n`board.parent_board_id`, `board.parent_card_id`, and `needs`/`blocked_by`/`blocks` links with\nauto-readiness; this task completes the management UI, rollup, sub-boards, and WIP limits.\n\n## Deliverables\n- Board tree/sidebar showing nested boards and card-owned sub-boards; breadcrumbs and board creation\n  from a card (\"create sub-board for this card\").\n- Card detail: children tree, parent navigation, link management UI (add/remove blockers/dependencies,\n  related, duplicate_of, review_of), and incoming/outgoing link views. Add `DELETE /api/cards/{id}/links/{link_id}`.\n- Rollup fields: for parent cards/boards, return child counts by status and progress/rollup status\n  (e.g. blocked if any child blocked, done when all children done) in card/board responses.\n- Optional per-column WIP limits on boards (`columns` may become objects or a separate `wip_limits`\n  field) with enforcement on create/update/claim and clear 409 errors.\n- Tests for nesting, sub-boards, cycles, rollup, link deletion, and WIP enforcement.\n\n## Notes\nMaintain backward compatibility with the base columns list format; if you introduce WIP limits,\nmigrate/validate existing boards cleanly.",
+      "acceptance_criteria": [
+        "Nested boards and card-owned sub-boards are visible/navigable in the UI and API.",
+        "Dependency links can be added and removed via API/UI without creating cycles.",
+        "Parent cards/boards report rollup status/progress derived from children.",
+        "WIP limits (if implemented) are enforced consistently with clear errors; otherwise document why deferred.",
+        "Tests cover nesting, cycles, link deletion, and rollup."
+      ],
+      "verification": "- Create a child card and a sub-board under a card, navigate the tree, and verify rollup fields.\n- Add a dependency, confirm the dependent card is blocked/not ready, delete the link, and confirm readiness.\n- Attempt a dependency cycle and confirm 400."
+    },
+    {
+      "key": "comments-timeline",
+      "title": "Comments & activity timeline: threads, mentions, notifications",
+      "priority": 80,
+      "labels": [
+        "substrate",
+        "comments"
+      ],
+      "needs": [
+        "kanban-core"
+      ],
+      "description": "## Goal\nTurn card comments and the append-only event log into a first-class collaboration and audit surface.\n\n## Deliverables\n- Threaded comments UI (reply_to nesting/indentation), edit/delete policy (prefer append-only; if edits\n  allowed, record edit events), and comment author/time display.\n- Activity timeline UI per card: merged chronological view of events + comments + attempts/artifacts,\n  with type filters and readable payload summaries (state changes, claims, heartbeats, links, artifacts, verification).\n- `@handle` mention parsing in comments: create inbox/notification records, expose\n  `GET /api/inbox` (mark seen) and surface unread mentions in the UI; optionally wake/webhook hook.\n- `GET /api/cards/{id}/timeline` (or reuse detail events) with pagination (`after_id`, `limit`).\n- Tests for threaded comments, mention extraction/notifications, timeline ordering/filtering.\n\n## Notes\nEvents are append-only; do not rewrite history. Comments/mentions must respect actor handles and never\nleak tokens.",
+      "acceptance_criteria": [
+        "Comments can be replied to in threads and render nested in the UI.",
+        "Timeline merges events/comments/attempts chronologically and supports type filters.",
+        "Mentioning @handle creates an inbox entry readable via API and visible in UI.",
+        "Tests cover threading, mentions, inbox, and timeline filters."
+      ],
+      "verification": "- Post comments including a reply and an @mention from another actor; verify nesting and inbox.\n- Inspect a card with claims/links/attempts/artifacts and confirm the timeline shows a readable\n  chronological history with filters."
+    },
+    {
+      "key": "attempts-logs",
+      "title": "Attempts & log attachment: transcript archive, log viewer, token/cost metrics",
+      "priority": 85,
+      "labels": [
+        "substrate",
+        "observability"
+      ],
+      "needs": [
+        "kanban-core"
+      ],
+      "description": "## Goal\nMake each worker execution fully observable from the card record: attempts, structured event logs,\ntranscripts, artifacts, and token/cost metrics. Base endpoints exist (`/attempts`, `/events`,\n`/artifacts`, `/transcript`, `/finish`); this task completes the UX, summaries, retention, and metrics.\n\n## Deliverables\n- Card UI: attempts list with status/model/runner/start-end/duration/token totals/cost and a log viewer\n  showing events for the attempt (model_call, tool_call, artifact, transcript, errors) plus transcript download.\n- Artifact manifest UI: filename, kind, size, sha256, content-type, download; immutable storage path.\n- Transcript handling: upload raw JSONL, compute sha256, store as artifact kind=transcript, and generate\n  a concise summary (model or heuristic) stored on the attempt and indexed for search.\n- Metrics API: per-card and global token/cost/latency totals by attempt/model/runner (extend `/api/stats`\n  and/or add `/api/attempts/{id}` + `/api/cards/{id}/metrics`).\n- Retention policy: documented defaults for raw transcripts vs summaries, plus a CLI/API cleanup command.\n- Tests for attempt lifecycle, event aggregation into token totals, transcript/artifact checksums,\n  download auth, and metrics.\n\n## Notes\nRaw transcripts are immutable and keyed by card/attempt; summaries and metrics are derived and\nrebuildable. Do not store secrets in events/transcripts.",
+      "acceptance_criteria": [
+        "A card shows its attempts with duration, model/runner, token totals, cost, summary, and transcript link.",
+        "Attempt event log is viewable per attempt and includes structured model/tool events.",
+        "Artifacts show sha256/size and download correctly with auth; path traversal is prevented.",
+        "Metrics endpoints report per-card and global totals; retention/cleanup behavior is documented and tested."
+      ],
+      "verification": "- Run a fake attempt through claim -> start -> append model_call/tool_call events -> upload artifact\n  and transcript -> finish; inspect the card UI/API for logs, transcript, checksums, and token totals.\n- Verify unauthenticated download is rejected and that sha256 matches the uploaded bytes."
+    },
+    {
+      "key": "fts-search",
+      "title": "FTS search hardening: rebuild, ranking, filters, UI",
+      "priority": 80,
+      "labels": [
+        "substrate",
+        "search"
+      ],
+      "needs": [
+        "kanban-core"
+      ],
+      "description": "## Goal\nHarden the base FTS5 search into a dependable discovery tool for cards, comments, attempts,\nartifacts (and messages once task 2 lands).\n\n## Deliverables\n- Rebuild/reindex command + API (`python -m swarmboard reindex` or admin endpoint) that recreates the\n  FTS index from source tables; test that it repairs a deliberately corrupted/empty index.\n- Better query handling: quoted phrases, AND/OR fallback, escaping, clear 400 on invalid queries;\n  snippets with highlighted terms; ranking with sensible tie-breaks.\n- Filters: kind, board, status, label, card; pagination; result enrichment with links to card/attempt/artifact.\n- Search UI: search box with filters, snippets, result type badges, click-through to card detail.\n- Tests for indexing on create/update/delete paths, reindex, filters, and query edge cases.\n\n## Notes\nFTS is the first derived index; keep it rebuildable and never the system of record. Do not add a\nheavy external dependency unless optional behind a config flag (e.g. Meilisearch adapter).",
+      "acceptance_criteria": [
+        "Reindex command rebuilds FTS from source tables and is covered by tests.",
+        "Search handles phrases, punctuation, empty/invalid queries gracefully.",
+        "Filters (kind/board/status/label/card) and pagination work and are tested.",
+        "Search UI shows snippets/type badges and navigates to the matching card/attempt/artifact."
+      ],
+      "verification": "- Create cards/comments/attempts/artifacts with distinctive terms, search via API and UI, verify\n  ranking/snippets/filters and click-through.\n- Delete/clear the FTS table contents, run reindex, and confirm search works again."
+    },
+    {
+      "key": "rag-context-packs",
+      "title": "RAG index + context packs (derived, rebuildable)",
+      "priority": 70,
+      "labels": [
+        "rag",
+        "retrieval"
+      ],
+      "needs": [
+        "fts-search",
+        "attempts-logs"
+      ],
+      "description": "## Goal\nAdd retrieval-augmented context as a derived, rebuildable service on top of the ledger — never the\nsource of truth. A fresh attempt should be able to \"remember\" relevant history through a context pack.\n\n## Deliverables\n- Chunking + embedding pipeline over cards, comments, attempt summaries/transcripts, artifact metadata,\n  docs, and (when available) discussion messages. Store chunks/embeddings keyed by kind/ref_id with\n  model/version metadata; support a local vector store (sqlite-vec/Qdrant/Meilisearch hybrid) behind an interface.\n- `POST /api/context-pack` or `GET /api/cards/{id}/context?budget_tokens=&q=` returning: the card,\n  parent/siblings/dependencies, prior attempts/summaries/artifacts on the card, linked discussions,\n  related cards via links + hybrid search, with snippets and citations/links; respect token budget.\n- Rebuild command (`python -m swarmboard rag rebuild`) and incremental update hooks; index can be dropped\n  and rebuilt from substrate.\n- Retrieval quality evaluation script/tests on seeded tasks (e.g. query -> expected card/comment hits).\n- Document model/embedding choice, dimensions, storage location, and privacy/secret rules.\n\n## Notes\nStart simple and local if possible (e.g. sqlite-vec or numpy fallback); an external service is optional\nbut must not be required for the substrate to function. Citations are mandatory so workers/humans can verify.",
+      "acceptance_criteria": [
+        "Context pack endpoint returns a budgeted, cited bundle for a card and is tested on seeded data.",
+        "Index is derived and rebuildable; dropping it does not affect substrate correctness.",
+        "Hybrid retrieval (keyword + vector) improves or matches FTS on the evaluation set, with results recorded.",
+        "Docs cover embedding model, storage, rebuild, and privacy constraints."
+      ],
+      "verification": "- Build the index from the seeded board, request context packs for several cards, and check that\n  citations resolve and token budget is respected.\n- Drop the index, rebuild, and confirm identical/adequate retrieval; run the evaluation script and\n  inspect reported metrics."
+    },
+    {
+      "key": "agent-client-cli",
+      "title": "Agent API client + CLI for workers and humans",
+      "priority": 90,
+      "labels": [
+        "client",
+        "tooling"
+      ],
+      "needs": [
+        "kanban-core"
+      ],
+      "description": "## Goal\nGive agents/runners/humans a robust client library and command-line tool so they never hand-roll curl\nor parse tokens manually. This is the contract the runner/dispatcher will use.\n\n## Deliverables\n- Python client library (`swarmboard.client` or a small separate package) with methods for: auth/me,\n  boards, cards list/get/create/update, ready queue, claim/heartbeat/release, comments, links, attempts\n  start/event/artifact/transcript/finish, search, stats. Typed errors for 4xx with code/message/extra.\n- Token storage per actor (e.g. `~/.config/swarmboard/actors/<handle>/token`, mode 0600) and\n  `SWARMBOARD_URL`/`--url` config; never print tokens except at creation.\n- CLI commands (e.g. `sb` or `python -m swarmboard client ...`): whoami, boards, cards, ready, show,\n  claim (auto-heartbeat option), heartbeat, release, comment, link, attempt start/event/artifact/finish,\n  search, stats, and a `work` helper that claims a ready card and prints a context summary.\n- Integration tests spinning up an in-process server and exercising the client/CLI including 409\n  claim conflicts, lease expiry/takeover, and artifact upload/download checksum.\n\n## Notes\nKeep it stdlib-only if possible so workers need no pip install. The CLI should print stable JSON with\n`--json` for automation and readable tables by default.",
+      "acceptance_criteria": [
+        "Client library covers all base API operations and maps errors to typed exceptions.",
+        "CLI supports token storage (0600), --json output, claim/heartbeat, comments, attempt lifecycle, search.",
+        "Integration tests cover happy paths and 409/expired-lease conflict handling.",
+        "No tokens are written to logs, shell history, or output except at actor creation."
+      ],
+      "verification": "- Use the CLI against a fresh server: create actors via admin CLI, claim a card, comment, run an\n  attempt with artifact/transcript, finish it, search, and verify JSON outputs.\n- Run the integration tests and check token file permissions."
+    },
+    {
+      "key": "runner-loop",
+      "title": "Minimal runner loop (claim -> context -> model -> tools -> log -> finish)",
+      "priority": 80,
+      "labels": [
+        "runtime",
+        "runner"
+      ],
+      "needs": [
+        "agent-client-cli",
+        "attempts-logs",
+        "rag-context-packs"
+      ],
+      "description": "## Goal\nBuild the disposable worker runtime: a small deterministic loop that executes one task attempt end-to-end\nagainst the substrate and dsfront's OpenAI/Anthropic-compatible endpoint — no chat harness, no hidden state.\n\n## Deliverables\n- `swarmboard/runner/` (or separate package): config (base URL, dsfront endpoint/model, actor token,\n  workspace dir, budgets), claim loop for a Ready card matching role/charter, context pack build,\n  typed tool set (board API read/write, comment, artifact upload, sandboxed shell, file read/write),\n  model call loop with step/token/time budgets, structured event logging (model_call, tool_call, errors),\n  transcript JSONL capture/upload, summary generation, and finish (Review/Blocked/Done per outcome).\n- Retry/checkpoint behavior: resumable attempt state or clean failure -> release/reclaim; no state kept only in memory.\n- Fake-model mode for tests (scripted responses) and a `--once`/`--dry-run` mode.\n- Safety: workspace sandbox/allowlist, no secrets in prompts/transcripts, hard budget caps, max steps.\n- Tests: fake model completes a card end-to-end, budget exhaustion, tool error handling, transcript checksum.\n\n## Notes\nThe runner is a client of the substrate API only. Model/prompt/tool details live here; the kanban never\nimports runner code. Log everything needed for monitoring and later debugging.",
+      "acceptance_criteria": [
+        "Fake-model test completes a Ready card end-to-end: claim, attempt, events, transcript, artifacts, finish.",
+        "Budget/step limits stop runaway attempts and leave a clear Blocked/Ready state with logs.",
+        "Transcripts are uploaded with sha256 and linked to the attempt; no secrets appear in logs.",
+        "Runner can be pointed at dsfront via config/env and documents the expected API shape."
+      ],
+      "verification": "- Run the fake-model end-to-end test and inspect the resulting card/attempt/events/artifacts via API/UI.\n- Trigger a budget-exceeded scenario and confirm the attempt stops and card state is sensible.\n- Review transcript and event logs for completeness and secret leakage."
+    },
+    {
+      "key": "dispatcher-scheduler",
+      "title": "Dispatcher/scheduler: ready queue, concurrency budget, leases, planner wake",
+      "priority": 75,
+      "labels": [
+        "runtime",
+        "scheduler"
+      ],
+      "needs": [
+        "runner-loop"
+      ],
+      "description": "## Goal\nBuild the cheap, non-LLM dispatch loop that keeps worker slots busy without spawning chat agents:\nwatch Ready cards, launch runner attempts within a concurrency budget, enforce lease hygiene, and\nnudge the planner when the ready queue runs low.\n\n## Deliverables\n- `swarmboard/dispatcher/` daemon/CLI: poll ready queue (`GET /api/cards?ready=1`), maintain worker pool\n  configs (charters/roles), launch `runner` processes/attempts up to `max_concurrency` (default <=16,\n  reserve 2 slots for humans), respect per-role limits and priorities.\n- Lease management: detect expired claims/leases and make them reclaimable; retry policy with max attempts;\n  backoff for repeatedly failing cards; dead-worker cleanup.\n- Backlog replenishment: when ready queue depth < threshold, trigger planner task/hook (e.g. post/wake\n  planner or create a planner card) without calling an LLM itself.\n- Human-priority cooperation hook (interface only; full gateway is task 13): pause admitting new swarm\n  attempts when a `swarm_paused`/`waiting_for_human` signal is set.\n- Metrics/logs: dispatch events, slot utilization, launches/retries/failures; expose via API/file/logs.\n- Tests with a fake runner: fills slots, never exceeds budget, handles conflicts/expired leases, wakes planner.\n\n## Notes\nThe dispatcher does no model work and owns no task state beyond ephemeral scheduling; the kanban is\nthe queue. Make it restart-safe and idempotent (claims are the lock).",
+      "acceptance_criteria": [
+        "Fake-runner tests show the dispatcher fills available slots up to the budget and never double-claims a card.",
+        "Expired leases are reclaimed/retried with backoff and max-attempt limits.",
+        "Ready-queue threshold triggers a planner wake/hook without model calls in the dispatcher.",
+        "Pause signal stops new admissions; metrics expose slot utilization and launch/retry counts."
+      ],
+      "verification": "- Run the dispatcher with a fake runner and seeded cards; verify concurrency limits, claim conflict\n  behavior, lease expiry handling, and planner trigger via logs/metrics.\n- Inspect code to confirm the dispatcher makes no model calls and is restart-safe."
+    },
+    {
+      "key": "verification-workflow",
+      "title": "Verification workflow: auto review children, VERIFIED/DISPUTED rollup, no self-verification",
+      "priority": 70,
+      "labels": [
+        "workflow",
+        "quality"
+      ],
+      "needs": [
+        "comments-timeline",
+        "attempts-logs"
+      ],
+      "description": "## Goal\nMake independent verification mechanical rather than convention-only. The seed queue already ships\nnested verification children linked with `needs` + `review_of`; this task automates that for newly\ncreated implementation cards and enforces the evidence/rollup rules.\n\n## Deliverables\n- Hook/policy: when a card is created (or moved to Review), optionally auto-create a nested review child\n  (`parent_card_id`, title `Verify: ...`, labels `verification`, links `needs` + `review_of`) depending on\n  board/config; avoid duplicates; do not create review children for review cards.\n- Enforcement: reviewers cannot be the same actor as the implementation attempt/owner (no self-verification);\n  review comments must start with `VERIFIED` or `DISPUTED`; finish outcome mapping (VERIFIED -> done/Done,\n  DISPUTED -> blocked + follow-up note/card).\n- Rollup: parent card shows verification status (pending/verified/disputed); implementation card only\n  reaches Done when its verification child is VERIFIED (configurable per board; document behavior).\n- UI badges/actions for verification state; API fields on card detail.\n- Tests for auto-creation, no-self-verification, VERIFIED/DISPUTED parsing, rollup, and config toggle.\n\n## Notes\nKeep an escape hatch for humans (operator can override/close). Preserve compatibility with the existing\nseed cards (do not create duplicate review children for them).",
+      "acceptance_criteria": [
+        "Creating an implementation card (with verification enabled) auto-creates one nested review child with needs+review_of links.",
+        "Reviewer identity check rejects self-verification attempts.",
+        "VERIFIED/DISPUTED comments drive review card outcome and parent rollup correctly.",
+        "Tests cover auto-creation idempotency, enforcement, and rollup; behavior is documented."
+      ],
+      "verification": "- Create an implementation card, confirm exactly one review child is created and gated on the parent.\n- Try to verify your own card and confirm rejection; then verify with a different actor and inspect rollup.\n- Test DISPUTED path and follow-up behavior; check seeded cards did not get duplicate review children."
+    },
+    {
+      "key": "monitoring-dashboard",
+      "title": "Monitoring dashboard: WIP, slots, tokens/hour, failures, human preemption",
+      "priority": 65,
+      "labels": [
+        "observability",
+        "ui"
+      ],
+      "needs": [
+        "attempts-logs",
+        "dispatcher-scheduler"
+      ],
+      "description": "## Goal\nMake system health and record-keeping visible at a glance instead of buried in chat logs: a dashboard\nview backed by ledger/runtime metrics, plus alerts for stuck/over-budget/runaway work.\n\n## Deliverables\n- Metrics API (extend `/api/stats` or `/api/metrics`): cards by status/board, ready queue depth, active\n  claims/leases, running attempts, slot utilization (busy/idle/parked from dispatcher/runner heartbeats),\n  tokens and cost per hour/day by role/model/runner, failure/retry rates, lease expiries, verification\n  pass/dispute rates, human preemption events, average attempt duration.\n- Dashboard UI view: board WIP, active attempts/leases, throughput, token/cost charts or tables, recent\n  failures/alerts, links to cards/attempts; auto-refresh.\n- Alerts: stuck card (claimed too long/no heartbeat), over-budget attempt/card, repeated failures,\n  runaway loop detection; surface in UI/API and optionally post to a channel/ntfy hook.\n- Tests for metrics calculations and alert rules using synthetic data/fake runs.\n\n## Notes\nKeep metrics derived from events/attempts (rebuildable); do not add a mandatory external metrics stack.\nOptional Prometheus endpoint is welcome but not required.",
+      "acceptance_criteria": [
+        "Dashboard shows WIP, ready queue, active claims/attempts, token/cost totals, failure/retry counts, and verification rates.",
+        "Metrics calculations are tested against known synthetic attempts/events.",
+        "Alert rules detect stuck/over-budget/repeated-failure conditions and are tested.",
+        "Dashboard/API are documented in README/docs."
+      ],
+      "verification": "- Seed synthetic attempts/events and verify metrics numbers match expected totals.\n- Open the dashboard, confirm live data matches API, and trigger an alert condition to see it surface."
+    },
+    {
+      "key": "human-priority-gateway",
+      "title": "Human-priority gateway in front of dsfront",
+      "priority": 60,
+      "labels": [
+        "runtime",
+        "gateway",
+        "priority"
+      ],
+      "needs": [
+        "runner-loop",
+        "dispatcher-scheduler"
+      ],
+      "description": "## Goal\nGuarantee fast human interaction under full swarm load: a thin gateway in front of the dsfront serving\nengine that classifies requests as human vs swarm, reserves capacity for humans, and throttles/pauses\nswarm generations when a human is active.\n\n## Deliverables\n- Gateway process/config (e.g. reverse proxy/HTTP service): classify by API key/session/header,\n  forward to dsfront, expose OpenAI/Anthropic-compatible paths as needed; reserve 2 of 16 slots for human\n  requests and cap swarm concurrency (configurable, default 14).\n- Human-active policy: mark active on human requests; stop admitting new swarm requests; cancel/pause\n  in-flight swarm generations at a safe boundary and resume from session store/prefix cache when idle\n  (30-60s configurable); drop swarm target to 2-4 or 0 when human needs full speed.\n- Scheduler cooperation: publish pause/budget status (control endpoint/file or board status) so dispatcher\n  does not start new swarm turns while paused.\n- Measurements: log human TTFT and swarm preemption/resume counts; test with a fake engine/load script\n  showing human TTFT target (<~1s or documented) under full swarm load.\n- Docs: deployment topology, config, failure modes (gateway down -> fallback), security of tokens/keys.\n\n## Notes\nKeep policy conservative and observable. Do not change model weights/serving engine internals beyond\nwhat is needed; coordinate with dsfront config (slots=16, session store). This task owns only the gateway/policy.",
+      "acceptance_criteria": [
+        "Gateway classifies human vs swarm requests and enforces slot reserve/concurrency caps.",
+        "Human-active throttle stops new swarm admissions and resumes after idle; behavior is configurable.",
+        "Load test with fake engine demonstrates human latency protection and records measurements.",
+        "Deployment/config docs and failure-mode behavior are written; tests cover policy logic."
+      ],
+      "verification": "- Run the load test (fake engine) with human requests amid full swarm load; verify reserved slots,\n  admission pause, and recorded TTFT/preemption metrics.\n- Review gateway code for token safety and failure modes; confirm dispatcher pause signal works."
+    },
+    {
+      "key": "planner-capability-map",
+      "title": "Capability map + planner role + backlog replenishment",
+      "priority": 55,
+      "labels": [
+        "autonomy",
+        "planning"
+      ],
+      "needs": [
+        "discussion-board",
+        "dispatcher-scheduler",
+        "verification-workflow"
+      ],
+      "description": "## Goal\nClose the self-building loop: a living capability map plus a planner role that turns gaps, metrics,\nopen questions, and task outcomes into new cards so the ready queue never starves.\n\n## Deliverables\n- Living capability map (board/doc/page) listing components, interfaces, implemented vs planned,\n  known gaps, open questions, metrics, and links to cards; updated by tasks and planner.\n- Planner role/charter (task prompt/spec + runtime integration): reads capability map, `/api/stats`,\n  ready queue depth, open questions in discussion channels, failed/disputed/blocked cards, and\n  produces new cards with clear descriptions/acceptance criteria/deps (plus review children via task 11).\n  Triggered by dispatcher threshold or schedule; deduplicates existing cards.\n- \"Successors\" rule: when a card finishes, capture next gaps/successors (comment/field) that the planner consumes.\n- Guardrails: planner cannot weaken budgets/verification/logging/security; limits on cards created per run;\n  records rationale/links; human can pause/steer via board.\n- Tests with fake model/planner output: threshold triggers planner, creates deduped well-formed cards,\n  respects limits; capability map rendering/endpoint.\n\n## Notes\nThe planner is a role, not a separate chat session: it runs as a normal card/attempt via the runner\n(or a scripted fake for tests) and writes its outputs to the board. Keep priorities driven by gaps and\nmetrics (slot utilization, tokens/task, verification rate, human TTFT), not random refactors.",
+      "acceptance_criteria": [
+        "Capability map exists, is linked from the board/README, and shows implemented vs planned components with gaps.",
+        "Planner run creates well-formed cards with deps/acceptance criteria, deduped against existing cards, within limits.",
+        "Dispatcher threshold triggers planner replenishment and records rationale/links.",
+        "Tests cover planner output parsing/creation/limits and successor capture; guardrails documented."
+      ],
+      "verification": "- Review the capability map for accuracy against the repo and seed tasks.\n- Run planner in fake/scripted mode with a low ready queue; verify it creates sensible deduped cards\n  within limits and records why; confirm it refuses to alter guardrail settings."
+    },
+    {
+      "key": "self-hosting-test",
+      "title": "Self-hosting test: runner completes a fresh card end-to-end, no human input",
+      "priority": 50,
+      "labels": [
+        "milestone",
+        "self-hosting"
+      ],
+      "needs": [
+        "runner-loop",
+        "dispatcher-scheduler",
+        "verification-workflow",
+        "planner-capability-map"
+      ],
+      "description": "## Goal\nProve the system builds itself: with the runtime, dispatcher, verification workflow, and planner in place,\na fresh small card is completed end-to-end by the swarm with no human intervention, and the results are\nrecorded.\n\n## Deliverables\n- End-to-end run: create a fresh small real task (e.g. docs improvement or small feature/test) on the\n  board; dispatcher launches runner; worker claims/builds/logs/attaches artifacts/finishes; independent\n  verification child runs and posts VERIFIED (or DISPUTED + follow-up); planner captures successors.\n- Evidence bundle attached to the card: transcript(s), artifacts, token/time/slot metrics, verification\n  comment, timestamps; summary posted to a channel/doc.\n- Migration plan/execution: move remaining seed tasks (or next batch) onto runtime workers; document which\n  parts still need human involvement and why.\n- Runbook for operating the swarm (start/stop dispatcher, gateway, planner; pause/resume; rotate tokens;\n  backup DB/storage; recover from failures).\n- Post-run retrospective: metrics (slot utilization, tokens/task, wall time, verification outcome),\n  bugs found, follow-up cards created.\n\n## Notes\nThis milestone requires real model calls (dsfront) and should respect the human-priority policy. If any\nblocking infra is missing, record the blocker as a card with evidence rather than faking completion.",
+      "acceptance_criteria": [
+        "A fresh card is completed by runtime workers without human intervention, with full transcript/artifacts/metrics attached.",
+        "Independent verification ran on a different actor/attempt and reached VERIFIED (or DISPUTED with follow-up).",
+        "Evidence bundle and retrospective metrics are posted and linked from the card/docs.",
+        "Runbook covers operations, pause/resume, backups, and recovery; follow-up cards are recorded."
+      ],
+      "verification": "- Inspect the completed card timeline, attempts, transcripts, artifacts, verification comment, and\n  metrics; confirm no human actions occurred between card creation and completion.\n- Reproduce/spot-check key commands from the runbook in a staging environment."
+    }
+  ]
+}

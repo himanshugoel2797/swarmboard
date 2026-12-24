@@ -1,0 +1,233 @@
+"""SQLite schema and connection helpers for swarmboard.
+
+The database is the durable system of record: boards, cards, comments, attempts,
+events, artifacts, and an FTS5 index. RAG/vector search is intentionally *not*
+part of the schema; it is a derived index built on top (see docs/SPEC.md).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+DEFAULT_COLUMNS = [
+    "Backlog",
+    "Ready",
+    "In Progress",
+    "Review",
+    "Blocked",
+    "Done",
+    "Cancelled",
+]
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actors (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('human','agent','runner')),
+  handle TEXT NOT NULL UNIQUE,
+  display_name TEXT,
+  token_hash TEXT,
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS boards (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  parent_board_id INTEGER REFERENCES boards(id),
+  parent_card_id INTEGER,
+  columns TEXT NOT NULL DEFAULT '["Backlog","Ready","In Progress","Review","Blocked","Done","Cancelled"]',
+  created_by INTEGER REFERENCES actors(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cards (
+  id INTEGER PRIMARY KEY,
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  parent_card_id INTEGER REFERENCES cards(id),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Backlog',
+  priority INTEGER NOT NULL DEFAULT 0,
+  sort_key REAL NOT NULL DEFAULT 0,
+  labels TEXT NOT NULL DEFAULT '[]',
+  created_by INTEGER REFERENCES actors(id),
+  owner_id INTEGER REFERENCES actors(id),
+  lease_expires_at REAL,
+  claim_token_hash TEXT,
+  claim_version INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT,
+  result_summary TEXT,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cards_board_status ON cards(board_id, status);
+CREATE INDEX IF NOT EXISTS idx_cards_parent ON cards(parent_card_id);
+CREATE INDEX IF NOT EXISTS idx_cards_owner ON cards(owner_id);
+
+CREATE TABLE IF NOT EXISTS card_links (
+  id INTEGER PRIMARY KEY,
+  from_card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  to_card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  UNIQUE(from_card_id, to_card_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  author_id INTEGER REFERENCES actors(id),
+  reply_to INTEGER REFERENCES comments(id),
+  body TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_comments_card ON comments(card_id);
+
+CREATE TABLE IF NOT EXISTS channels (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY,
+  channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  reply_to INTEGER REFERENCES messages(id),
+  author_id INTEGER REFERENCES actors(id),
+  body TEXT NOT NULL,
+  card_id INTEGER REFERENCES cards(id),
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel_id);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  actor_id INTEGER REFERENCES actors(id),
+  runner TEXT,
+  model TEXT,
+  status TEXT NOT NULL DEFAULT 'running',
+  started_at REAL NOT NULL,
+  ended_at REAL,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  transcript_path TEXT,
+  transcript_sha256 TEXT,
+  summary TEXT,
+  outcome_note TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_card ON attempts(card_id);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE,
+  attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
+  actor_id INTEGER REFERENCES actors(id),
+  type TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_attempt ON events(attempt_id, id);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE,
+  attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'file',
+  filename TEXT NOT NULL,
+  content_type TEXT,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT,
+  storage_path TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_card ON artifacts(card_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_attempt ON artifacts(attempt_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+  kind UNINDEXED,
+  ref_id UNINDEXED,
+  body,
+  tokenize='unicode61'
+);
+"""
+
+
+def now() -> float:
+    return time.time()
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    """Open a connection configured for the swarmboard schema."""
+    conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def init_db(db_path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = connect(db_path)
+    try:
+        conn.executescript(SCHEMA)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """BEGIN IMMEDIATE transaction; commits on success, rolls back on error."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def json_load(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (list, dict)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def json_dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {key: row[key] for key in row.keys()}

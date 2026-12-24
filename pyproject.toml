@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swarmboard"
+version = "0.1.0"
+description = "Minimal kanban + record-keeping substrate for a self-building agent swarm"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Himanshu Goel", email = "himanshu@hgoel.dev" }]
+dependencies = []
+
+[project.scripts]
+swarmboard = "swarmboard.cli:main"
+
+[tool.setuptools]
+packages = ["swarmboard"]
+
+[tool.setuptools.package-data]
+swarmboard = ["static/*"]

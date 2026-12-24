@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>swarmboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand" id="brand">swarmboard</div>
+    <form class="search-form" id="search-form">
+      <input id="search-input" type="search" placeholder="Search cards, comments, attempts, artifacts..." autocomplete="off">
+      <button type="submit">Search</button>
+    </form>
+    <div class="topbar-right">
+      <button id="refresh-btn" class="ghost" title="Refresh">Refresh</button>
+      <span id="actor-badge" class="actor-badge">not signed in</span>
+      <button id="token-btn" class="ghost" title="Set bearer token">Token</button>
+    </div>
+  </header>
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-section">
+        <div class="sidebar-title">Boards</div>
+        <div id="board-list" class="board-list"></div>
+      </div>
+      <div class="sidebar-section">
+        <div class="sidebar-title">Views</div>
+        <button class="nav-btn" data-view="ready">Ready queue</button>
+        <button class="nav-btn" data-view="stats">Stats</button>
+      </div>
+      <div class="sidebar-section" id="sidebar-stats"></div>
+    </aside>
+    <section class="content" id="content"></section>
+  </main>
+  <div id="modal-root"></div>
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
