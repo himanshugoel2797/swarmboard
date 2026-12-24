@@ -589,6 +589,8 @@ def build_context_pack(
     if card is None:
         raise _api_error(404, "card_not_found", f"card {card_id} not found")
     budget = max(64, min(int(budget_tokens or DEFAULT_BUDGET_TOKENS), 32000))
+    # Resolve/validate the configured vector backend so the response reports the real backend name.
+    resolved_backend = get_vector_store(backend).name if (backend or os.environ.get("SWARMBOARD_VECTOR_BACKEND")) else "local"
     items: list[dict[str, Any]] = []
     seen_chunks: set[int] = set()
     seen_core: set[tuple[str, int]] = set()
@@ -712,7 +714,7 @@ def build_context_pack(
         "items": items,
         "citations": citations,
         "text": "\n\n".join(text_parts),
-        "retrieval": {"mode": "hybrid" if q else "structured", "backend": "local"},
+        "retrieval": {"mode": "hybrid" if q else "structured", "backend": resolved_backend},
     }
 
 
