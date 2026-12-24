@@ -184,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # Proxy endpoints (mounted if a proxy instance is configured)
         proxy = getattr(self.server, "proxy", None)
-        if proxy is not None and (path.startswith("/v1/") or path == "/api/proxy/status" or path.startswith("/api/proxy/")):
+        if proxy is not None and (path.startswith("/v1/") or path in ("/api/proxy/status", "/api/proxy/health")):
             handled = proxy.handle_request(self, method, path, q)
             if handled:
                 return
