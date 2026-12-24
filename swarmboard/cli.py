@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, backup as backup_mod, client as client_mod, db, seed as seed_mod, server as server_mod, service, worker as worker_mod
+from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
 from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_duration, fmt_time
 from .service import ApiError
@@ -804,6 +804,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
         max_tokens=getattr(args, "max_tokens", None),
         resume=not getattr(args, "no_resume", False),
         cancel_event=cancel_event,
+        card_id=getattr(args, "card", None),
     )
     try:
         if args.loop:
@@ -857,6 +858,68 @@ def _print_worker_result(result: dict[str, Any], args: argparse.Namespace) -> No
         )
         print("Next: a different actor should verify it: "
               f"`python -m swarmboard client verify {card['id']} --result verified --evidence \"...\"`")
+
+
+def cmd_dispatch(args: argparse.Namespace) -> int:
+    client = SwarmboardClient(
+        url=args.url, token=args.token, token_file=args.token_file, actor=args.actor
+    )
+    workers: list[dict[str, Any]]
+    if args.workers_file:
+        try:
+            with open(args.workers_file, "r", encoding="utf-8") as fh:
+                workers = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print(f"error: cannot read workers file {args.workers_file}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(workers, list) or not workers:
+            print("error: workers file must contain a non-empty JSON list", file=sys.stderr)
+            return 2
+    else:
+        workers = [
+            {
+                "handle": args.actor or "worker",
+                "actor": args.actor,
+                "token": args.token,
+                "token_file": args.token_file,
+            }
+        ]
+    disp = dispatcher_mod.Dispatcher(
+        client,
+        workers,
+        exec_cmd=args.exec,
+        max_slots=args.max_slots,
+        human_reserve=args.human_reserve,
+        max_attempts=args.max_attempts,
+        backoff_seconds=args.backoff_seconds,
+        planner_threshold=args.planner_threshold,
+        planner_cooldown_seconds=args.planner_cooldown,
+        planner_cmd=args.planner_cmd,
+        pause_file=args.pause_file,
+        log_file=args.log_file,
+        lease_seconds=args.lease,
+        workspace_root=args.workspace,
+        model=args.model,
+        poll_seconds=args.poll,
+    )
+    metrics = disp.run(once=args.once, max_ticks=args.max_ticks, poll_seconds=args.poll)
+    if args.json_output:
+        _emit_json(metrics)
+    else:
+        last = metrics.get("last_tick") or {}
+        print(
+            f"dispatcher: ticks={metrics['ticks']} launches={metrics['launches']} "
+            f"worker_exits={metrics['worker_exits']} failures={metrics['worker_failures']} "
+            f"conflicts={metrics['conflicts']} planner_triggers={metrics['planner_triggers']} "
+            f"paused={metrics['paused']}"
+        )
+        if last:
+            print(
+                f"last tick: ready={last.get('ready_count')} active_slots={last.get('active_slots')} "
+                f"budget={last.get('swarm_budget')} free={last.get('free_slots')} "
+                f"launched={len(last.get('launched') or [])} stale_leases={last.get('stale_leases')}"
+            )
+    return 0
 
 
 def cmd_demo(args: argparse.Namespace) -> int:
@@ -1045,6 +1108,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--max-steps", type=int, default=None, help="max adapter-reported steps before failing the attempt")
         p.add_argument("--max-tokens", type=int, default=None, help="max prompt+completion tokens before failing the attempt")
         p.add_argument("--no-resume", action="store_true", help="do not pass the previous attempt's session_id as resume_session_id")
+        p.add_argument("--card", type=int, default=None, help="claim and run this specific card id (dispatcher-directed mode)")
         p.add_argument("--loop", action="store_true", help="keep polling for ready cards")
         p.add_argument("--poll", type=float, default=5.0, help="poll interval seconds with --loop")
         p.set_defaults(func=cmd_worker)
@@ -1059,6 +1123,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_cleanup.add_argument("--dry-run", action="store_true")
     p_cleanup.add_argument("--json", dest="json_output", action="store_true")
     p_cleanup.set_defaults(func=cmd_cleanup)
+
+    p_dispatch = sub.add_parser("dispatch", parents=[client_common], help="dispatcher/scheduler loop: launch runner workers up to the slot budget, retry policy, planner hook, pause file")
+    p_dispatch.add_argument("--workers-file", default=None, help="JSON file with worker configs [{handle, token/token_file/actor, labels, max_slots, exec, model, workspace}]")
+    p_dispatch.add_argument("--exec", default="mock", help="default adapter command for workers (default: mock)")
+    p_dispatch.add_argument("--max-slots", type=int, default=16, help="total slot budget (default 16)")
+    p_dispatch.add_argument("--human-reserve", type=int, default=2, help="slots reserved for human requests (default 2)")
+    p_dispatch.add_argument("--max-attempts", type=int, default=3, help="max failed/preempted attempts per card before skipping (default 3)")
+    p_dispatch.add_argument("--backoff-seconds", type=float, default=30.0, help="backoff after a failed attempt before relaunch (default 30)")
+    p_dispatch.add_argument("--planner-threshold", type=int, default=3, help="trigger planner when ready queue is below this (default 3)")
+    p_dispatch.add_argument("--planner-cooldown", type=float, default=300.0, help="seconds between planner triggers (default 300)")
+    p_dispatch.add_argument("--planner-cmd", default=None, help="external planner hook command (no LLM calls in dispatcher; env SWARMBOARD_PLANNER_*)")
+    p_dispatch.add_argument("--pause-file", default=None, help="pause file path; while it exists no new admissions/planner triggers")
+    p_dispatch.add_argument("--log-file", default=None, help="append JSONL dispatch events to this file")
+    p_dispatch.add_argument("--lease", type=float, default=1800.0, help="claim lease seconds for launched workers")
+    p_dispatch.add_argument("--workspace", default=None, help="workspace root for launched workers")
+    p_dispatch.add_argument("--model", default=None, help="default model for launched workers")
+    p_dispatch.add_argument("--poll", type=float, default=5.0, help="poll interval seconds")
+    p_dispatch.add_argument("--once", action="store_true", help="run a single dispatch tick and exit")
+    p_dispatch.add_argument("--max-ticks", type=int, default=None, help="stop after N ticks")
+    p_dispatch.set_defaults(func=cmd_dispatch)
 
     p_demo = sub.add_parser("demo", help="run a self-contained demo: temp DB + server + mock worker + independent verification")
     p_demo.add_argument("--dir", default=None, help="demo directory (default: temp dir)")
