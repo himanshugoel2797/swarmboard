@@ -23,19 +23,29 @@ def _paths(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, str]]:
     return cfg, paths
 
 
+def _write_token_file(token_file: str, token: str) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(token_file)), exist_ok=True)
+    with open(token_file, "w", encoding="utf-8") as fh:
+        fh.write(token + "\n")
+    try:
+        os.chmod(token_file, 0o600)
+    except OSError:
+        pass
+
+
 def _ensure_operator(conn, handle: str = "operator", token_file: str | None = None) -> tuple[dict[str, Any], bool]:
     row = service._get_actor_by_handle(conn, handle)
     if row is not None:
+        if token_file and not os.path.isfile(token_file):
+            # recover from an interrupted init: issue a fresh token and persist it
+            rotated = service.rotate_actor_token(conn, handle)
+            _write_token_file(token_file, rotated["token"])
+            rotated["recovered_token"] = True
+            return rotated, False
         return service._actor_public(row), False  # type: ignore[return-value]
     created = service.create_actor(conn, handle, "human", "Operator")
     if token_file:
-        os.makedirs(os.path.dirname(os.path.abspath(token_file)), exist_ok=True)
-        with open(token_file, "w", encoding="utf-8") as fh:
-            fh.write(created["token"] + "\n")
-        try:
-            os.chmod(token_file, 0o600)
-        except OSError:
-            pass
+        _write_token_file(token_file, created["token"])
     return created, True
 
 
