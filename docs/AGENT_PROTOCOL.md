@@ -45,16 +45,26 @@ The worker claims a ready card, starts an attempt, creates a workspace with `bri
 `context.json`, runs the adapter command there with environment variables:
 `SWARMBOARD_URL`, `SWARMBOARD_ACTOR` / `SWARMBOARD_TOKEN(_FILE)`, `SWARMBOARD_CARD_ID`,
 `SWARMBOARD_ATTEMPT_ID`, `SWARMBOARD_WORKSPACE`, `SWARMBOARD_BRIEF`, `SWARMBOARD_CONTEXT`,
-`SWARMBOARD_TIMEOUT`. A background heartbeat renews the claim lease while the adapter runs.
-`--exec` is trusted/operator-configured and shell-evaluated; adapters inherit the worker
-environment (including the actor token in token mode) — only run trusted adapters. Workspaces are
-kept under `--workspace` for debugging/audit; clean them up per your retention policy.
+`SWARMBOARD_TIMEOUT`, plus optional `SWARMBOARD_BUDGET_SECONDS`, `SWARMBOARD_MAX_STEPS`,
+`SWARMBOARD_MAX_TOKENS`, `SWARMBOARD_RESUME_SESSION_ID`. `context.json` carries the card, attempt,
+workspace, `resume_session_id` (previous attempt's `session_id`), budget/steps/tokens limits, and
+`previous_attempts`. A background heartbeat renews the claim lease while the adapter runs; the
+runner enforces the wall-clock budget (`--budget-seconds`, default `--timeout`) and adapter-reported
+`--max-steps` / `--max-tokens`, kills the adapter process group on budget expiry or
+cancellation/preemption (attempt finished as `failed` with `budget_exceeded`/`steps_exceeded`/
+`token_budget_exceeded` or `preempted`), redacts the actor token from transcripts/artifacts, and
+records `budget`/`budget_exceeded` events. `--exec` is trusted/operator-configured and
+shell-evaluated; adapters inherit the worker environment (including the actor token in token
+mode) - only run trusted adapters. Workspaces are per-attempt directories under `--workspace`
+(mode 0700 where supported, path-checked) kept for debugging/audit; clean them up per your
+retention policy. Full contract: [ADAPTER_CONTRACT.md](ADAPTER_CONTRACT.md).
 
 The adapter should:
 - do the work in the workspace; write deliverables under `artifacts/` (uploaded recursively);
 - optionally write `result.json`: `{"summary": "...", "session_id": "...", "prompt_tokens": N,
-  "completion_tokens": N, "cost_usd": X, "status": "succeeded|failed|cancelled|preempted"}`
-  (harness session id is stored on the attempt as `session_id`; token metrics become a `model_call` event);
+  "completion_tokens": N, "cost_usd": X, "steps": N, "status": "succeeded|failed|cancelled|preempted"}`
+  (harness session id is stored on the attempt as `session_id` and passed to the next attempt as
+  `resume_session_id`; token metrics become a `model_call` event; `steps` is stored on the attempt);
 - exit 0 for success, non-zero for failure. Explicit `result.json` status wins when it is
   `failed`/`cancelled`/`preempted`; non-zero exit records `cancelled`/`preempted` if requested,
   otherwise `failed` (worker records stdout/stderr as JSONL transcript and finishes accordingly).

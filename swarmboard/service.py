@@ -854,9 +854,20 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
     }
     card["comments"] = _comments_for_card(conn, card_id)
     attempts = conn.execute("SELECT * FROM attempts WHERE card_id=? ORDER BY id", (card_id,)).fetchall()
-    card["attempts"] = [_attempt_public(r) for r in attempts]
     artifacts = conn.execute("SELECT * FROM artifacts WHERE card_id=? ORDER BY id", (card_id,)).fetchall()
-    card["artifacts"] = [_artifact_public(r) for r in artifacts]
+    artifact_rows = [_artifact_public(r) for r in artifacts]
+    by_attempt: dict[int, list[dict[str, Any]]] = {}
+    for art in artifact_rows:
+        if art.get("attempt_id") is not None:
+            by_attempt.setdefault(int(art["attempt_id"]), []).append(art)
+    card["attempts"] = []
+    for r in attempts:
+        a = _attempt_public(r)
+        attached = by_attempt.get(int(r["id"]), [])
+        a["artifacts"] = attached
+        a["transcript_artifacts"] = [x for x in attached if x.get("kind") == "transcript"]
+        card["attempts"].append(a)
+    card["artifacts"] = artifact_rows
     card["events"] = list_events(conn, card_id, limit=event_limit)
     creator = _get_actor_row(conn, int(row["created_by"])) if row["created_by"] is not None else None
     card["creator"] = _actor_public(creator) if creator is not None else None
@@ -1215,7 +1226,23 @@ def start_attempt(
     runner: str | None = None,
     model: str | None = None,
     session_id: str | None = None,
+    budget_seconds: float | None = None,
+    max_steps: int | None = None,
 ) -> dict[str, Any]:
+    if budget_seconds is not None:
+        try:
+            budget_seconds = float(budget_seconds)
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_budget", "budget_seconds must be a number")
+        if budget_seconds <= 0:
+            raise ApiError(400, "invalid_budget", "budget_seconds must be > 0")
+    if max_steps is not None:
+        try:
+            max_steps = int(max_steps)
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_max_steps", "max_steps must be an integer")
+        if max_steps < 1:
+            raise ApiError(400, "invalid_max_steps", "max_steps must be >= 1")
     with db.transaction(conn):
         card = _get_card_row(conn, card_id)
         now = db.now()
@@ -1227,8 +1254,9 @@ def start_attempt(
         ):
             raise ApiError(409, "not_claimed", "card must be actively claimed by the caller before starting an attempt")
         cur = conn.execute(
-            "INSERT INTO attempts (card_id, actor_id, runner, model, session_id, status, started_at) VALUES (?,?,?,?,?,?,?)",
-            (card_id, actor["id"], runner, model, session_id, "running", now),
+            """INSERT INTO attempts (card_id, actor_id, runner, model, session_id, budget_seconds, max_steps, status, started_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (card_id, actor["id"], runner, model, session_id, budget_seconds, max_steps, "running", now),
         )
         attempt_id = int(cur.lastrowid)
         _log_event(
@@ -1237,7 +1265,14 @@ def start_attempt(
             attempt_id=attempt_id,
             actor_id=actor["id"],
             type_="attempt_started",
-            payload={"attempt_id": attempt_id, "runner": runner, "model": model, "session_id": session_id},
+            payload={
+                "attempt_id": attempt_id,
+                "runner": runner,
+                "model": model,
+                "session_id": session_id,
+                "budget_seconds": budget_seconds,
+                "max_steps": max_steps,
+            },
         )
         return _attempt_public(_get_attempt_row(conn, attempt_id))
 
@@ -1367,6 +1402,7 @@ def finish_attempt(
     result_summary: str | None = None,
     release: bool = True,
     session_id: str | None = None,
+    steps: int | None = None,
     notify: Any = None,
 ) -> dict[str, Any]:
     """Finish an attempt.
@@ -1404,8 +1440,8 @@ def finish_attempt(
         new_result_summary = result_summary if result_summary is not None else (summary if summary is not None else card["result_summary"])
 
         conn.execute(
-            "UPDATE attempts SET status=?, ended_at=?, summary=?, outcome_note=?, session_id=COALESCE(?, session_id) WHERE id=?",
-            (status, now, summary, status, session_id, attempt_id),
+            "UPDATE attempts SET status=?, ended_at=?, summary=?, outcome_note=?, session_id=COALESCE(?, session_id), steps=COALESCE(?, steps) WHERE id=?",
+            (status, now, summary, status, session_id, steps, attempt_id),
         )
         if summary:
             _fts_set(conn, "attempt", attempt_id, summary)
@@ -1453,6 +1489,7 @@ def finish_attempt(
                 "card_untouched": not card_touchable,
                 "summary": summary,
                 "session_id": session_id,
+                "steps": steps,
             },
         )
         if card_touchable and new_status != card["status"]:

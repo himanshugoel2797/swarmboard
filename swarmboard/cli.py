@@ -499,7 +499,12 @@ def _client_stats(args: argparse.Namespace) -> int:
 
 def _client_attempt_start(args: argparse.Namespace) -> int:
     result = _make_client(args).start_attempt(
-        args.card_id, runner=args.runner, model=args.model, session_id=args.session_id
+        args.card_id,
+        runner=args.runner,
+        model=args.model,
+        session_id=args.session_id,
+        budget_seconds=getattr(args, "budget_seconds", None),
+        max_steps=getattr(args, "max_steps", None),
     )
     if args.json_output:
         _emit_json(result)
@@ -576,6 +581,7 @@ def _client_attempt_finish(args: argparse.Namespace) -> int:
         result_summary=args.result_summary,
         release=not args.keep_lease,
         session_id=args.session_id,
+        steps=getattr(args, "steps", None),
     )
     if not args.keep_lease:
         c.clear_claim(result["card"]["id"])
@@ -607,33 +613,29 @@ def cmd_worker(args: argparse.Namespace) -> int:
     client = SwarmboardClient(
         url=args.url, token=args.token, token_file=args.token_file, actor=args.actor
     )
-    if args.loop:
-        try:
-            while True:
-                result = worker_mod.run_worker_once(
-                    client,
-                    exec_cmd=args.exec,
-                    workspace_root=args.workspace,
-                    timeout=args.timeout,
-                    runner=args.runner,
-                    model=args.model,
-                    lease_seconds=args.lease,
-                )
-                if result is None:
-                    time.sleep(args.poll)
-                    continue
-                _print_worker_result(result, args)
-        except KeyboardInterrupt:
-            return 0
-    result = worker_mod.run_worker_once(
-        client,
+    worker_kwargs = dict(
         exec_cmd=args.exec,
         workspace_root=args.workspace,
         timeout=args.timeout,
         runner=args.runner,
         model=args.model,
         lease_seconds=args.lease,
+        budget_seconds=getattr(args, "budget_seconds", None),
+        max_steps=getattr(args, "max_steps", None),
+        max_tokens=getattr(args, "max_tokens", None),
+        resume=not getattr(args, "no_resume", False),
     )
+    if args.loop:
+        try:
+            while True:
+                result = worker_mod.run_worker_once(client, **worker_kwargs)
+                if result is None:
+                    time.sleep(args.poll)
+                    continue
+                _print_worker_result(result, args)
+        except KeyboardInterrupt:
+            return 0
+    result = worker_mod.run_worker_once(client, **worker_kwargs)
     if result is None:
         if args.json_output:
             _emit_json(None)
@@ -646,13 +648,23 @@ def cmd_worker(args: argparse.Namespace) -> int:
 
 def _print_worker_result(result: dict[str, Any], args: argparse.Namespace) -> None:
     if getattr(args, "json_output", False):
-        _emit_json({"card": result["card"], "attempt": result["attempt"], "workspace": result["workspace"], "exit_code": result["exit_code"]})
+        _emit_json(
+            {
+                "card": result["card"],
+                "attempt": result["attempt"],
+                "workspace": result["workspace"],
+                "exit_code": result["exit_code"],
+                "reason": result.get("reason"),
+                "session_id": result.get("session_id"),
+            }
+        )
     else:
         card = result["card"]
         attempt = result["attempt"]
+        reason_txt = f" reason={result.get('reason')}" if result.get("reason") else ""
         print(
             f"Worker finished card #{card['id']} attempt #{attempt['id']}: card is now {card['status']} "
-            f"(workspace: {result['workspace']})"
+            f"(workspace: {result['workspace']}{reason_txt})"
         )
         print("Next: a different actor should verify it: "
               f"`python -m swarmboard client verify {card['id']} --result verified --evidence \"...\"`")
@@ -829,16 +841,23 @@ def build_parser() -> argparse.ArgumentParser:
     client_common.add_argument("--actor", default=None, help="actor handle for --auth none mode (default: $SWARMBOARD_ACTOR or operator)")
     client_common.add_argument("--json", action="store_true", dest="json_output", help="print raw JSON")
 
-    p_worker = sub.add_parser("worker", parents=[client_common], help="claim a ready card and run an adapter command (use --exec mock for a demo worker)")
-    p_worker.add_argument("--exec", default="mock", help="adapter command run in the workspace (default: mock built-in worker)")
-    p_worker.add_argument("--workspace", default=None, help="workspace root (default: ./swarmboard-workspaces)")
-    p_worker.add_argument("--timeout", type=float, default=600.0, help="adapter timeout seconds")
-    p_worker.add_argument("--lease", type=float, default=1800.0, help="claim lease seconds (renewed by background heartbeat while running)")
-    p_worker.add_argument("--runner", default=None)
-    p_worker.add_argument("--model", default=None)
-    p_worker.add_argument("--loop", action="store_true", help="keep polling for ready cards")
-    p_worker.add_argument("--poll", type=float, default=5.0, help="poll interval seconds with --loop")
-    p_worker.set_defaults(func=cmd_worker)
+    def add_worker_args(p):
+        p.add_argument("--exec", default="mock", help="adapter command run in the workspace (default: mock built-in worker)")
+        p.add_argument("--workspace", default=None, help="workspace root (default: ./swarmboard-workspaces)")
+        p.add_argument("--timeout", type=float, default=600.0, help="adapter timeout seconds")
+        p.add_argument("--lease", type=float, default=1800.0, help="claim lease seconds (renewed by background heartbeat while running)")
+        p.add_argument("--runner", default=None)
+        p.add_argument("--model", default=None)
+        p.add_argument("--budget-seconds", type=float, default=None, help="wall-clock budget seconds (default: --timeout)")
+        p.add_argument("--max-steps", type=int, default=None, help="max adapter-reported steps before failing the attempt")
+        p.add_argument("--max-tokens", type=int, default=None, help="max prompt+completion tokens before failing the attempt")
+        p.add_argument("--no-resume", action="store_true", help="do not pass the previous attempt's session_id as resume_session_id")
+        p.add_argument("--loop", action="store_true", help="keep polling for ready cards")
+        p.add_argument("--poll", type=float, default=5.0, help="poll interval seconds with --loop")
+        p.set_defaults(func=cmd_worker)
+
+    add_worker_args(sub.add_parser("worker", parents=[client_common], help="claim a ready card and run an adapter command (use --exec mock for a demo worker)"))
+    add_worker_args(sub.add_parser("runner", parents=[client_common], help="production runner loop (alias of worker, with budget/max-steps/max-tokens/resume controls)"))
 
     p_demo = sub.add_parser("demo", help="run a self-contained demo: temp DB + server + mock worker + independent verification")
     p_demo.add_argument("--dir", default=None, help="demo directory (default: temp dir)")
@@ -921,6 +940,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--runner", default=None)
     sp.add_argument("--model", default=None)
     sp.add_argument("--session-id", default=None, help="external harness session id")
+    sp.add_argument("--budget-seconds", type=float, default=None, help="wall-clock budget recorded on the attempt")
+    sp.add_argument("--max-steps", type=int, default=None, help="max adapter steps recorded on the attempt")
     sp.set_defaults(client_handler=_client_attempt_start)
 
     sp = attempt_sub.add_parser("event", parents=[client_common], help="append a structured event to an attempt")
@@ -950,6 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--summary-file", default=None)
     sp.add_argument("--result-summary", default=None)
     sp.add_argument("--session-id", default=None)
+    sp.add_argument("--steps", type=int, default=None, help="steps executed (adapter-reported)")
     sp.add_argument("--keep-lease", action="store_true", help="do not release the card lease on finish")
     sp.set_defaults(client_handler=_client_attempt_finish)
 

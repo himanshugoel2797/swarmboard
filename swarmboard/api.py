@@ -374,7 +374,14 @@ class Handler(BaseHTTPRequestHandler):
             actor = self._auth()
             body = self._json()
             attempt = service.start_attempt(
-                conn, actor, int(m.group(1)), runner=body.get("runner"), model=body.get("model"), session_id=body.get("session_id")
+                conn,
+                actor,
+                int(m.group(1)),
+                runner=body.get("runner"),
+                model=body.get("model"),
+                session_id=body.get("session_id"),
+                budget_seconds=body.get("budget_seconds"),
+                max_steps=body.get("max_steps"),
             )
             return self._send_json(201, attempt)
 
@@ -426,6 +433,7 @@ class Handler(BaseHTTPRequestHandler):
                 result_summary=body.get("result_summary"),
                 release=bool(body.get("release", True)),
                 session_id=body.get("session_id"),
+                steps=body.get("steps"),
                 notify=getattr(self.server, "notify_webhook", None),
             )
             return self._send_json(200, result)

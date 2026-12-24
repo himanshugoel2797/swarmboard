@@ -285,7 +285,13 @@ class SwarmboardClient:
         )
 
     def start_attempt(
-        self, card_id: int, runner: str | None = None, model: str | None = None, session_id: str | None = None
+        self,
+        card_id: int,
+        runner: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        budget_seconds: float | None = None,
+        max_steps: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if runner is not None:
@@ -294,6 +300,10 @@ class SwarmboardClient:
             payload["model"] = model
         if session_id is not None:
             payload["session_id"] = session_id
+        if budget_seconds is not None:
+            payload["budget_seconds"] = budget_seconds
+        if max_steps is not None:
+            payload["max_steps"] = max_steps
         return self.request("POST", f"/api/cards/{int(card_id)}/attempts", json_body=payload)
 
     def attempt_event(self, attempt_id: int, type_: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -339,12 +349,14 @@ class SwarmboardClient:
         result_summary: str | None = None,
         release: bool = True,
         session_id: str | None = None,
+        steps: int | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"status": status, "release": release}
         for key, value in (
             ("summary", summary),
             ("result_summary", result_summary),
             ("session_id", session_id),
+            ("steps", steps),
         ):
             if value is not None:
                 payload[key] = value

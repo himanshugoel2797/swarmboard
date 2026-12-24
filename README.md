@@ -140,16 +140,24 @@ Canonical lifecycle: `Backlog → Ready → In Progress → Review → Done` (+ 
 ## How agents are invoked
 
 1. **Try it:** `python -m swarmboard demo` (mock worker + independent verification).
-2. **Reference worker adapter:** `swarmboard worker [--loop] [--exec CMD] [--lease 1800]` claims a
-   ready card, starts an attempt, writes `brief.md` + `context.json` into a per-attempt workspace,
+2. **Production runner / worker adapter:** `swarmboard runner` (alias `swarmboard worker`)
+   `[--loop] [--exec CMD] [--lease 1800] [--budget-seconds N] [--max-steps N] [--max-tokens N]
+   [--no-resume]` claims a ready card, starts an attempt (recording `budget_seconds`/`max_steps`),
+   writes `brief.md` + `context.json` (card, attempt, workspace, `resume_session_id`,
+   budget/steps/tokens, previous attempts) into a per-attempt workspace under the workspace root,
    runs `CMD` (or built-in `mock`) with env `SWARMBOARD_URL`, `SWARMBOARD_ACTOR`/token,
    `SWARMBOARD_CARD_ID`, `SWARMBOARD_ATTEMPT_ID`, `SWARMBOARD_WORKSPACE`, `SWARMBOARD_BRIEF`,
-   `SWARMBOARD_CONTEXT`, `SWARMBOARD_TIMEOUT`; uploads `artifacts/*`, `result.json` (optional:
-   `summary`, `session_id`, token metrics, `status`), and a JSONL transcript; records metrics and
-   finishes (Review/Ready). A background heartbeat renews the lease while the adapter runs.
-   `--exec` is trusted/operator-configured and shell-evaluated (adapters inherit the env incl. the
-   actor token); workspaces are retained for debugging/audit. See
-   [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md).
+   `SWARMBOARD_CONTEXT`, `SWARMBOARD_TIMEOUT`, optional `SWARMBOARD_BUDGET_SECONDS`,
+   `SWARMBOARD_MAX_STEPS`, `SWARMBOARD_MAX_TOKENS`, `SWARMBOARD_RESUME_SESSION_ID`; uploads
+   `artifacts/*`, `result.json` (optional: `summary`, `session_id`, token metrics, `steps`,
+   `status`), and a JSONL transcript; records metrics/budget events and finishes
+   (Review/Ready). Enforces wall-clock budget (`--budget-seconds`, default `--timeout`), step/token
+   budgets (adapter-reported), lease heartbeats, cancellation/preemption, and redacts the actor
+   token from transcripts/artifacts. `--exec` is trusted/operator-configured and shell-evaluated
+   (adapters inherit the env incl. the actor token); workspaces are retained for debugging/audit.
+   Integration choice + full contract: [docs/ADAPTER_CONTRACT.md](docs/ADAPTER_CONTRACT.md) and
+   [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md); example OpenAI-compatible adapter in
+   `examples/openai_chat_adapter.py`.
 3. **External harnesses:** point `--exec` at an existing harness command (OpenCode, DeepSeek
    Harness `dsh`, custom script) or use the `swarmboard client` CLI interactively. Seed task
    `runner-loop` owns the production harness-integration decision/contract and stores harness
@@ -182,7 +190,7 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 ### Admin/ops CLI
 
 `init [--demo]`, `bootstrap --seed FILE`, `actor create/rotate/disable/list`, `seed import`,
-`serve [--auth none|token] [--host] [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `worker`,
+`serve [--auth none|token] [--host] [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `runner` / `worker`,
 `demo`, `backup`, `restore`.
 
 ## REST API (base)
@@ -205,8 +213,8 @@ Auth depends on mode: `--auth none` uses `X-Swarmboard-Actor` (default operator)
 | POST | `/api/cards/{id}/comment` / `link` | comments / links (cycle-safe deps) |
 | POST | `/api/cards/{id}/verify` | independent verification (`verified`→Done, `disputed`→Ready) |
 | GET | `/api/cards/{id}/events` | append-only timeline |
-| POST | `/api/cards/{id}/attempts` | start attempt (`runner`, `model`, `session_id`) |
-| POST | `/api/attempts/{id}/events` | structured events (`model_call` aggregates tokens/cost) |
+| POST | `/api/cards/{id}/attempts` | start attempt (`runner`, `model`, `session_id`, `budget_seconds`, `max_steps`) |
+| POST | `/api/attempts/{id}/events` | structured events (`model_call` aggregates tokens/cost; `budget`/`budget_exceeded`) |
 | POST | `/api/attempts/{id}/artifacts` / `transcript` | raw uploads (sha256; 25 MiB limit) |
 | POST | `/api/attempts/{id}/finish` | finish attempt (succeeded→Review; failed→Ready; cancelled→Cancelled) |
 | GET | `/api/artifacts/{id}` / `/download` | metadata / download |
