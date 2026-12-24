@@ -125,7 +125,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     lease_seconds=float(worker.get("lease_seconds") or agents_cfg.get("lease_seconds", 1800)),
                     heartbeat_seconds=float(worker.get("heartbeat_seconds") or agents_cfg.get("heartbeat_seconds", 30)),
                     max_steps=int(worker.get("max_steps") or (30 if role == "planner" else agents_cfg.get("max_steps", 30))),
-                    max_tokens=int(worker.get("max_tokens") or (6_000_000 if role == "planner" else (3_000_000 if role == "reviewer" else agents_cfg.get("max_tokens", 1_000_000)))),
+                    max_tokens=int(worker.get("max_tokens") or (8_000_000 if role == "planner" else (4_000_000 if role == "reviewer" else agents_cfg.get("max_tokens", 4_000_000)))),
                     max_attempt_seconds=float(worker.get("max_attempt_seconds") or agents_cfg.get("max_attempt_seconds", 3600)),
                     context_length=context_length,
                     max_output_tokens=max_output,
