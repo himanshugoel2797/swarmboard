@@ -26,6 +26,7 @@ import json
 import mimetypes
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -671,6 +672,21 @@ def cmd_worker(args: argparse.Namespace) -> int:
     client = SwarmboardClient(
         url=args.url, token=args.token, token_file=args.token_file, actor=args.actor
     )
+    cancel_event = threading.Event()
+
+    def _request_cancel(signum, frame):  # noqa: ARG001
+        cancel_event.set()
+
+    old_handlers: dict[int, Any] = {}
+    for signame in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, signame, None)
+        if sig is None:
+            continue
+        try:
+            old_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _request_cancel)
+        except (ValueError, OSError):
+            pass
     worker_kwargs = dict(
         exec_cmd=args.exec,
         workspace_root=args.workspace,
@@ -682,26 +698,36 @@ def cmd_worker(args: argparse.Namespace) -> int:
         max_steps=getattr(args, "max_steps", None),
         max_tokens=getattr(args, "max_tokens", None),
         resume=not getattr(args, "no_resume", False),
+        cancel_event=cancel_event,
     )
-    if args.loop:
-        try:
-            while True:
+    try:
+        if args.loop:
+            while not cancel_event.is_set():
                 result = worker_mod.run_worker_once(client, **worker_kwargs)
                 if result is None:
-                    time.sleep(args.poll)
+                    deadline = time.monotonic() + args.poll
+                    while time.monotonic() < deadline and not cancel_event.is_set():
+                        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
                     continue
                 _print_worker_result(result, args)
-        except KeyboardInterrupt:
             return 0
-    result = worker_mod.run_worker_once(client, **worker_kwargs)
-    if result is None:
-        if args.json_output:
-            _emit_json(None)
-        else:
-            print("no ready cards available")
+        result = worker_mod.run_worker_once(client, **worker_kwargs)
+        if result is None:
+            if args.json_output:
+                _emit_json(None)
+            else:
+                print("no ready cards available")
+            return 0
+        _print_worker_result(result, args)
         return 0
-    _print_worker_result(result, args)
-    return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        for sig, handler in old_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
 
 
 def _print_worker_result(result: dict[str, Any], args: argparse.Namespace) -> None:
