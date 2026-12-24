@@ -242,6 +242,16 @@ class Handler(BaseHTTPRequestHandler):
         if resource == "ideas":
             self._route_ideas(method, actor, conn, parts, q)
             return
+        if resource == "integrations":
+            if len(parts) == 2 and method == "GET":
+                items = service.list_integrations(conn, status=_q_str(q, "status"), project_id=_q_int(q, "project_id"), card_id=_q_int(q, "card_id"), limit=_q_int(q, "limit", 200) or 200)
+                self._send_json(200, {"integrations": items})
+                return
+            if len(parts) == 3 and method == "GET":
+                self._send_json(200, service.get_integration(conn, int(parts[2])))
+                return
+            self._send_error(404, "not_found", "integration route not found")
+            return
         if resource == "cards":
             self._route_cards(method, actor, conn, parts, q)
             return
@@ -540,6 +550,17 @@ class Handler(BaseHTTPRequestHandler):
                 updated = service.cancel_card(conn, actor, card_id, p.get("reason", ""))
             self._send_json(200, updated)
             return
+        if tail == "integrate" and method == "POST" and len(parts) == 4:
+            with db.transaction(conn):
+                result = service.integrate_card(conn, actor, card_id, self.server.storage_dir)
+            self._send_json(200, result)
+            return
+        if tail == "reject-integration" and method == "POST" and len(parts) == 4:
+            p = self._json()
+            with db.transaction(conn):
+                result = service.reject_integration(conn, actor, card_id, p.get("reason", ""))
+            self._send_json(200, result)
+            return
         if tail == "override" and method == "POST" and len(parts) == 4:
             p = self._json()
             with db.transaction(conn):
@@ -755,6 +776,7 @@ class Handler(BaseHTTPRequestHandler):
                     completion_tokens=p.get("completion_tokens"),
                     cost_usd=p.get("cost_usd"),
                     steps=p.get("steps"),
+                    storage_dir=self.server.storage_dir,
                 )
             self._send_json(200, result)
             return

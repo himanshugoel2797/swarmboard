@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import os
 import re
 import secrets
 import sqlite3
+import subprocess
+import tarfile
 from typing import Any
 
 from . import db, transcript as transcript_mod
@@ -2008,6 +2011,9 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
         dict(r, reviewer=_actor_public(_get_actor_row(conn, r["reviewer_actor_id"])) if r["reviewer_actor_id"] is not None else None)
         for r in conn.execute("SELECT * FROM verifications WHERE card_id=? ORDER BY id", (card_id,)).fetchall()
     ]
+    integ = conn.execute("SELECT * FROM integrations WHERE card_id=? ORDER BY id DESC LIMIT 1", (card_id,)).fetchone()
+    card["integration"] = _integration_public(integ) if integ is not None else None
+    card["integrations"] = [_integration_public(r) for r in conn.execute("SELECT * FROM integrations WHERE card_id=? ORDER BY id DESC", (card_id,)).fetchall()]
     card["events"] = list_events(conn, card_id, limit=event_limit)
     return card
 
@@ -2265,6 +2271,7 @@ def finish_attempt(
     completion_tokens: int | None = None,
     cost_usd: float | None = None,
     steps: int | None = None,
+    storage_dir: str | None = None,
 ) -> dict[str, Any]:
     if status not in FINAL_ATTEMPT_STATUSES:
         raise ApiError(400, "invalid_attempt_status", f"status must be one of {FINAL_ATTEMPT_STATUSES}")
@@ -2357,11 +2364,20 @@ def finish_attempt(
         _rollup_epic(conn, card["parent_card_id"], actor["id"])
         updated_card = _get_card_row(conn, card["id"])
         verification_row = conn.execute("SELECT * FROM verifications WHERE id=?", (verification_id,)).fetchone()
-        return {
+        integration_row = None
+        if result == "verified":
+            try:
+                integration_row = _create_integration_for_verified(conn, updated_card, actor["id"], storage_dir)
+            except Exception as exc:  # integration failure must not lose the verification
+                _log_event(conn, card_id=int(card["id"]), attempt_id=attempt_id, actor_id=actor["id"], type_="integration_error", payload={"error": str(exc)[:300]})
+        out = {
             "attempt": _attempt_public(_get_attempt_row(conn, attempt_id)),
             "card": _card_public(conn, updated_card),
             "verification": dict(verification_row),
         }
+        if integration_row is not None:
+            out["integration"] = _integration_public(integration_row)
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -2713,6 +2729,14 @@ def get_attention(conn: sqlite3.Connection) -> dict[str, Any]:
     ).fetchall()
     for r in rows:
         items.append({"type": "plan_requested", "severity": "low", "card_id": int(r["id"]), "project_id": int(r["project_id"]), "title": r["title"], "detail": "plan requested; waiting for a planner agent", "updated_at": r["updated_at"]})
+    integ_rows = conn.execute(
+        """SELECT i.*, c.title AS card_title FROM integrations i JOIN cards c ON c.id=i.card_id
+           WHERE i.status IN ('pending','conflict','protected_path_violation','failed') ORDER BY i.id DESC LIMIT 100"""
+    ).fetchall()
+    for r in integ_rows:
+        sev = "medium" if r["status"] == "pending" else "high"
+        detail = f"integration {r['status']}" + (f" — {r['error']}" if r["error"] else "") + (f" (branch {r['branch']})" if r["branch"] else "")
+        items.append({"type": "integration_pending" if r["status"] == "pending" else "integration_problem", "severity": sev, "card_id": int(r["card_id"]), "project_id": int(r["project_id"]), "title": r["card_title"], "detail": detail, "integration_id": int(r["id"]), "updated_at": r["created_at"]})
     rows = conn.execute("SELECT * FROM projects WHERE COALESCE(paused,0)=1 ORDER BY updated_at DESC").fetchall()
     for r in rows:
         items.append({"type": "project_paused", "severity": "low", "project_id": int(r["id"]), "title": r["name"], "detail": "project paused by human", "updated_at": r["updated_at"]})
@@ -2762,4 +2786,318 @@ def list_proxy_usage(conn: sqlite3.Connection, limit: int = 100) -> dict[str, An
         "by_class": {r["class"] or "unknown": {"requests": int(r["n"]), "prompt_tokens": int(r["p"]), "completion_tokens": int(r["c"])} for r in by_class},
         "items": [dict(r) for r in rows],
     }
+
+
+# ---------------------------------------------------------------------------
+# integration / merge pipeline (patch/commit/branch from verified workspace)
+
+
+def _is_protected_path(rel: str, patterns: list[str]) -> bool:
+    rel = str(rel or "").replace("\\", "/").lstrip("/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    for pat in patterns:
+        if pat.endswith("/"):
+            base = pat.rstrip("/")
+            if rel == base or rel.startswith(base + "/"):
+                return True
+        else:
+            if rel == pat or rel.startswith(pat + "/"):
+                return True
+    return False
+
+
+def _git_run(repo: str, args: list[str], *, env: dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
+    e = dict(os.environ)
+    e.setdefault("GIT_TERMINAL_PROMPT", "0")
+    if env:
+        e.update(env)
+    return subprocess.run(["git", "-C", repo] + args, capture_output=True, text=True, timeout=timeout, env=e)
+
+
+def _integration_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    d = dict(row)
+    d["files_changed"] = db.json_load(d.get("files_changed"), [])
+    return d
+
+
+def get_integration(conn: sqlite3.Connection, integration_id: int) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM integrations WHERE id=?", (int(integration_id),)).fetchone()
+    if row is None:
+        raise ApiError(404, "integration_not_found", f"integration {integration_id} not found")
+    return _integration_public(row)
+
+
+def list_integrations(conn: sqlite3.Connection, *, status: str | None = None, project_id: int | None = None, card_id: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if status:
+        where.append("status=?")
+        params.append(status)
+    if project_id is not None:
+        where.append("project_id=?")
+        params.append(int(project_id))
+    if card_id is not None:
+        where.append("card_id=?")
+        params.append(int(card_id))
+    sql = "SELECT * FROM integrations"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(max(1, min(int(limit), 1000)))
+    return [_integration_public(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def _latest_builder_attempt(conn: sqlite3.Connection, card_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status='succeeded' ORDER BY id DESC LIMIT 1",
+        (int(card_id),),
+    ).fetchone()
+
+
+def _workspace_tar_artifact(conn: sqlite3.Connection, attempt_id: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM artifacts WHERE attempt_id=? AND kind='workspace' AND filename='workspace-files.tar.gz' ORDER BY id DESC LIMIT 1",
+        (int(attempt_id),),
+    ).fetchone()
+
+
+def _read_workspace_tar(full_path: str) -> dict[str, tuple[bytes, int]]:
+    files: dict[str, tuple[bytes, int]] = {}
+    with tarfile.open(full_path, "r:gz") as tar:
+        for m in tar.getmembers():
+            if not m.isfile():
+                continue
+            name = m.name.replace("\\", "/").lstrip("./")
+            if not name or name.startswith("artifacts/") or name.startswith(".git/") or ".." in name.split("/"):
+                continue
+            fh = tar.extractfile(m)
+            if fh is None:
+                continue
+            files[name] = (fh.read(), int(m.mode or 0o644) & 0o777)
+    return files
+
+
+def _repo_files(repo_path: str) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    for root, dirs, files in os.walk(repo_path):
+        dirs[:] = [d for d in dirs if d not in (".git", "artifacts")]
+        for name in files:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, repo_path).replace(os.sep, "/")
+            try:
+                with open(full, "rb") as fh:
+                    out[rel] = fh.read()
+            except OSError:
+                pass
+    return out
+
+
+def _workspace_changes(conn: sqlite3.Connection, project: sqlite3.Row, attempt_id: int, storage_dir: str) -> tuple[dict[str, tuple[bytes, int]], dict[str, bytes], list[str], list[str]]:
+    art = _workspace_tar_artifact(conn, attempt_id)
+    if art is None:
+        raise ApiError(409, "no_workspace_artifact", f"attempt {attempt_id} has no workspace-files.tar.gz artifact")
+    meta, full = artifact_file(conn, int(art["id"]), storage_dir)
+    tar_files = _read_workspace_tar(full)
+    repo_path = str(project["repo_path"] or "")
+    repo_files = _repo_files(repo_path) if os.path.isdir(repo_path) else {}
+    changed: list[str] = []
+    for name, (data, _mode) in tar_files.items():
+        if name not in repo_files or repo_files[name] != data:
+            changed.append(name)
+    for name in repo_files:
+        if name not in tar_files:
+            changed.append(name)
+    changed = sorted(set(changed))
+    patterns = [".github/workflows/", ".forgejo/workflows/"] + [str(x) for x in db.json_load(project["protected_paths"], [])]
+    violations = [c for c in changed if _is_protected_path(c, patterns)]
+    return tar_files, repo_files, changed, violations
+
+
+def _record_integration_event(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, event_type: str, extra: dict[str, Any] | None = None) -> None:
+    payload = {"integration_id": int(integ["id"]), "card_id": int(integ["card_id"]), "status": integ["status"], "branch": integ["branch"], "commit_sha": integ["commit_sha"], "policy": integ["policy"]}
+    if extra:
+        payload.update(extra)
+    _log_event(conn, card_id=int(integ["card_id"]), actor_id=actor_id, type_=event_type, payload=payload)
+
+
+def _update_integration(conn: sqlite3.Connection, integration_id: int, **fields: Any) -> sqlite3.Row:
+    sets = ", ".join(f"{k}=?" for k in fields)
+    conn.execute(f"UPDATE integrations SET {sets} WHERE id=?", list(fields.values()) + [integration_id])
+    return conn.execute("SELECT * FROM integrations WHERE id=?", (integration_id,)).fetchone()
+
+
+def _merge_integration_branch(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None) -> sqlite3.Row:
+    project = _get_project_row(conn, int(integ["project_id"]))
+    repo_path = str(project["repo_path"] or "")
+    target = str(integ["target_branch"] or project["merge_target"] or "main")
+    branch = str(integ["branch"] or "")
+    if not branch:
+        return _update_integration(conn, int(integ["id"]), status="failed", error="missing_branch", actor_id=actor_id)
+    r = _git_run(repo_path, ["checkout", target])
+    if r.returncode != 0:
+        return _update_integration(conn, int(integ["id"]), status="failed", error=f"checkout_failed: {(r.stderr or r.stdout).strip()[:300]}", actor_id=actor_id)
+    env = {"GIT_AUTHOR_NAME": "swarmboard", "GIT_AUTHOR_EMAIL": "swarmboard@local", "GIT_COMMITTER_NAME": "swarmboard", "GIT_COMMITTER_EMAIL": "swarmboard@local"}
+    m = _git_run(repo_path, ["merge", "--no-ff", branch, "-m", f"swarmboard: integrate card #{int(integ['card_id'])} ({branch})"], env=env)
+    if m.returncode != 0:
+        _git_run(repo_path, ["merge", "--abort"])
+        return _update_integration(conn, int(integ["id"]), status="conflict", error=f"merge_conflict: {(m.stderr or m.stdout).strip()[:300]}", actor_id=actor_id)
+    sha = _git_run(repo_path, ["rev-parse", "HEAD"]).stdout.strip()
+    row = _update_integration(conn, int(integ["id"]), status="integrated", integrated_at=db.now(), actor_id=actor_id, error=None, commit_sha=sha or integ["commit_sha"])
+    _edge_add(conn, "card", int(integ["card_id"]), "project", int(integ["project_id"]), "integrated_as", actor_id, metadata={"integration_id": int(integ["id"]), "branch": branch, "commit_sha": sha or integ["commit_sha"], "target_branch": target})
+    _record_integration_event(conn, row, actor_id, "integration_completed", {"target_branch": target, "merge_commit": sha})
+    return row
+
+
+def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool) -> sqlite3.Row:
+    """Create branch/commit from the verified workspace snapshot; optionally merge into merge_target."""
+    project = _get_project_row(conn, int(integ["project_id"]))
+    repo_path = str(project["repo_path"] or "")
+    if not repo_path or not os.path.isdir(os.path.join(repo_path, ".git")):
+        row = _update_integration(conn, int(integ["id"]), status="failed", error="repo_not_git: project repo_path is missing or not a git repository", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    # pending row that already has a branch/commit: just merge if asked
+    if integ["status"] == "pending" and integ["commit_sha"] and integ["branch"] and merge_now:
+        return _merge_integration_branch(conn, integ, actor_id)
+    attempt_id = int(integ["attempt_id"])
+    try:
+        tar_files, _repo_files_map, changed, violations = _workspace_changes(conn, project, attempt_id, storage_dir)
+    except ApiError as exc:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"{exc.code}: {exc.message}", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    if violations:
+        row = _update_integration(conn, int(integ["id"]), status="protected_path_violation", error="protected paths modified: " + ", ".join(violations[:10]), files_changed=db.json_dump(changed), actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_blocked", {"reason": "protected_path_violation", "files": violations[:20]})
+        return row
+    if not changed:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error="no_changes: workspace matches repository", files_changed="[]", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    status_porcelain = _git_run(repo_path, ["status", "--porcelain"]).stdout.strip()
+    if status_porcelain:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error="repo_dirty: project repository working tree has uncommitted changes", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    target = str(project["merge_target"] or project["base_branch"] or "main")
+    if _git_run(repo_path, ["rev-parse", "--verify", target]).returncode != 0:
+        target = str(project["base_branch"] or "main")
+        if _git_run(repo_path, ["rev-parse", "--verify", target]).returncode != 0:
+            row = _update_integration(conn, int(integ["id"]), status="failed", error=f"target_branch_missing: {target}", actor_id=actor_id)
+            _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+            return row
+    branch = f"swarm/card-{int(integ['card_id'])}-attempt-{attempt_id}"
+    r = _git_run(repo_path, ["checkout", target])
+    if r.returncode != 0:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"checkout_failed: {(r.stderr or r.stdout).strip()[:300]}", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    r = _git_run(repo_path, ["checkout", "-B", branch, target])
+    if r.returncode != 0:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"branch_failed: {(r.stderr or r.stdout).strip()[:300]}", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    # apply snapshot changes to the project repository
+    try:
+        for rel, (data, mode) in tar_files.items():
+            full = os.path.join(repo_path, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as fh:
+                fh.write(data)
+            try:
+                os.chmod(full, mode)
+            except OSError:
+                pass
+        for rel in changed:
+            if rel not in tar_files:
+                full = os.path.join(repo_path, rel)
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
+    except OSError as exc:
+        _git_run(repo_path, ["checkout", "--", "."])
+        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"apply_failed: {exc}", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    actor_row = _get_actor_row(conn, actor_id) if actor_id is not None else None
+    handle = actor_row["handle"] if actor_row is not None else "swarmboard"
+    env = {"GIT_AUTHOR_NAME": handle, "GIT_AUTHOR_EMAIL": f"{handle}@swarmboard.local", "GIT_COMMITTER_NAME": handle, "GIT_COMMITTER_EMAIL": f"{handle}@swarmboard.local"}
+    _git_run(repo_path, ["add", "-A"])
+    card_row = _get_card_row(conn, int(integ["card_id"]))
+    c = _git_run(repo_path, ["commit", "-m", f"swarmboard: card #{int(integ['card_id'])} {card_row['title']} (attempt #{attempt_id})"], env=env)
+    if c.returncode != 0:
+        _git_run(repo_path, ["checkout", target])
+        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"commit_failed: {(c.stderr or c.stdout).strip()[:300]}", files_changed=db.json_dump(changed), actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    commit_sha = _git_run(repo_path, ["rev-parse", "HEAD"]).stdout.strip()
+    row = _update_integration(conn, int(integ["id"]), branch=branch, commit_sha=commit_sha, target_branch=target, files_changed=db.json_dump(changed), diff_sha256=hashlib.sha256(db.json_dump(changed).encode()).hexdigest(), error=None, actor_id=actor_id)
+    _record_integration_event(conn, row, actor_id, "integration_branch_created", {"files": changed[:50], "target_branch": target})
+    if merge_now:
+        return _merge_integration_branch(conn, row, actor_id)
+    _git_run(repo_path, ["checkout", target])
+    return conn.execute("SELECT * FROM integrations WHERE id=?", (int(integ["id"]),)).fetchone()
+
+
+def _create_integration_for_verified(conn: sqlite3.Connection, card_row: sqlite3.Row, actor_id: int | None, storage_dir: str | None) -> sqlite3.Row | None:
+    builder = _latest_builder_attempt(conn, int(card_row["id"]))
+    if builder is None:
+        return None
+    board = _get_board_row(conn, int(card_row["board_id"]))
+    project = _get_project_row(conn, int(board["project_id"]))
+    policy = "auto" if not bool(project["merge_requires_approval"]) else "human_approval"
+    existing = conn.execute("SELECT * FROM integrations WHERE card_id=? AND attempt_id=?", (int(card_row["id"]), int(builder["id"]))).fetchone()
+    if existing is not None:
+        return existing
+    cur = conn.execute(
+        "INSERT INTO integrations (card_id, attempt_id, project_id, target_branch, status, policy, created_at) VALUES (?,?,?,?,?,?,?)",
+        (int(card_row["id"]), int(builder["id"]), int(project["id"]), str(project["merge_target"] or project["base_branch"] or "main"), "pending", policy, db.now()),
+    )
+    integ = conn.execute("SELECT * FROM integrations WHERE id=?", (int(cur.lastrowid),)).fetchone()
+    _record_integration_event(conn, integ, actor_id, "integration_requested", {"policy": policy})
+    if policy == "auto" and storage_dir:
+        return _do_integrate(conn, integ, actor_id, storage_dir, merge_now=True)
+    return integ
+
+
+def integrate_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, storage_dir: str) -> dict[str, Any]:
+    """Human/planner integrates a verified card's workspace snapshot into the project repository/branch."""
+    _require_human_or_planner(actor)
+    card = _get_card_row(conn, int(card_id))
+    if card["status"] != "Done":
+        raise ApiError(409, "not_done", f"only Done cards can be integrated (currently {card['status']})")
+    integ = conn.execute("SELECT * FROM integrations WHERE card_id=? ORDER BY id DESC LIMIT 1", (int(card_id),)).fetchone()
+    if integ is None or integ["status"] in ("rejected", "failed", "conflict", "protected_path_violation"):
+        builder = _latest_builder_attempt(conn, int(card_id))
+        if builder is None:
+            raise ApiError(409, "no_builder_attempt", "card has no succeeded builder attempt to integrate")
+        board = _get_board_row(conn, int(card["board_id"]))
+        project = _get_project_row(conn, int(board["project_id"]))
+        cur = conn.execute(
+            "INSERT INTO integrations (card_id, attempt_id, project_id, target_branch, status, policy, created_at) VALUES (?,?,?,?,?,?,?)",
+            (int(card_id), int(builder["id"]), int(project["id"]), str(project["merge_target"] or project["base_branch"] or "main"), "pending", "human_approval", db.now()),
+        )
+        integ = conn.execute("SELECT * FROM integrations WHERE id=?", (int(cur.lastrowid),)).fetchone()
+    if integ["status"] == "integrated":
+        return {"integration": _integration_public(integ), "card": _card_public(conn, card)}
+    if integ["status"] == "pending" and integ["commit_sha"] and integ["branch"]:
+        row = _merge_integration_branch(conn, integ, actor["id"])
+    else:
+        row = _do_integrate(conn, integ, actor["id"], storage_dir, merge_now=True)
+    return {"integration": _integration_public(row), "card": _card_public(conn, _get_card_row(conn, int(card_id)))}
+
+
+def reject_integration(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, reason: str = "") -> dict[str, Any]:
+    _require_human_or_planner(actor)
+    integ = conn.execute("SELECT * FROM integrations WHERE card_id=? ORDER BY id DESC LIMIT 1", (int(card_id),)).fetchone()
+    if integ is None:
+        raise ApiError(404, "no_integration", f"card {card_id} has no integration record")
+    if integ["status"] not in ("pending",):
+        raise ApiError(409, "invalid_integration_state", f"integration is {integ['status']}")
+    row = _update_integration(conn, int(integ["id"]), status="rejected", error=(reason or "rejected by human")[:500], actor_id=actor["id"])
+    _record_integration_event(conn, row, actor["id"], "integration_rejected", {"reason": reason})
+    return _integration_public(row)
+
 

@@ -373,6 +373,21 @@ class AgentRuntime:
                     raise AgentError(f"proxy repeatedly unavailable: {code}")
                 continue
             msg = str((err or {}).get("message") or net_err or f"proxy HTTP {status}")
+            # transient upstream/network errors: bounded retry with backoff (429/5xx/connection errors)
+            if status in (429, 500, 502, 503, 504) and net_err is not None or (status in (429, 500, 502, 503, 504) and code not in ("swarm_paused", "swarm_busy", "human_busy", "context_too_long")):
+                if attempts <= 5:
+                    delay = min(20.0, float(2 ** min(attempts, 4)))
+                    try:
+                        if headers.get("retry-after"):
+                            delay = min(30.0, max(0.2, float(headers.get("retry-after"))))
+                    except Exception:
+                        pass
+                    try:
+                        service.append_attempt_event(self.conn, self.actor, ctx["attempt_id"], "model_retry", {"status": status, "code": code, "attempt": attempts, "delay": delay})
+                    except Exception:
+                        pass
+                    time.sleep(delay)
+                    continue
             raise AgentError(f"model call failed ({status}/{code}): {msg}")
 
     def _workspace_artifacts(self, workspace: str) -> list[dict[str, Any]]:
@@ -425,20 +440,34 @@ class AgentRuntime:
         try:
             meta, full = service.artifact_file(self.conn, int(row["id"]), self.storage_dir)
             ws = os.path.realpath(workspace)
+            names: set[str] = set()
             with tarfile.open(full, "r:gz") as tar:
                 for member in tar.getmembers():
                     if not member.isfile():
                         continue
-                    target = os.path.realpath(os.path.join(ws, member.name))
+                    rel = member.name.replace("\\", "/")
+                    if rel.startswith("artifacts/") or rel.startswith(".git/") or ".." in rel.split("/"):
+                        continue
+                    target = os.path.realpath(os.path.join(ws, rel))
                     if os.path.commonpath([ws, target]) != ws:
                         continue
-                    if member.name.startswith("artifacts/"):
-                        continue
+                    names.add(rel)
                     os.makedirs(os.path.dirname(target), exist_ok=True)
                     src = tar.extractfile(member)
                     if src is not None:
                         with open(target, "wb") as fh:
                             fh.write(src.read())
+            # exact snapshot: remove files that existed in the base repo but not in the builder workspace
+            for root, dirs, files in os.walk(ws):
+                dirs[:] = [d for d in dirs if d not in (".git", "artifacts")]
+                for name in files:
+                    full_path = os.path.join(root, name)
+                    rel = os.path.relpath(full_path, ws).replace(os.sep, "/")
+                    if rel not in names:
+                        try:
+                            os.remove(full_path)
+                        except OSError:
+                            pass
         except Exception:
             pass
 
@@ -769,6 +798,7 @@ class AgentRuntime:
                     completion_tokens=completion_tokens,
                     cost_usd=cost_usd,
                     steps=steps,
+                    storage_dir=self.storage_dir,
                 )
             else:
                 res = service.finish_attempt(
@@ -783,6 +813,7 @@ class AgentRuntime:
                     completion_tokens=completion_tokens,
                     cost_usd=cost_usd,
                     steps=steps,
+                    storage_dir=self.storage_dir,
                 )
             return {
                 "mode": mode,

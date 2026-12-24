@@ -271,6 +271,28 @@ CREATE TABLE IF NOT EXISTS idea_comments (
 
 CREATE INDEX IF NOT EXISTS idx_idea_comments_idea ON idea_comments(idea_id);
 
+CREATE TABLE IF NOT EXISTS integrations (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  attempt_id INTEGER REFERENCES attempts(id),
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  branch TEXT,
+  commit_sha TEXT,
+  target_branch TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','integrated','rejected','conflict','protected_path_violation','failed')),
+  policy TEXT NOT NULL DEFAULT 'human_approval',
+  actor_id INTEGER REFERENCES actors(id),
+  error TEXT,
+  diff_sha256 TEXT,
+  files_changed TEXT NOT NULL DEFAULT '[]',
+  created_at REAL NOT NULL,
+  integrated_at REAL,
+  UNIQUE(card_id, attempt_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_integrations_card ON integrations(card_id);
+CREATE INDEX IF NOT EXISTS idx_integrations_status ON integrations(status);
+
 CREATE TABLE IF NOT EXISTS proxy_usage (
   id INTEGER PRIMARY KEY,
   ts REAL NOT NULL,

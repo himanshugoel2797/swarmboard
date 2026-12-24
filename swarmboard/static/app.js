@@ -629,7 +629,7 @@ function openPromoteIdeaProjectForm() {
     if (!a) return "";
     const items = a.items || [];
     return `<div class="panel"><h3>Needs attention (${a.count || 0})</h3>
-      ${items.length ? `<div class="list">${items.map((it) => `<div class="art-item"><span class="pill ${it.severity === "high" ? "status-Blocked" : (it.severity === "medium" ? "status-NeedsImprovement" : "status-Pending")}">${esc(it.severity)}</span><b>${esc(it.type)}</b>${it.card_id ? `<a href="#/card/${it.card_id}" data-action="open-card" data-id="${it.card_id}">#${it.card_id} ${esc(it.title || "")}</a>` : `<span>${esc(it.title || "")}</span>`}<span class="muted">${esc(it.detail || "")}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(it.updated_at)}</span></div>`).join("")}</div>` : `<div class="muted" style="font-size:12.5px">Nothing needs human attention.</div>`}
+      ${items.length ? `<div class="list">${items.map((it) => `<div class="art-item"><span class="pill ${it.severity === "high" ? "status-Blocked" : (it.severity === "medium" ? "status-NeedsImprovement" : "status-Pending")}">${esc(it.severity)}</span><b>${esc(it.type)}</b>${it.card_id ? `<a href="#/card/${it.card_id}" data-action="open-card" data-id="${it.card_id}">#${it.card_id} ${esc(it.title || "")}</a>` : `<span>${esc(it.title || "")}</span>`}<span class="muted">${esc(it.detail || "")}</span><span class="grow"></span>${(isHuman() || (state.whoami && state.whoami.role === "planner")) && it.card_id && it.type === "blocked_card" ? `<button class="btn btn-xs btn-ghost" data-action="unblock-attention" data-id="${it.card_id}">Unblock / retry</button>` : ""}${(isHuman() || (state.whoami && state.whoami.role === "planner")) && it.card_id && (it.type === "integration_pending" || it.type === "integration_problem") ? `<button class="btn btn-xs" data-action="integrate-card" data-id="${it.card_id}">Integrate</button>` : ""}<span class="faint" style="font-size:11.5px">${timeAgo(it.updated_at)}</span></div>`).join("")}</div>` : `<div class="muted" style="font-size:12.5px">Nothing needs human attention.</div>`}
     </div>`;
   }
 
@@ -771,6 +771,16 @@ function openPromoteIdeaProjectForm() {
       if (!["Done", "Cancelled", "Promoted"].includes(c.status)) btns.push(`<button class="btn btn-sm btn-ghost" data-action="block-card">Block</button>`);
       if (!["Done", "Cancelled"].includes(c.status)) btns.push(`<button class="btn btn-sm btn-ghost" data-action="cancel-card">Cancel</button>`);
     }
+    const manager = human || (state.whoami && state.whoami.role === "planner");
+    if (manager && c.status === "Done" && c.integration) {
+      const st = c.integration.status;
+      if (st === "pending") {
+        btns.push(`<button class="btn btn-sm btn-ok" data-action="integrate-card">Integrate (${esc(c.integration.branch || "branch")} → ${esc(c.integration.target_branch || "target")})</button>`);
+        btns.push(`<button class="btn btn-sm btn-ghost" data-action="reject-integration">Reject integration</button>`);
+      } else if (["failed", "conflict", "protected_path_violation"].includes(st)) {
+        btns.push(`<button class="btn btn-sm btn-warn" data-action="integrate-card">Retry integration</button>`);
+      }
+    }
     if (human) {
       if (c.status === "Blocked") btns.push(`<button class="btn btn-sm btn-ghost" data-action="unblock-card">Unblock</button>`);
       btns.push(`<button class="btn btn-sm btn-ghost" data-action="override-card">Override status…</button>`);
@@ -819,6 +829,7 @@ function openPromoteIdeaProjectForm() {
           <dt>Changes</dt><dd>${(c.artifacts || []).filter((a) => a.kind === "diff" || a.kind === "workspace").map((a) => `<a href="/api/artifacts/${a.id}/download" target="_blank" rel="noopener">${esc(a.filename)}</a> <span class="faint">${fmtBytes(a.size_bytes)}</span>`).join(" · ") || `<span class="faint">no workspace artifacts yet</span>`}</dd>
           <dt>Verification</dt><dd>${(c.verifications || []).length ? c.verifications.slice().reverse().map((v) => `<span class="pill ${v.result === "verified" ? "status-Done" : (v.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(v.result)} · ${esc(v.reviewer ? v.reviewer.handle : "?")}</span>`).join(" ") : `<span class="faint">not verified yet</span>`}</dd>
           <dt>Cost</dt><dd>${fmtNum((c.attempts || []).reduce((n, a) => n + (a.prompt_tokens || 0) + (a.completion_tokens || 0), 0))} tokens · $${((c.attempts || []).reduce((n, a) => n + Number(a.cost_usd || 0), 0)).toFixed(4)}</dd>
+          <dt>Integration</dt><dd>${c.integration ? `<span class="pill ${c.integration.status === "integrated" ? "status-Done" : (c.integration.status === "pending" ? "status-Pending" : "status-Blocked")}">${esc(c.integration.status)}</span> <span class="faint mono" style="font-size:11.5px">${c.integration.branch ? esc(c.integration.branch) + " → " + esc(c.integration.target_branch || "target") : ""}${c.integration.commit_sha ? " · " + esc(String(c.integration.commit_sha).slice(0, 12)) : ""}${c.integration.error ? " · " + esc(c.integration.error) : ""}</span>` : `<span class="faint">—</span>`}</dd>
         </dl>
       </div>
       <div class="section"><h3>Details</h3>
@@ -1092,6 +1103,29 @@ function openPromoteIdeaProjectForm() {
         case "open-idea": return openIdea(Number(el.dataset.id));
         case "plan-project": return planProject(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId);
         case "edit-project-policy": return openEditProjectPolicy(Number(el.dataset.projectId || state.projectId));
+        case "integrate-card": {
+          const cid = Number(el.dataset.id || state.cardId);
+          const r = await api("POST", `/api/cards/${cid}/integrate`, {});
+          const ig = r.integration || {};
+          toast(`Integration: ${ig.status}${ig.branch ? " · " + ig.branch : ""}${ig.error ? " · " + ig.error : ""}`, ig.status === "integrated" ? "ok" : "err");
+          if (state.cardId === cid) await reloadCard();
+          if (state.view === "status") await renderStatus(); else if (state.view === "board") await renderBoard();
+          return;
+        }
+        case "reject-integration": {
+          const cid = Number(state.cardId);
+          return openSimpleReason("Reject integration", "Reason", async (reason) => {
+            await api("POST", `/api/cards/${cid}/reject-integration`, { reason });
+            closeModal(); toast("Integration rejected", "ok"); await reloadCard(); if (state.view === "status") await renderStatus();
+          });
+        }
+        case "unblock-attention": {
+          const cid = Number(el.dataset.id);
+          await api("POST", `/api/cards/${cid}/unblock`, { reason: "unblocked from attention inbox" });
+          toast(`Card #${cid} unblocked → Pending`, "ok");
+          await renderStatus();
+          return;
+        }
         case "pause-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, true);
         case "resume-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, false);
         case "promote-idea-project": return openPromoteIdeaProjectForm();

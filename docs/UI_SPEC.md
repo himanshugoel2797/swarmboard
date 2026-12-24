@@ -22,7 +22,7 @@ Vanilla JS SPA served by the board server (`/`, `/static/app.js`, `/static/style
 Header: `#id title`, status/kind/lease badges, close. Action bar contextual to actor + state: Approve, Promote, Claim, Claim review, Resume improvement, Finish succeeded/failed, Verify → Done, Needs improvement, Release, Edit, Block, Cancel, Unblock, Override status (human, reason required).
 
 Tabs:
-- **Overview** — description, acceptance criteria, verification instructions, result summary, **Provenance** (project origin idea, planned_by plan card, attempts with actor/model/tokens, workspace diff artifacts, verification results, cost), details (board/project, parent, creator, builder + session, owner + lease, reviewer + lease, priority, dependencies, links), add link/dependency form, children list (epic), verification history (append-only records with evidence).
+- **Overview** — description, acceptance criteria, verification instructions, result summary, **Provenance** (project origin idea, planned_by plan card, attempts with actor/model/tokens, workspace diff artifacts, verification results, cost, integration status/branch/commit), details; Done cards with pending integration show "Integrate" / "Reject integration" actions for humans/planners. (board/project, parent, creator, builder + session, owner + lease, reviewer + lease, priority, dependencies, links), add link/dependency form, children list (epic), verification history (append-only records with evidence).
 - **Discussion** — threaded comments with reply.
 - **Attempts** — separate work/improvement/review attempts with kind/status/actor/model/session/tokens/cost/steps/resumed-from/summary/error; View transcript (modal viewer) + Download JSONL.
 - **Artifacts** — kind, filename, size, sha256, open/download.
