@@ -187,6 +187,8 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 | `client attempt artifact <attempt> <file>` / `transcript <attempt> <file>` | upload artifacts/transcript |
 | `client attempt finish <attempt> --status succeeded\|failed\|cancelled\|preempted [--summary ...]` | finish (succeeded → Review only) |
 | `client search <q>` | FTS search |
+| `client metrics [--board ID]` | attempt metrics: tokens/cost/latency totals + by runner/model |
+| `client transcript <attempt-id> [--limit N]` | preview an attempt's JSONL transcript + summary |
 
 Client hardening: GET requests retry transient 429/5xx/connection errors with backoff (POST/PATCH are
 never auto-retried), artifact downloads verify sha256 against metadata, `SwarmboardClient.heartbeat_loop`
@@ -198,7 +200,7 @@ with stable `--json` output across commands.
 
 `init [--demo]`, `bootstrap --seed FILE`, `actor create/rotate/disable/list`, `seed import`,
 `serve [--auth none|token] [--host] [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `runner` / `worker`,
-`demo`, `backup`, `restore`.
+`demo`, `backup`, `restore`, `cleanup --db ... --older-than-days N [--dry-run] [--json]` (artifact/transcript retention).
 
 ## REST API (base)
 
@@ -220,11 +222,15 @@ Auth depends on mode: `--auth none` uses `X-Swarmboard-Actor` (default operator)
 | POST | `/api/cards/{id}/comment` / `link` | comments / links (cycle-safe deps) |
 | POST | `/api/cards/{id}/verify` | independent verification (`verified`→Done, `disputed`→Ready) |
 | GET | `/api/cards/{id}/events` | append-only timeline |
+| GET | `/api/cards/{id}/metrics` | per-card attempt metrics (duration/tokens/cost/steps/session per attempt + totals) |
 | POST | `/api/cards/{id}/attempts` | start attempt (`runner`, `model`, `session_id`, `budget_seconds`, `max_steps`) |
 | POST | `/api/attempts/{id}/events` | structured events (`model_call` aggregates tokens/cost; `budget`/`budget_exceeded`) |
 | POST | `/api/attempts/{id}/artifacts` / `transcript` | raw uploads (sha256; 25 MiB limit) |
 | POST | `/api/attempts/{id}/finish` | finish attempt (succeeded→Review; failed→Ready; cancelled→Cancelled) |
-| GET | `/api/artifacts/{id}` / `/download` | metadata / download |
+| GET | `/api/attempts/{id}/transcript/preview` | parsed transcript preview (`limit`) + stored summary + sha256 |
+| POST | `/api/attempts/{id}/summary/rebuild` | rebuild the heuristic transcript summary + FTS index from the raw transcript |
+| GET | `/api/artifacts/{id}` / `/download` | metadata / authenticated download (sha256 in metadata) |
+| GET | `/api/metrics` | global attempt metrics (`board` filter): tokens/cost/latency totals + by runner/model |
 | GET | `/api/review` | review queue (`board`, `label`, `limit`, `offset`): Review cards with creator/attempt authors, artifacts/transcripts, reviewer assignment, time in review, eligible reviewers |
 | GET | `/api/search` | FTS5 search with snippets |
 | GET | `/api/stats` | derived ledger metrics (incl. `verification`: verified/disputed/pass_rate/dispute_rate/in_review/avg_time_in_review_seconds) |
@@ -259,6 +265,30 @@ The verification gate is server-enforced; this section covers the review UX arou
 - **Tests:** `tests/test_review.py` covers the review queue context/filters, reviewer assignment +
   eligibility + webhook delivery, disputed rework note, self-verification rejection, human override
   cleanup and verification stats.
+
+## Observability & retention
+
+- **Attempts UI:** the card view shows each attempt with status, runner/model, session id, start/end
+  time, duration, tokens, cost, steps, summary and the transcript summary; per-attempt **Events**
+  and a **Load transcript preview** viewer (stdout/stderr/exit/result lines); transcript download
+  and an artifact manifest with kind, size, attempt, full sha256 (hover) and download.
+- **Transcript summaries:** raw JSONL transcripts are archived as immutable artifacts with sha256.
+  On upload (and via `POST /api/attempts/{id}/summary/rebuild`) the server generates a concise
+  heuristic summary (`transcript_summary` on the attempt: line counts, exit code, result summary,
+  session id, steps, tokens, last stderr) and indexes it in FTS with the attempt summary. Summaries
+  are derived/rebuildable; raw transcripts remain the source of truth.
+- **Metrics:** `GET /api/metrics?board=` and `GET /api/cards/{id}/metrics` report attempt counts/status,
+  prompt/completion tokens, cost, latency (count/total/avg/max) and breakdowns by runner and model;
+  `/api/stats` includes `metrics` and the UI Stats view renders metrics by runner/model.
+  `swarmboard client metrics [--board ID]` prints the same summary.
+- **Retention:** raw artifact/transcript files are retained until explicitly pruned.
+  `swarmboard cleanup --db ... --storage ... --older-than-days N [--dry-run] [--json]` deletes
+  artifact files + rows older than N days (safe path check), logs an `artifact_pruned` event, and for
+  transcripts clears the attempt's artifact ref/path while keeping `transcript_sha256` and
+  `transcript_summary`. DB records/events remain; backups cover DB + artifact storage.
+- **Tests:** `tests/test_observability.py` covers attempt lifecycle/log fields, transcript summary +
+  FTS search, preview + rebuild, artifact/transcript checksum + unauthenticated download rejection,
+  metrics endpoints/stats, and retention cleanup/dry-run/CLI.
 
 ## Seed queue (14 tasks)
 

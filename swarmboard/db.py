@@ -142,6 +142,8 @@ CREATE TABLE IF NOT EXISTS attempts (
   cost_usd REAL NOT NULL DEFAULT 0,
   transcript_path TEXT,
   transcript_sha256 TEXT,
+  transcript_artifact_id INTEGER,
+  transcript_summary TEXT,
   session_id TEXT,
   budget_seconds REAL,
   max_steps INTEGER,
@@ -218,6 +220,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "cards", "review_entered_at", "REAL")
     _ensure_column(conn, "cards", "assigned_reviewer_id", "INTEGER REFERENCES actors(id)")
     _ensure_column(conn, "attempts", "session_id", "TEXT")
+    _ensure_column(conn, "attempts", "transcript_artifact_id", "INTEGER")
+    _ensure_column(conn, "attempts", "transcript_summary", "TEXT")
     _ensure_column(conn, "attempts", "budget_seconds", "REAL")
     _ensure_column(conn, "attempts", "max_steps", "INTEGER")
     _ensure_column(conn, "attempts", "steps", "INTEGER")

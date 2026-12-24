@@ -488,6 +488,18 @@ class SwarmboardClient:
             "path": saved,
         }
 
+    def metrics(self, *, board_id: int | None = None) -> dict[str, Any]:
+        return self.request("GET", "/api/metrics", query={"board": board_id})
+
+    def card_metrics(self, card_id: int) -> dict[str, Any]:
+        return self.request("GET", f"/api/cards/{int(card_id)}/metrics")
+
+    def transcript_preview(self, attempt_id: int, *, limit: int = 200) -> dict[str, Any]:
+        return self.request("GET", f"/api/attempts/{int(attempt_id)}/transcript/preview", query={"limit": limit})
+
+    def rebuild_summary(self, attempt_id: int) -> dict[str, Any]:
+        return self.request("POST", f"/api/attempts/{int(attempt_id)}/summary/rebuild", json_body={})
+
 
 class HeartbeatLoop:
     """Background lease renewal helper; use as a context manager or call start()/stop()."""

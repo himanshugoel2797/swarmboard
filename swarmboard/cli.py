@@ -556,6 +556,77 @@ def _client_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def _client_metrics(args: argparse.Namespace) -> int:
+    data = _make_client(args).metrics(board_id=args.board)
+    if args.json_output:
+        _emit_json(data)
+        return 0
+    lat = data.get("latency_seconds") or {}
+    tok = data.get("tokens") or {}
+    print(
+        f"attempts={data.get('attempts_total', 0)} running={data.get('running_attempts', 0)} "
+        f"tokens={tok.get('prompt', 0)}+{tok.get('completion', 0)} cost=${float(data.get('cost_usd', 0.0)):.4f} "
+        f"avg_duration={fmt_duration(lat.get('avg'))} max_duration={fmt_duration(lat.get('max'))}"
+    )
+    for title, key in (("By runner", "by_runner"), ("By model", "by_model")):
+        rows = data.get(key) or {}
+        print(f"{title}:")
+        if not rows:
+            print("  (none)")
+        for name, b in sorted(rows.items()):
+            print(
+                f"  {name:<28} attempts={b['attempts']:<3} ok={b['by_status'].get('succeeded', 0):<3} "
+                f"tokens={b['prompt_tokens']}+{b['completion_tokens']} cost=${b['cost_usd']:.4f} "
+                f"avg={fmt_duration(b.get('avg_seconds'))}"
+            )
+    return 0
+
+
+def _client_transcript(args: argparse.Namespace) -> int:
+    data = _make_client(args).transcript_preview(args.attempt_id, limit=args.limit)
+    if args.json_output:
+        _emit_json(data)
+        return 0
+    print(
+        f"Transcript for attempt #{data['attempt_id']} ({data['filename']}, sha256={data.get('sha256')}, "
+        f"showing {len(data.get('lines') or [])}/{data.get('total_lines', 0)} lines)"
+    )
+    if data.get("summary"):
+        print(f"Summary: {data['summary']}")
+    for entry in data.get("lines") or []:
+        t = entry.get("type")
+        if "line" in entry:
+            print(f"[{t}] {entry.get('line')}")
+        elif t == "exit":
+            print(f"[exit] code={entry.get('code')}")
+        elif t == "result":
+            print(f"[result] {json.dumps(entry.get('result'), ensure_ascii=False)}")
+        else:
+            print(json.dumps(entry, ensure_ascii=False))
+    return 0
+
+
+def cmd_cleanup(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    try:
+        db.migrate(conn)
+        storage = args.storage or os.path.join(os.path.dirname(os.path.abspath(args.db)), "storage")
+        result = service.cleanup_artifacts(conn, storage, args.older_than_days, dry_run=args.dry_run)
+    finally:
+        conn.close()
+    if getattr(args, "json_output", False):
+        _emit_json(result)
+    else:
+        mode = "would delete" if result["dry_run"] else "deleted"
+        print(
+            f"retention cleanup: {mode} {result['count']} artifact(s), {result['bytes']} bytes "
+            f"(older than {result['older_than_days']} days, cutoff {fmt_time(result['cutoff'])})"
+        )
+        for a in result["artifacts"][:50]:
+            print(f"  #{a['id']} {a['kind']} {a['filename']} ({a['size_bytes']} bytes, card {a['card_id']})")
+    return 0
+
+
 def _client_attempt_start(args: argparse.Namespace) -> int:
     result = _make_client(args).start_attempt(
         args.card_id,
@@ -943,6 +1014,14 @@ def build_parser() -> argparse.ArgumentParser:
     add_worker_args(sub.add_parser("worker", parents=[client_common], help="claim a ready card and run an adapter command (use --exec mock for a demo worker)"))
     add_worker_args(sub.add_parser("runner", parents=[client_common], help="production runner loop (alias of worker, with budget/max-steps/max-tokens/resume controls)"))
 
+    p_cleanup = sub.add_parser("cleanup", help="retention cleanup: delete artifact files/rows older than N days (dry-run supported)")
+    p_cleanup.add_argument("--db", default="/var/lib/swarmboard/swarmboard.db")
+    p_cleanup.add_argument("--storage", default=None)
+    p_cleanup.add_argument("--older-than-days", type=float, required=True)
+    p_cleanup.add_argument("--dry-run", action="store_true")
+    p_cleanup.add_argument("--json", dest="json_output", action="store_true")
+    p_cleanup.set_defaults(func=cmd_cleanup)
+
     p_demo = sub.add_parser("demo", help="run a self-contained demo: temp DB + server + mock worker + independent verification")
     p_demo.add_argument("--dir", default=None, help="demo directory (default: temp dir)")
     p_demo.add_argument("--keep", action="store_true", help="keep temporary demo directory")
@@ -1026,6 +1105,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--limit", type=int, default=50)
 
     add_client("stats", "show ledger stats", _client_stats)
+
+    sp = add_client("metrics", "show attempt metrics (tokens/cost/latency by runner/model)", _client_metrics)
+    sp.add_argument("--board", type=int, default=None)
+
+    sp = add_client("transcript", "show a preview of an attempt transcript JSONL", _client_transcript)
+    sp.add_argument("attempt_id", type=int)
+    sp.add_argument("--limit", type=int, default=200)
 
     p_attempt = client_sub.add_parser("attempt", help="attempt lifecycle commands")
     attempt_sub = p_attempt.add_subparsers(dest="attempt_command", required=True)
