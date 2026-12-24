@@ -494,6 +494,51 @@ class SwarmboardClient:
     def stats(self) -> dict[str, Any]:
         return self.request("GET", "/api/stats")
 
+    def context_pack(
+        self,
+        card_id: int,
+        *,
+        budget_tokens: int = 1500,
+        q: str | None = None,
+        include_links: bool = True,
+        backend: str | None = None,
+    ) -> dict[str, Any]:
+        query: dict[str, Any] = {"budget_tokens": budget_tokens, "include_links": "1" if include_links else "0"}
+        if q:
+            query["q"] = q
+        if backend:
+            query["backend"] = backend
+        return self.request("GET", f"/api/cards/{int(card_id)}/context", query=query)
+
+    def retrieval_status(self) -> dict[str, Any]:
+        return self.request("GET", "/api/retrieval/status")
+
+    def retrieval_rebuild(self, *, backend: str | None = None) -> dict[str, Any]:
+        return self.request("POST", "/api/retrieval/rebuild", query={"backend": backend}, json_body={})
+
+    def retrieval_search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        card_id: int | None = None,
+        board_id: int | None = None,
+        mode: str = "hybrid",
+        backend: str | None = None,
+    ) -> dict[str, Any]:
+        return self.request(
+            "GET",
+            "/api/retrieval/search",
+            query={
+                "q": query,
+                "limit": limit,
+                "card": card_id,
+                "board": board_id,
+                "mode": mode,
+                "backend": backend,
+            },
+        )
+
     def artifact(self, artifact_id: int) -> dict[str, Any]:
         return self.request("GET", f"/api/artifacts/{int(artifact_id)}")
 
