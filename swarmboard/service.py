@@ -1515,9 +1515,17 @@ def claim_review(
                 raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh (not the creator)")
             if row["builder_actor_id"] == actor["id"]:
                 raise ApiError(403, "not_fresh_reviewer", "builder cannot review their own task")
-            prior_attempt = conn.execute("SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=?", (card_id, actor["id"])).fetchone()[0]
-            if int(prior_attempt) > 0:
-                raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this task (no prior attempts/reviews)")
+            prior_work = conn.execute(
+                "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement')", (card_id, actor["id"])
+            ).fetchone()[0]
+            if int(prior_work) > 0:
+                raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this task (no prior work attempts)")
+            # failed/released review attempts (no outcome recorded) may be retried; completed review outcomes block re-review
+            prior_outcome = conn.execute(
+                "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind='review' AND status IN ('verified','needs_improvement')", (card_id, actor["id"])
+            ).fetchone()[0]
+            if int(prior_outcome) > 0:
+                raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this review (no prior review outcome on this task)")
             prior_verify = conn.execute("SELECT COUNT(*) FROM verifications WHERE card_id=? AND reviewer_actor_id=?", (card_id, actor["id"])).fetchone()[0]
             if int(prior_verify) > 0:
                 raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this review (no prior reviews on this task)")

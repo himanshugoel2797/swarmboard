@@ -290,7 +290,11 @@ class CoreTest(unittest.TestCase):
         rel = service.release(self.conn, self.r1, task["id"], rv["claim_token"])
         self.assertFalse(rel["review_lease_active"])
         self.assertEqual(rel["status"], "Pending Review")
-        # expired review lease can be claimed by another fresh reviewer (prior reviewer attempts are not fresh)
+        # reviewer whose review attempt was released/failed (no outcome) may retry
+        rv_retry = service.claim_review(self.conn, self.r1, task["id"], lease_seconds=10)
+        self.assertEqual(rv_retry["attempt"]["actor_id"], self.r1["id"])
+        service.release(self.conn, self.r1, task["id"], rv_retry["claim_token"])
+        # expired review lease can be claimed by another fresh reviewer
         rv2 = service.claim_review(self.conn, self.r2, task["id"], lease_seconds=10)
         self.conn.execute("UPDATE cards SET review_lease_expires_at=? WHERE id=?", (db.now() - 5, task["id"]))
         r3 = service._get_actor_row(self.conn, service.create_actor(self.conn, "reviewer-3", "agent")["id"])

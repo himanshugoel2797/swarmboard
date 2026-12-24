@@ -14,7 +14,7 @@
 ## Enforced ownership rules
 
 - Claim tokens are random per claim, stored hashed, returned once; active lease + owner check gates finish/release/heartbeat/artifact/transcript/event writes. Lease expiry frees the card for the next eligible claimer; the previous actor can no longer write to the attempt (`claim_lost`/`forbidden`).
-- Fresh builder: not creator, no prior attempts/reviews on card. Fresh reviewer: not creator, not builder, no prior attempt on card, no prior verification on card. Needs Improvement: only `builder_actor_id` can claim improvement.
+- Fresh builder: not creator, no prior attempts/reviews on card (plan cards are retryable by the planner identity after failed attempts; each attempt logged). Fresh reviewer: not creator, not builder, no prior work/improvement attempt on card, no completed review outcome (`verified`/`needs_improvement`) or verification on card; a reviewer whose review attempt failed/released without an outcome may retry. Needs Improvement: only `builder_actor_id` can claim improvement.
 - Only the review claim holder (holding a review attempt) can finish review with `verified` or `needs_improvement`; evidence is required and stored in append-only `verifications`.
 - Terminal cards (`Done`, `Cancelled`, `Promoted`) are immutable to non-humans; humans can override only with an audited reason.
 - Acceptance criteria / verification instructions / parent are human-maintainer-only fields.
