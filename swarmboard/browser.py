@@ -131,42 +131,55 @@ class BrowserSession:
             except Exception:
                 pass
             return
-        # For document navigations, fetch manually (no auto-redirects) so redirect targets can be
-        # checked against the allowlist BEFORE any request is sent to them.
-        if req.is_navigation_request() and req.resource_type == "document":
-            try:
-                resp = route.fetch(max_redirects=0)
-            except Exception:
-                try:
-                    route.abort("failed")
-                except Exception:
-                    pass
-                return
-            status = int(resp.status)
-            if status in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location") or resp.headers.get("Location") or ""
-                target = urljoin(url, loc)
-                try:
-                    check_egress(target, self.allowlist)
-                except BrowserError:
-                    self.blocked_requests.append({"url": target, "reason": "redirect_blocked"})
-                    try:
-                        route.abort("blockedbyclient")
-                    except Exception:
-                        pass
-                    return
-            try:
-                route.fulfill(response=resp)
-            except Exception:
-                try:
-                    route.abort("failed")
-                except Exception:
-                    pass
-            return
         try:
             route.continue_()
         except Exception:
             pass
+
+    def _precheck_redirects(self, url: str, max_hops: int = 6) -> None:
+        """Follow HTTP redirects with a plain HTTP client, checking every hop against the allowlist
+        BEFORE the browser navigates, so disallowed redirect targets never receive a request."""
+        import http.client
+        from urllib.parse import urlsplit
+
+        current = url
+        for _ in range(max_hops):
+            check_egress(current, self.allowlist)
+            parts = urlsplit(current)
+            host = parts.hostname or ""
+            port = parts.port
+            path = parts.path or "/"
+            if parts.query:
+                path += "?" + parts.query
+            conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+            conn = conn_cls(host, port, timeout=15)
+            try:
+                conn.request("GET", path, headers={"User-Agent": "swarmboard-browser-egress-check"})
+                resp = conn.getresponse()
+                status = int(resp.status)
+                loc = resp.getheader("Location") or resp.getheader("location")
+                try:
+                    resp.read(1024)
+                except Exception:
+                    pass
+            except Exception:
+                # Network errors are left to the browser to surface honestly.
+                return
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if status in (301, 302, 303, 307, 308) and loc:
+                target = urljoin(current, loc)
+                try:
+                    check_egress(target, self.allowlist)
+                except BrowserError:
+                    self.blocked_requests.append({"url": target, "reason": "redirect_blocked"})
+                    raise BrowserError(f"redirect target blocked by egress allowlist: {target}", "egress_blocked")
+                current = target
+                continue
+            return
 
     def _verify_page_url(self) -> None:
         if self._page is None:
@@ -207,6 +220,7 @@ class BrowserSession:
         self._ensure()
         if viewport != "desktop" or width or height or self._page is None:
             self._new_context(viewport, width, height)
+        self._precheck_redirects(url)
         self._page.goto(url, wait_until=wait_until, timeout=self.timeout_ms)
         self._page.wait_for_timeout(150)
         self._verify_page_url()
