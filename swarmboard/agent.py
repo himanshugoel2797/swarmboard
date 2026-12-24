@@ -1,0 +1,594 @@
+"""Built-in tool-using agent loop/runtime for swarmboard v7 (stdlib-only).
+
+Claims Pending work (fresh builder), Needs Improvement (original builder resume), or Pending Review
+(fresh reviewer), runs an OpenAI-compatible tool-calling loop through the built-in LLM proxy, records
+canonical transcripts/tool calls/results, compacts context (preserving raw transcript), uploads
+workspace artifacts, heartbeats the lease, handles human preemption pause (429 swarm_paused), and
+finishes the attempt (work -> Pending Review/Pending; review -> Done/Needs Improvement).
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import shutil
+import sqlite3
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from . import compaction, sandbox, service, tools
+
+
+@dataclass
+class AgentConfig:
+    proxy_url: str = "http://127.0.0.1:8765/v1"
+    model: str = "default"
+    token: str | None = None
+    actor_handle: str | None = None
+    role: str = "builder"  # builder | reviewer | both
+    workspace_root: str | None = None
+    lease_seconds: float = 1800.0
+    heartbeat_seconds: float = 30.0
+    max_steps: int = 30
+    max_tokens: int = 200_000
+    max_attempt_seconds: float = 3600.0
+    context_length: int = 100_000
+    max_output_tokens: int = 4096
+    compaction: compaction.CompactionConfig = field(default_factory=compaction.CompactionConfig)
+    sandbox: sandbox.SandboxConfig = field(default_factory=sandbox.SandboxConfig)
+    browser_allowlist: list[str] = field(default_factory=list)
+    runner_name: str = "builtin-agent"
+    pause_sleep_seconds: float = 0.25
+
+
+class AgentError(Exception):
+    pass
+
+
+class AgentRuntime:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        actor: sqlite3.Row,
+        storage_dir: str,
+        config: AgentConfig | None = None,
+        *,
+        proxy_call: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ):
+        self.conn = conn
+        self.actor = actor
+        self.storage_dir = storage_dir
+        self.cfg = config or AgentConfig()
+        self.proxy_call = proxy_call
+
+    # -- claims -----------------------------------------------------------
+    def _claim(self) -> dict[str, Any] | None:
+        role = self.cfg.role
+        # Needs Improvement resumes the original builder identity first
+        if role in ("builder", "both"):
+            try:
+                for c in service.list_cards(self.conn, status="Needs Improvement", limit=100):
+                    if c.get("builder_actor_id") not in (None, self.actor["id"]):
+                        continue
+                    try:
+                        return {"mode": "improvement", **service.claim_improvement(self.conn, self.actor, int(c["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)}
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            try:
+                for c in service.list_cards(self.conn, status="Pending", ready_only=True, limit=100):
+                    try:
+                        return {"mode": "work", **service.claim_card(self.conn, self.actor, int(c["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)}
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        if role in ("reviewer", "both"):
+            try:
+                for c in service.list_cards(self.conn, status="Pending Review", limit=100):
+                    try:
+                        return {"mode": "review", **service.claim_review(self.conn, self.actor, int(c["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)}
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        return None
+
+    # -- workspace / prompt ----------------------------------------------
+    def _make_workspace(self, card_detail: dict[str, Any], attempt_id: int) -> str:
+        root = self.cfg.workspace_root or os.path.join(os.path.dirname(os.path.abspath(self.storage_dir)), "workspaces")
+        os.makedirs(root, exist_ok=True)
+        ws = os.path.join(root, f"card-{card_detail['id']}-attempt-{attempt_id}")
+        if os.path.exists(ws):
+            shutil.rmtree(ws, ignore_errors=True)
+        project = card_detail.get("project") or {}
+        repo_path = project.get("repo_path")
+        created = False
+        if repo_path and os.path.isdir(str(repo_path)):
+            try:
+                if os.path.isdir(os.path.join(str(repo_path), ".git")):
+                    subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", str(repo_path), ws], check=True, timeout=60, capture_output=True)
+                    created = os.path.isdir(ws)
+                else:
+                    shutil.copytree(str(repo_path), ws, dirs_exist_ok=True)
+                    created = True
+            except Exception:
+                created = False
+        if not created:
+            os.makedirs(ws, exist_ok=True)
+        os.makedirs(os.path.join(ws, "artifacts"), exist_ok=True)
+        return ws
+
+    def _materialize_artifacts(self, card_detail: dict[str, Any], workspace: str) -> None:
+        for art in card_detail.get("artifacts") or []:
+            if not isinstance(art, dict) or art.get("id") is None:
+                continue
+            try:
+                meta, full = service.artifact_file(self.conn, int(art["id"]), self.storage_dir)
+                rel = str(meta.get("filename") or f"artifact-{meta.get('id')}")
+                safe = rel.replace("\\", "/").lstrip("/")
+                if ".." in safe.split("/"):
+                    continue
+                dest = os.path.join(workspace, "artifacts", safe)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copyfile(full, dest)
+            except Exception:
+                continue
+
+    def _upload_workspace_artifacts(self, workspace: str, attempt_id: int) -> list[dict[str, Any]]:
+        uploaded: list[dict[str, Any]] = []
+        art_root = os.path.join(workspace, "artifacts")
+        if not os.path.isdir(art_root):
+            return uploaded
+        for root, dirs, files in os.walk(art_root):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, art_root).replace(os.sep, "/")
+                try:
+                    if os.path.getsize(full) > 20 * 1024 * 1024:
+                        continue
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                    ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                    art = service.upload_artifact(self.conn, self.actor, attempt_id, rel, ctype, data, self.storage_dir, kind="file")
+                    uploaded.append(art)
+                except Exception:
+                    continue
+        return uploaded
+
+    def _system_prompt(self, mode: str) -> str:
+        base = (
+            "You are a swarmboard agent working on a task card. Use the provided tools to inspect the workspace/card, "
+            "make concrete changes, and run tests/checks. Work only inside the workspace; never attempt to verify your own work, "
+            "access admin endpoints, or leak secrets. Keep the final summary concise and factual. "
+            "For code changes, prefer editing files and running tests with run_shell. When done, call finish_task with a summary."
+        )
+        if mode == "review":
+            return (
+                "You are an independent reviewer agent. You did not build this task. Inspect the card, artifacts, workspace files, "
+                "and run the acceptance tests/checks using the tools. Verify the acceptance criteria and verification instructions "
+                "honestly. Do not rubber-stamp. When done, call submit_review with decision 'verified' or 'needs_improvement' and "
+                "concrete evidence (commands/tests/artifacts inspected). Never mark done without evidence."
+            )
+        if mode == "improvement":
+            return (
+                base
+                + " This is a resumed Needs Improvement attempt: read the review feedback/comments and fix the issues, then call finish_task."
+            )
+        return base
+
+    def _user_prompt(self, card_detail: dict[str, Any], mode: str, workspace: str) -> str:
+        card = {
+            "id": card_detail.get("id"),
+            "title": card_detail.get("title"),
+            "kind": card_detail.get("kind"),
+            "description": card_detail.get("description"),
+            "acceptance_criteria": card_detail.get("acceptance_criteria"),
+            "verification_instructions": card_detail.get("verification_instructions"),
+            "status": card_detail.get("status"),
+            "priority": card_detail.get("priority"),
+            "labels": card_detail.get("labels"),
+            "result_summary": card_detail.get("result_summary"),
+            "comments": card_detail.get("comments"),
+            "artifacts": card_detail.get("artifacts"),
+            "children": card_detail.get("children"),
+            "parent_card": card_detail.get("parent_card"),
+        }
+        extra = ""
+        if mode == "improvement":
+            extra = "\nReview feedback / previous result:\n" + json.dumps(
+                {"result_summary": card_detail.get("result_summary"), "verification_note": card_detail.get("verification_note"), "comments": card_detail.get("comments")},
+                ensure_ascii=False,
+            )
+        text = (
+            f"Mode: {mode}\nWorkspace: {workspace}\n"
+            "Complete the task below. Tools available include board/card inspection, workspace files, sandboxed shell, and final submission.\n\n"
+            "Card JSON:\n" + json.dumps(card, ensure_ascii=False, default=str) + extra
+        )
+        return text
+
+    # -- model call -------------------------------------------------------
+    def _post_model(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | None, dict[str, str], str | None]:
+        if self.proxy_call is not None:
+            try:
+                return 200, self.proxy_call(payload), {}, None
+            except urllib.error.HTTPError as exc:
+                raw = exc.read()
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    data = {"error": {"message": raw.decode("utf-8", errors="replace")}}
+                return int(exc.code), data, {k.lower(): v for k, v in exc.headers.items()}, None
+            except Exception as exc:  # noqa: BLE001
+                return 502, None, {}, str(exc)
+        base = self.cfg.proxy_url.rstrip("/")
+        url = base + "/chat/completions" if base.endswith("/v1") else base + "/v1/chat/completions"
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self.cfg.token:
+            headers["Authorization"] = "Bearer " + self.cfg.token
+        if self.cfg.actor_handle:
+            headers["X-Swarmboard-Actor"] = self.cfg.actor_handle
+        req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                return int(resp.status), json.loads(resp.read().decode("utf-8")), {k.lower(): v for k, v in resp.headers.items()}, None
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                data = {"error": {"message": raw.decode("utf-8", errors="replace")}}
+            return int(exc.code), data, {k.lower(): v for k, v in exc.headers.items()}, None
+        except Exception as exc:  # noqa: BLE001
+            return 502, None, {}, str(exc)
+
+    def _call_model(self, messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]], ctx: dict[str, Any]) -> dict[str, Any]:
+        """Call proxy with human-preemption pause handling; returns response dict."""
+        payload: dict[str, Any] = {"model": self.cfg.model, "messages": messages, "tools": tool_schemas, "tool_choice": "auto"}
+        attempts = 0
+        while True:
+            attempts += 1
+            elapsed = time.monotonic() - ctx["start"] - ctx["pause_seconds"]
+            if elapsed > self.cfg.max_attempt_seconds:
+                raise AgentError("attempt time budget exceeded")
+            status, data, headers, net_err = self._post_model(payload)
+            if status == 200 and isinstance(data, dict):
+                return data
+            err = (data or {}).get("error") if isinstance(data, dict) else None
+            code = str((err or {}).get("code") or "proxy_error")
+            if status == 429 and code in ("swarm_paused", "swarm_busy", "human_busy"):
+                retry_after = 1.0
+                try:
+                    retry_after = max(0.05, float(headers.get("retry-after", "1")))
+                except Exception:
+                    pass
+                if code == "swarm_paused":
+                    try:
+                        service.append_attempt_event(self.conn, self.actor, ctx["attempt_id"], "attempt_paused", {"reason": code, "retry_after": retry_after})
+                    except Exception:
+                        pass
+                pause_start = time.monotonic()
+                time.sleep(min(retry_after, 2.0) if self.cfg.pause_sleep_seconds <= 0 else min(retry_after, max(self.cfg.pause_sleep_seconds, 0.05)))
+                ctx["pause_seconds"] += time.monotonic() - pause_start
+                if code == "swarm_paused":
+                    try:
+                        service.append_attempt_event(self.conn, self.actor, ctx["attempt_id"], "attempt_resumed", {"reason": code})
+                    except Exception:
+                        pass
+                if attempts > 500:
+                    raise AgentError(f"proxy repeatedly unavailable: {code}")
+                continue
+            msg = str((err or {}).get("message") or net_err or f"proxy HTTP {status}")
+            raise AgentError(f"model call failed ({status}/{code}): {msg}")
+
+    # -- attempt execution ------------------------------------------------
+    def _maybe_heartbeat(self, claim_token: str, card_id: int, ctx: dict[str, Any]) -> None:
+        now = time.monotonic()
+        if now - ctx["last_heartbeat"] >= self.cfg.heartbeat_seconds:
+            try:
+                service.heartbeat(self.conn, self.actor, card_id, claim_token, self.cfg.lease_seconds)
+                ctx["last_heartbeat"] = now
+            except Exception:
+                pass
+
+    def _run_claimed(self, claimed: dict[str, Any]) -> dict[str, Any]:
+        mode = claimed["mode"]
+        card_id = int(claimed["card_id"])
+        claim_token = str(claimed["claim_token"])
+        attempt_id = int(claimed["attempt"]["id"])
+        detail = service.get_card_detail(self.conn, card_id)
+        workspace = self._make_workspace(detail, attempt_id)
+        role_for_tools = "reviewer" if mode == "review" else "builder"
+        registry = tools.ToolRegistry(
+            self.conn,
+            self.actor,
+            workspace,
+            role=role_for_tools,
+            sandbox_config=self.cfg.sandbox,
+            browser_allowlist=self.cfg.browser_allowlist,
+        )
+        if mode == "review":
+            self._materialize_artifacts(detail, workspace)
+        ctx: dict[str, Any] = {
+            "start": time.monotonic(),
+            "pause_seconds": 0.0,
+            "last_heartbeat": time.monotonic(),
+            "attempt_id": attempt_id,
+        }
+        started_at = time.time()
+        raw_entries: list[dict[str, Any]] = []
+        context_entries: list[dict[str, Any]] = []
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": self._system_prompt(mode)},
+            {"role": "user", "content": self._user_prompt(detail, mode, workspace)},
+        ]
+        # canonical transcript context entries include the initial messages
+        for m in messages:
+            e = {"type": "message", "role": m["role"], "content": m["content"]}
+            raw_entries.append(e)
+            context_entries.append(dict(e))
+        meta = {
+            "type": "meta",
+            "schema_version": 1,
+            "producer": "swarmboard-agent-loop",
+            "harness": "builtin",
+            "model": self.cfg.model,
+            "session_id": None,
+            "created_at": started_at,
+            "redacted": False,
+            "attempt_id": attempt_id,
+            "card_id": card_id,
+        }
+        prompt_tokens = completion_tokens = 0
+        cost_usd = 0.0
+        steps = 0
+        session_id: str | None = None
+        summary = ""
+        error: str | None = None
+        review_decision: str | None = None
+        review_evidence: str | None = None
+        final_result: dict[str, Any] = {}
+        try:
+            while steps < self.cfg.max_steps:
+                self._maybe_heartbeat(claim_token, card_id, ctx)
+                # compaction check on context entries/messages
+                if compaction.should_compact(compaction.estimate_tokens(messages), self.cfg.context_length, self.cfg.max_output_tokens, config=self.cfg.compaction):
+                    comp = compaction.compact_entries(
+                        context_entries,
+                        context_length=self.cfg.context_length,
+                        max_output_tokens=self.cfg.max_output_tokens,
+                        config=self.cfg.compaction,
+                        model=self.cfg.model,
+                    )
+                    if comp["compacted"]:
+                        ev = dict(comp["event"] or {})
+                        ev_entry = {"type": "event", "name": "compaction", **{k: v for k, v in ev.items() if k != "type"}}
+                        raw_entries.append(ev_entry)
+                        context_entries = comp["entries"]
+                        messages = compaction.context_messages(comp)
+                data = self._call_model(messages, registry.schemas(), ctx)
+                steps += 1
+                if data.get("id"):
+                    session_id = str(data.get("id"))
+                usage = data.get("usage") or {}
+                prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                completion_tokens += int(usage.get("completion_tokens") or 0)
+                try:
+                    cost_usd += float(usage.get("cost") or usage.get("total_cost") or 0.0)
+                except (TypeError, ValueError):
+                    pass
+                if prompt_tokens + completion_tokens > self.cfg.max_tokens:
+                    raise AgentError("attempt token budget exceeded")
+                choices = data.get("choices") or []
+                msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
+                content = msg.get("content")
+                if content is None:
+                    content = ""
+                if not isinstance(content, str):
+                    content = json.dumps(content, ensure_ascii=False)
+                tool_calls = msg.get("tool_calls") or []
+                if content.strip():
+                    entry = {"type": "message", "role": "assistant", "content": content}
+                    raw_entries.append(entry)
+                    context_entries.append(dict(entry))
+                if not tool_calls:
+                    summary = content.strip() or summary
+                    if mode == "review":
+                        raise AgentError("reviewer did not call submit_review")
+                    break
+                # append OpenAI assistant message for next turn
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                if tool_calls:
+                    assistant_msg["tool_calls"] = tool_calls
+                messages.append(assistant_msg)
+                finish_requested = False
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_id = str(tc.get("id") or f"call_{steps}_{len(raw_entries)}")
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    name = str(fn.get("name") or tc.get("name") or "")
+                    raw_args = fn.get("arguments") if "arguments" in fn else tc.get("arguments", {})
+                    if isinstance(raw_args, str):
+                        try:
+                            args = json.loads(raw_args) if raw_args.strip() else {}
+                        except ValueError:
+                            args = {}
+                    elif isinstance(raw_args, dict):
+                        args = raw_args
+                    else:
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    tc_entry = {"type": "tool_call", "id": tc_id, "name": name, "arguments": args}
+                    raw_entries.append(tc_entry)
+                    context_entries.append(dict(tc_entry))
+                    if name == "finish_task" and mode != "review":
+                        summary = str(args.get("summary") or content or summary or "completed")
+                        ok, out = True, "finish acknowledged"
+                        finish_requested = True
+                    elif name == "submit_review" and mode == "review":
+                        review_decision = str(args.get("decision") or "")
+                        review_evidence = str(args.get("evidence") or "")
+                        if review_decision not in ("verified", "needs_improvement"):
+                            ok, out = False, "decision must be 'verified' or 'needs_improvement'"
+                            review_decision = None
+                        elif not review_evidence.strip():
+                            ok, out = False, "evidence is required for review decision"
+                            review_decision = None
+                        else:
+                            summary = str(args.get("summary") or review_evidence[:300])
+                            ok, out = True, "review recorded"
+                            finish_requested = True
+                    else:
+                        ok, out = registry.execute(name, args)
+                    tr_entry: dict[str, Any] = {"type": "tool_result", "tool_call_id": tc_id, "name": name, "ok": bool(ok)}
+                    if ok:
+                        tr_entry["output"] = out
+                    else:
+                        tr_entry["error"] = out
+                        tr_entry["output"] = out
+                    raw_entries.append(tr_entry)
+                    context_entries.append(dict(tr_entry))
+                    messages.append({"role": "tool", "tool_call_id": tc_id, "name": name, "content": out})
+                if finish_requested:
+                    break
+            else:
+                raise AgentError(f"max_steps ({self.cfg.max_steps}) exceeded")
+            if mode == "review" and review_decision is None:
+                raise AgentError("reviewer did not submit a valid review decision")
+            if not summary:
+                summary = "completed" if mode != "review" else (review_evidence or "reviewed")[:300]
+            final_result = {
+                "summary": summary,
+                "session_id": session_id,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cost_usd": cost_usd,
+                "steps": steps,
+            }
+            if mode == "review":
+                final_result["decision"] = review_decision
+                final_result["evidence"] = review_evidence
+            # upload workspace artifacts before transcript (artifact refs resolve)
+            uploaded = self._upload_workspace_artifacts(workspace, attempt_id)
+            entries_out = [dict(meta, session_id=session_id)] + raw_entries + [{"type": "result", "result": final_result}]
+            transcript_data = ("\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries_out) + "\n").encode("utf-8")
+            try:
+                service.upload_transcript(self.conn, self.actor, attempt_id, transcript_data, self.storage_dir)
+            except Exception as exc:  # noqa: BLE001
+                error = f"transcript upload failed: {exc}"
+            if mode == "review":
+                res = service.finish_attempt(
+                    self.conn,
+                    self.actor,
+                    attempt_id,
+                    review_decision,
+                    summary=summary,
+                    evidence=review_evidence,
+                    session_id=session_id,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                    steps=steps,
+                )
+            else:
+                res = service.finish_attempt(
+                    self.conn,
+                    self.actor,
+                    attempt_id,
+                    "succeeded" if error is None else "failed",
+                    summary=summary,
+                    error=error,
+                    session_id=session_id,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cost_usd=cost_usd,
+                    steps=steps,
+                )
+            return {
+                "mode": mode,
+                "card_id": card_id,
+                "attempt_id": attempt_id,
+                "status": "succeeded" if error is None else "failed",
+                "result": res,
+                "workspace": workspace,
+                "uploaded_artifacts": len(uploaded),
+                "steps": steps,
+                "tokens": {"prompt": prompt_tokens, "completion": completion_tokens},
+                "summary": summary,
+            }
+        except Exception as exc:  # noqa: BLE001
+            error = str(exc)
+            # try to upload an error transcript and finish/release cleanly
+            try:
+                entries_out = [dict(meta, session_id=session_id, redacted=True)] + raw_entries + [
+                    {"type": "error", "message": error[:1000]},
+                    {"type": "result", "result": {"summary": summary or error[:300], "session_id": session_id, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "cost_usd": cost_usd, "steps": steps}},
+                ]
+                transcript_data = ("\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries_out) + "\n").encode("utf-8")
+                service.upload_transcript(self.conn, self.actor, attempt_id, transcript_data, self.storage_dir)
+            except Exception:
+                pass
+            try:
+                if mode == "review":
+                    service.release(self.conn, self.actor, card_id, claim_token)
+                else:
+                    service.finish_attempt(
+                        self.conn,
+                        self.actor,
+                        attempt_id,
+                        "failed",
+                        summary=summary or "attempt failed",
+                        error=error[:1000],
+                        session_id=session_id,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        cost_usd=cost_usd,
+                        steps=steps,
+                    )
+            except Exception:
+                pass
+            return {
+                "mode": mode,
+                "card_id": card_id,
+                "attempt_id": attempt_id,
+                "status": "failed",
+                "error": error,
+                "workspace": workspace,
+                "steps": steps,
+                "tokens": {"prompt": prompt_tokens, "completion": completion_tokens},
+            }
+
+    # -- public API -------------------------------------------------------
+    def run_once(self) -> dict[str, Any] | None:
+        claimed = self._claim()
+        if claimed is None:
+            return None
+        return self._run_claimed(claimed)
+
+    def run_loop(self, *, max_iterations: int | None = None, poll_seconds: float = 2.0, stop_event: Any = None) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        iterations = 0
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            res = self.run_once()
+            if res is not None:
+                results.append(res)
+            iterations += 1
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            if res is None:
+                if poll_seconds > 0:
+                    time.sleep(poll_seconds)
+                elif max_iterations is None:
+                    break
+        return results

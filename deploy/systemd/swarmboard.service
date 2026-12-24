@@ -1,0 +1,30 @@
+[Unit]
+Description=swarmboard v7 - agentic kanban + LLM proxy + agent runtime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=swarmboard
+Group=swarmboard
+WorkingDirectory=/opt/swarmboard
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=SWARMBOARD_CONFIG=/etc/swarmboard/config.json
+ExecStart=/usr/bin/python3 -m swarmboard serve --config /etc/swarmboard/config.json
+Restart=always
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/swarmboard
+
+[Install]
+WantedBy=multi-user.target

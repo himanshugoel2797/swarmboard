@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>swarmboard</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%234f8cff'/%3E%3Cpath d='M8 10h6v5H8zm10 0h6v12h-6zM8 17h6v5H8z' fill='white'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="nav-toggle" class="icon-btn only-mobile" aria-label="Menu">☰</button>
+        <a class="brand" href="#/board">swarm<span>board</span></a>
+        <div id="project-switcher" class="project-switcher"></div>
+      </div>
+      <nav id="main-nav" class="main-nav">
+        <a href="#/board" data-view="board">Board</a>
+        <a href="#/ideas" data-view="ideas">Ideas</a>
+        <a href="#/graph" data-view="graph">Graph</a>
+        <a href="#/search" data-view="search">Search</a>
+        <a href="#/status" data-view="status">Status</a>
+        <a href="#/admin" data-view="admin">Admin</a>
+      </nav>
+      <div class="topbar-right">
+        <span id="whoami" class="whoami"></span>
+        <button id="login-btn" class="btn btn-ghost btn-sm">Sign in</button>
+      </div>
+    </header>
+    <div id="board-tabs" class="board-tabs"></div>
+    <main id="main" class="main"></main>
+  </div>
+
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="card-drawer" class="drawer hidden" aria-label="Card detail"></aside>
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

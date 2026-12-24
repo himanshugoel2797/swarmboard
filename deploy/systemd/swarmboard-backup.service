@@ -1,0 +1,10 @@
+[Unit]
+Description=swarmboard backup (SQLite DB + artifact storage)
+After=swarmboard.service
+
+[Service]
+Type=oneshot
+User=swarmboard
+Group=swarmboard
+WorkingDirectory=/opt/swarmboard
+ExecStart=/usr/bin/python3 -m swarmboard backup --config /etc/swarmboard/config.json --backup-dir /var/backups/swarmboard --keep 14

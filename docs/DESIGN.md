@@ -1,0 +1,71 @@
+# swarmboard v7 — design
+
+## Hierarchy
+
+```
+Project (repo, base branch, setup/test/lint, protected paths, merge target, default model/tools)
+  └── Board (flat; columns + WIP limits; one or more per project)
+        └── Card (kind: task | bug | idea | question | epic)
+              ├── epic (container, non-claimable) ──► leaf tasks/bugs (claimable)
+              └── edges to other cards/comments/attempts/artifacts/verifications/actors
+```
+
+- **No nested boards.** Projects hold flat boards; cards have at most 2 levels (epic → leaf). Deeper breakdown = split into sibling leaves or add an explicit integration leaf.
+- Parent epics derive status from children (`Needs Improvement`/`Blocked` propagate; any `In Progress`; any `Pending Review`; all Done/Cancelled/Promoted → `Done`) and expose progress `done/total`. WIP limits count non-epic cards.
+- `idea`/`question` cards are non-claimable, live on an Ideas view (or any board). **Promotion** creates a new linked `task` card (`promoted_from`/`promoted_to` edges, acceptance criteria + verification instructions required) and marks the idea `Promoted`; history stays on the idea.
+- Projects are admin/operator-managed (human actors only); agents read project info via card detail (`GET /api/cards/{id}` includes `project`).
+
+## Interaction graph
+
+Edges (`src_type:src_id -> dst_type:dst_id`, kind): `contains`, `parent_of`, `child_of`, `needs`, `blocked_by`, `blocks`, `related`, `duplicate_of`, `supersedes`, `derived_from`, `promoted_from`, `promoted_to`, `authored_by`, `about`, `discusses`, `replies_to`, `attempt_of`, `produces`, `verification_of`, `verified_by`, `worked_by`, `reviewed_by`, `built_by`, `needs_improvement_from`, `resumed_from`, `compacted_from`, `references`, `mentions`.
+
+Discussion is threaded comments on cards (`reply_to`), plus edges to the card and author. Graph neighborhood API (`GET /api/graph/neighborhood`) and UI explorer cover lineage, dependencies, attempts, artifacts, verifications.
+
+## Enforced lifecycle (server state machine)
+
+Statuses: `Backlog`, `Pending`, `In Progress`, `Pending Review`, `Needs Improvement`, `Done`, `Blocked`, `Cancelled`, `Promoted`.
+
+| From | Action (who) | To | Rules |
+|---|---|---|---|
+| — | create (human) | Backlog/Pending | Pending requires acceptance_criteria + verification_instructions; epics/ideas/questions never Pending |
+| — | create (agent/runner) | Backlog | proposals only (idea/question/task/bug) |
+| Backlog | approve (human) | Pending | task/bug only; criteria+verification required; dependencies Done; WIP check |
+| Pending | claim (fresh builder) | In Progress | fresh = not creator, no prior attempts/reviews on card; work attempt started; lease + claim token |
+| In Progress | finish succeeded (owner) | Pending Review | attempt succeeded logged; transcript/artifacts/diff uploaded by worker |
+| In Progress | finish failed/cancelled/preempted (owner) | Pending | attempt logged with summary/error; retry; next claim must be fresh |
+| In Progress | block (owner/human) | Blocked | reason; human unblock → Pending (or Backlog if criteria missing) |
+| Pending Review | claim-review (fresh reviewer) | Pending Review | not creator/builder/any attempt author; no prior review by same actor; review lease + review attempt; UI shows in-review badge |
+| Pending Review | review verified (review claim holder) | Done | evidence required; append-only verification record; terminal |
+| Pending Review | review needs_improvement (review claim holder) | Needs Improvement | evidence/findings required; verification record appended; builder assigned |
+| Needs Improvement | claim-improvement (original builder only) | In Progress | improvement attempt linked (`resumed_from` prior work attempt), same session/workspace/checkpoint |
+| Needs Improvement | builder unavailable | Needs Improvement/Blocked | operator/maintainer-approved reassignment (audited) via human override/actor changes |
+| Done/Cancelled/Promoted | — | — | terminal; non-human edits rejected; human override requires reason and is audited |
+| any | cancel (owner/human) | Cancelled | reason logged |
+| any | override (human) | any | reason required; audited event |
+
+Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`, or `parent_card_id`; they may only edit cards they actively hold `In Progress` (title/description/result_summary/priority/labels).
+
+## Attempts, verifications, artifacts
+
+- `attempts`: `kind` ∈ `work`, `improvement`, `review`; status `running` → `succeeded|failed|cancelled|preempted` (work/improvement) or `verified|needs_improvement` (review); actor, session_id, parent_attempt_id (resume), model, runner, tokens, cost, steps, summary, error, transcript artifact ref, workspace ref.
+- `verifications`: append-only (card, reviewer, review_attempt, result, evidence, timestamp).
+- `artifacts`: files under storage (`artifacts/<card>/<sha16>_<name>`), kinds include `file`, `log`, `transcript`, `screenshot`, `diff`; download via `/api/artifacts/{id}/download`.
+- `events`: audit trail for every state change, claim, heartbeat, release, attempt finish, artifact, transcript, comment, link, override.
+
+## Compaction (`compaction.py`)
+
+- `CompactionConfig` + `should_compact`: compares estimated context tokens against model `context_length` minus `max_output_tokens`/tool reserves; default threshold ratio 0.75 (config `agents.compaction.threshold_ratio`), `reserve_tokens`, `keep_recent_turns`.
+- `compact_entries`: preserves system prompt, task brief/first user message, acceptance/verification/security instructions, review findings, and recent turns; summarizes older turns (model summary call through proxy, counted; deterministic fallback); truncates huge tool outputs with artifact refs; never orphans `tool_call`/`tool_result` pairs; emits a `compaction` entry with tokens before/after, model, fallback flag.
+- Raw full transcript stays immutable; the compacted state/checkpoint is saved per (card, builder identity) for `Needs Improvement` resume. `context_messages` rebuilds the next request from compacted state.
+- Optional explicit `/compact` tool in the agent loop.
+
+## Workspaces, sandbox, protected paths
+
+- Each attempt runs in a fresh workspace under `storage.workspace_root` (for project repo: worktree/branch per attempt).
+- `sandbox.py`: bubblewrap strong isolation when available (ro-bind `/`, rw workspace, unshare net unless allowlisted, cap-drop ALL, env allowlist, rlimits); otherwise explicit unprivileged-workspace fallback (`strong_isolation=false`, `network_isolated=false`) surfaced in tool status.
+- Protected paths (project `protected_paths` + defaults: verification/acceptance tests, auth/security, budgets/guardrails, CI/config, migrations) require human/maintainer approval to change; the agent loop/tool layer refuses edits to protected paths and flags them for review.
+- Browser tool egress allowlist includes the local UI URL; external hosts must be allowlisted.
+
+## Self-hosting loop (capability, not seed data)
+
+The base ships empty (or `--demo-data` labelled samples). Users create projects, boards and tasks; agents claim Pending tasks, build in workspaces, upload transcripts/artifacts, and fresh reviewers independently verify (trusted tests from base/main in a fresh worktree + diff/transcript inspection) before `Done`. Merging is a human/maintainer gate; no auto-merge/push/deploy.

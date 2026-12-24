@@ -1,0 +1,310 @@
+"""SQLite schema and connection helpers for swarmboard v7.
+
+System of record: projects, flat boards, 2-level tasks/ideas, interaction graph
+(edges), comments, attempts (work/improvement/review), append-only verifications,
+events, artifacts, canonical transcripts, and derived FTS.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+SCHEMA_VERSION = 7
+
+STATUSES = [
+    "Backlog",
+    "Pending",
+    "In Progress",
+    "Pending Review",
+    "Needs Improvement",
+    "Done",
+    "Promoted",
+    "Blocked",
+    "Cancelled",
+]
+
+CARD_KINDS = ("task", "idea", "question", "bug", "epic")
+
+DEFAULT_COLUMNS = list(STATUSES)
+
+SCHEMA = """
+PRAGMA journal_mode=WAL;
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actors (
+  id INTEGER PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('human','agent','runner')),
+  handle TEXT NOT NULL UNIQUE,
+  display_name TEXT,
+  token_hash TEXT,
+  token_hash_version TEXT NOT NULL DEFAULT 'sha256-v1',
+  created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL UNIQUE,
+  description TEXT NOT NULL DEFAULT '',
+  repo_path TEXT NOT NULL DEFAULT '',
+  repo_url TEXT NOT NULL DEFAULT '',
+  base_branch TEXT NOT NULL DEFAULT 'main',
+  setup_command TEXT NOT NULL DEFAULT '',
+  test_command TEXT NOT NULL DEFAULT '',
+  lint_command TEXT NOT NULL DEFAULT '',
+  protected_paths TEXT NOT NULL DEFAULT '[]',
+  merge_target TEXT NOT NULL DEFAULT 'main',
+  default_model TEXT NOT NULL DEFAULT '',
+  default_tools TEXT NOT NULL DEFAULT '[]',
+  created_by INTEGER REFERENCES actors(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS boards (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  columns TEXT NOT NULL DEFAULT '["Backlog","Pending","In Progress","Pending Review","Needs Improvement","Done","Promoted","Blocked","Cancelled"]',
+  wip_limits TEXT NOT NULL DEFAULT '{}',
+  created_by INTEGER REFERENCES actors(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE(project_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS cards (
+  id INTEGER PRIMARY KEY,
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  parent_card_id INTEGER REFERENCES cards(id),
+  kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task','idea','question','bug','epic')),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  acceptance_criteria TEXT NOT NULL DEFAULT '',
+  verification_instructions TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Backlog',
+  priority INTEGER NOT NULL DEFAULT 0,
+  sort_key REAL NOT NULL DEFAULT 0,
+  labels TEXT NOT NULL DEFAULT '[]',
+  created_by INTEGER REFERENCES actors(id),
+  owner_id INTEGER REFERENCES actors(id),
+  lease_expires_at REAL,
+  claim_token_hash TEXT,
+  claim_version INTEGER NOT NULL DEFAULT 0,
+  builder_actor_id INTEGER REFERENCES actors(id),
+  builder_session_id TEXT,
+  review_owner_id INTEGER REFERENCES actors(id),
+  review_lease_expires_at REAL,
+  review_claim_token_hash TEXT,
+  review_claim_version INTEGER NOT NULL DEFAULT 0,
+  review_entered_at REAL,
+  verified_by INTEGER REFERENCES actors(id),
+  verified_at REAL,
+  verification_result TEXT,
+  verification_note TEXT,
+  result_summary TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_cards_board_status ON cards(board_id, status);
+CREATE INDEX IF NOT EXISTS idx_cards_parent ON cards(parent_card_id);
+CREATE INDEX IF NOT EXISTS idx_cards_owner ON cards(owner_id);
+
+CREATE TABLE IF NOT EXISTS verifications (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  reviewer_actor_id INTEGER REFERENCES actors(id),
+  review_attempt_id INTEGER,
+  result TEXT NOT NULL CHECK (result IN ('verified','needs_improvement')),
+  evidence TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_verifications_card ON verifications(card_id, id);
+
+CREATE TABLE IF NOT EXISTS edges (
+  id INTEGER PRIMARY KEY,
+  src_type TEXT NOT NULL,
+  src_id INTEGER NOT NULL,
+  dst_type TEXT NOT NULL,
+  dst_id INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  created_by INTEGER REFERENCES actors(id),
+  created_at REAL NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(src_type, src_id, dst_type, dst_id, kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_type, src_id);
+CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_type, dst_id);
+
+CREATE TABLE IF NOT EXISTS comments (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  author_id INTEGER REFERENCES actors(id),
+  reply_to INTEGER REFERENCES comments(id),
+  body TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_comments_card ON comments(card_id);
+
+CREATE TABLE IF NOT EXISTS attempts (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  actor_id INTEGER REFERENCES actors(id),
+  kind TEXT NOT NULL DEFAULT 'work' CHECK (kind IN ('work','improvement','review')),
+  status TEXT NOT NULL DEFAULT 'running',
+  runner TEXT,
+  model TEXT,
+  session_id TEXT,
+  parent_attempt_id INTEGER REFERENCES attempts(id),
+  started_at REAL NOT NULL,
+  ended_at REAL,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  steps INTEGER,
+  summary TEXT,
+  error TEXT,
+  transcript_artifact_id INTEGER,
+  transcript_sha256 TEXT,
+  transcript_schema_version INTEGER,
+  workspace_ref TEXT,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_card ON attempts(card_id);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE,
+  attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
+  actor_id INTEGER REFERENCES actors(id),
+  type TEXT NOT NULL,
+  payload TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_card ON events(card_id, id);
+CREATE INDEX IF NOT EXISTS idx_events_attempt ON events(attempt_id, id);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id INTEGER PRIMARY KEY,
+  card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE,
+  attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL DEFAULT 'file',
+  filename TEXT NOT NULL,
+  content_type TEXT,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT,
+  storage_path TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_card ON artifacts(card_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_attempt ON artifacts(attempt_id);
+
+CREATE TABLE IF NOT EXISTS idempotency (
+  key TEXT PRIMARY KEY,
+  actor_id INTEGER,
+  method TEXT,
+  path TEXT,
+  body_hash TEXT,
+  response_status INTEGER,
+  response_json TEXT,
+  created_at REAL NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
+  kind UNINDEXED,
+  ref_id UNINDEXED,
+  body,
+  tokenize='unicode61'
+);
+"""
+
+
+def now() -> float:
+    return time.time()
+
+
+def connect(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def init_db(db_path: str) -> None:
+    parent = os.path.dirname(os.path.abspath(db_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = connect(db_path)
+    try:
+        conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(SCHEMA_VERSION),),
+        )
+    finally:
+        conn.close()
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Ensure schema exists; v7 uses fresh databases (old builds are archived)."""
+    conn.executescript(SCHEMA)
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(SCHEMA_VERSION),),
+    )
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Reentrant transaction helper: nested calls join the outer transaction."""
+    if conn.in_transaction:
+        yield conn
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def json_load(value: Any, default: Any) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, (list, dict)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def json_dump(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {key: row[key] for key in row.keys()}

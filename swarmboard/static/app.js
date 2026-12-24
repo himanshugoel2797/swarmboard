@@ -1,0 +1,1196 @@
+/* swarmboard v7 responsive UI (vanilla JS, no build step) */
+(function () {
+  "use strict";
+
+  const state = {
+    meta: null,
+    token: localStorage.getItem("sb_token") || "",
+    whoami: null,
+    projects: [],
+    projectId: Number(localStorage.getItem("sb_project")) || null,
+    boards: [],
+    boardId: Number(localStorage.getItem("sb_board")) || null,
+    cards: [],
+    view: "board",
+    cardId: null,
+    cardDetail: null,
+    drawerTab: "overview",
+    transcript: null,
+    transcriptAttemptId: null,
+    graphRoot: null,
+    graphData: null,
+    searchQuery: "",
+    proxyStatus: null,
+    events: [],
+  };
+
+  const STATUSES = ["Backlog", "Pending", "In Progress", "Pending Review", "Needs Improvement", "Done", "Promoted", "Blocked", "Cancelled"];
+  const COLUMN_ORDER = ["Backlog", "Pending", "In Progress", "Pending Review", "Needs Improvement", "Done", "Blocked", "Cancelled"];
+
+  // ------------------------------------------------------------------ utils
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.from((root || document).querySelectorAll(sel)); }
+  function timeAgo(ts) {
+    if (!ts) return "";
+    const d = typeof ts === "number" ? ts * 1000 : Date.parse(ts);
+    if (!d) return "";
+    const diff = Math.max(0, Date.now() - d) / 1000;
+    if (diff < 60) return Math.floor(diff) + "s ago";
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+    return new Date(d).toLocaleDateString();
+  }
+  function fmtTime(ts) { return ts ? new Date(ts * 1000).toLocaleString() : ""; }
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
+    return (n / 1048576).toFixed(1) + " MiB";
+  }
+  function fmtNum(n) { return Number(n || 0).toLocaleString(); }
+  function statusClass(s) { return "status-" + String(s || "").replace(/\s+/g, ""); }
+  function toast(msg, kind) {
+    const el = document.createElement("div");
+    el.className = "toast " + (kind || "");
+    el.textContent = msg;
+    $("#toast-root").appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+  function isHuman() { return state.whoami && state.whoami.kind === "human"; }
+  function isAgent() { return state.whoami && state.whoami.kind !== "human"; }
+
+  // ------------------------------------------------------------------ api
+  async function api(method, path, body, opts) {
+    opts = opts || {};
+    const headers = {};
+    if (state.token) headers["Authorization"] = "Bearer " + state.token;
+    if (state.meta && state.meta.auth_mode === "none" && state.whoami) headers["X-Swarmboard-Actor"] = state.whoami.handle;
+    let payload = null;
+    if (body !== undefined && body !== null) {
+      if (opts.raw) {
+        payload = body;
+        headers["Content-Type"] = opts.contentType || "application/octet-stream";
+        if (opts.filename) headers["X-Filename"] = opts.filename;
+        if (opts.kind) headers["X-Artifact-Kind"] = opts.kind;
+      } else {
+        payload = JSON.stringify(body);
+        headers["Content-Type"] = "application/json";
+      }
+    }
+    const res = await fetch(path, { method, headers, body: payload });
+    let data = null;
+    const ct = res.headers.get("Content-Type") || "";
+    if (ct.includes("json")) { try { data = await res.json(); } catch (_) { data = null; } }
+    if (!res.ok) {
+      const msg = data && data.error ? data.error.message : `HTTP ${res.status}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  // ------------------------------------------------------------------ boot
+  async function boot() {
+    try {
+      state.meta = await api("GET", "/api/meta");
+    } catch (e) {
+      $("#main").innerHTML = `<div class="empty">Cannot reach swarmboard API: ${esc(e.message)}</div>`;
+      return;
+    }
+    await refreshIdentity();
+    await loadProjects();
+    window.addEventListener("hashchange", route);
+    await route();
+  }
+
+  async function refreshIdentity() {
+    try {
+      state.whoami = await api("GET", "/api/whoami");
+    } catch (e) {
+      state.whoami = null;
+      if (state.meta && state.meta.auth_mode === "none") {
+        // try default actor header
+        try {
+          const res = await fetch("/api/whoami", { headers: { "X-Swarmboard-Actor": "operator" } });
+          if (res.ok) { state.whoami = await res.json(); }
+        } catch (_) {}
+      }
+    }
+    renderIdentity();
+  }
+
+  function renderIdentity() {
+    const el = $("#whoami");
+    const btn = $("#login-btn");
+    if (state.whoami) {
+      el.textContent = `${state.whoami.handle} (${state.whoami.kind})`;
+      btn.textContent = "Sign out";
+      btn.classList.toggle("hidden", state.meta && state.meta.auth_mode === "none");
+    } else {
+      el.textContent = "not signed in";
+      btn.textContent = "Sign in";
+      btn.classList.remove("hidden");
+    }
+  }
+
+  async function loadProjects() {
+    try {
+      const data = await api("GET", "/api/projects");
+      state.projects = data.projects || [];
+    } catch (e) { state.projects = []; }
+    if (state.projects.length) {
+      if (!state.projectId || !state.projects.some((p) => p.id === state.projectId)) {
+        state.projectId = state.projects[0].id;
+      }
+      localStorage.setItem("sb_project", String(state.projectId));
+    } else {
+      state.projectId = null;
+    }
+    renderProjectSwitcher();
+    await loadBoards();
+  }
+
+  function renderProjectSwitcher() {
+    const el = $("#project-switcher");
+    if (!state.projects.length) {
+      el.innerHTML = `<span class="faint" style="font-size:12px">no projects</span>`;
+      return;
+    }
+    el.innerHTML = `<select id="project-select" aria-label="Project">${state.projects
+      .map((p) => `<option value="${p.id}" ${p.id === state.projectId ? "selected" : ""}>${esc(p.name)}</option>`)
+      .join("")}</select>`;
+    $("#project-select").addEventListener("change", async (ev) => {
+      state.projectId = Number(ev.target.value);
+      localStorage.setItem("sb_project", String(state.projectId));
+      state.boardId = null;
+      await loadBoards();
+      navigate("board");
+    });
+  }
+
+  async function loadBoards() {
+    if (!state.projectId) { state.boards = []; state.boardId = null; renderBoardTabs(); return; }
+    try {
+      const data = await api("GET", `/api/boards?project_id=${state.projectId}`);
+      state.boards = data.boards || [];
+    } catch (e) { state.boards = []; }
+    if (state.boards.length) {
+      if (!state.boardId || !state.boards.some((b) => b.id === state.boardId)) state.boardId = state.boards[0].id;
+      localStorage.setItem("sb_board", String(state.boardId));
+    } else {
+      state.boardId = null;
+    }
+    renderBoardTabs();
+  }
+
+  function renderBoardTabs() {
+    const el = $("#board-tabs");
+    if (!state.boards.length) { el.innerHTML = ""; el.classList.add("hidden"); return; }
+    el.classList.remove("hidden");
+    el.innerHTML = state.boards
+      .map((b) => `<button class="board-tab ${b.id === state.boardId ? "active" : ""}" data-board-id="${b.id}">${esc(b.name)}</button>`)
+      .join("");
+    $all(".board-tab", el).forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        state.boardId = Number(btn.dataset.boardId);
+        localStorage.setItem("sb_board", String(state.boardId));
+        renderBoardTabs();
+        if (state.view === "board") await renderBoard();
+        else navigate("board");
+      })
+    );
+  }
+
+  // ------------------------------------------------------------------ router
+  function navigate(view) {
+    if (state.view === view && location.hash === "#/" + view) { route(); return; }
+    location.hash = "#/" + view;
+  }
+
+  async function route() {
+    const hash = location.hash.replace(/^#\/?/, "");
+    const parts = hash.split("/");
+    let view = parts[0] || "board";
+    if (view === "card" && parts[1]) {
+      // keep current view under drawer
+      await openCard(Number(parts[1]));
+      return;
+    }
+    if (state.cardId) closeCard(true);
+    if (!["board", "ideas", "graph", "search", "status", "admin"].includes(view)) view = "board";
+    state.view = view;
+    $all("#main-nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
+    if (view === "board") await renderBoard();
+    else if (view === "ideas") await renderIdeas();
+    else if (view === "graph") await renderGraph();
+    else if (view === "search") await renderSearch();
+    else if (view === "status") await renderStatus();
+    else if (view === "admin") await renderAdmin();
+  }
+
+  // ------------------------------------------------------------------ board view
+  async function renderBoard() {
+    const main = $("#main");
+    if (!state.projectId) {
+      main.innerHTML = `<div class="empty"><p>No projects yet.</p>${isHuman() || !state.whoami ? `<button class="btn" data-action="new-project">Create a project</button>` : `<p class="muted">A maintainer must create a project first.</p>`}</div>`;
+      bindActions(main);
+      return;
+    }
+    if (!state.boardId) {
+      main.innerHTML = `<div class="empty"><p>This project has no boards yet.</p>${isHuman() ? `<button class="btn" data-action="new-board">Create a board</button>` : ""}</div>`;
+      bindActions(main);
+      return;
+    }
+    let board, cardsData;
+    try {
+      [board, cardsData] = await Promise.all([
+        api("GET", `/api/boards/${state.boardId}`),
+        api("GET", `/api/boards/${state.boardId}/cards?limit=1000`),
+      ]);
+    } catch (e) {
+      main.innerHTML = `<div class="empty">Failed to load board: ${esc(e.message)}</div>`;
+      return;
+    }
+    state.cards = cardsData.cards || [];
+    const columns = (board.columns || COLUMN_ORDER).filter((c) => c !== "Promoted");
+    const leafCards = state.cards.filter((c) => c.kind !== "idea" && c.kind !== "question");
+    const byStatus = {};
+    columns.forEach((c) => (byStatus[c] = []));
+    leafCards.forEach((c) => { if (!byStatus[c.status]) byStatus[c.status] = []; byStatus[c.status].push(c); });
+    // epics first, then priority
+    Object.values(byStatus).forEach((arr) => arr.sort((a, b) => (a.kind === "epic" ? -1 : 0) - (b.kind === "epic" ? -1 : 0) || b.priority - a.priority || a.sort_key - b.sort_key));
+
+    const wip = board.wip_limits || {};
+    main.innerHTML = `
+      <div class="board-toolbar">
+        <h2>${esc(board.name)}</h2>
+        <span class="muted" style="font-size:12.5px">${esc(board.project ? board.project.name : "")}</span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" data-action="refresh-board">Refresh</button>
+        <button class="btn btn-sm" data-action="new-card">New card</button>
+      </div>
+      <div class="board-columns">
+        ${columns.map((col) => {
+          const cards = byStatus[col] || [];
+          const lim = wip[col];
+          return `<section class="column" data-status="${esc(col)}">
+            <div class="column-head">
+              <span class="dot" style="background:${statusColor(col)}"></span>
+              <span>${esc(col)}</span>
+              <span class="count">${cards.length}${lim ? ` / ${lim}` : ""}</span>
+              ${lim ? `<span class="wip">WIP</span>` : ""}
+            </div>
+            <div class="column-cards">
+              ${cards.length ? cards.map(cardTile).join("") : `<div class="column-empty">No cards</div>`}
+            </div>
+          </section>`;
+        }).join("")}
+      </div>`;
+    bindActions(main);
+  }
+
+  function statusColor(s) {
+    return ({ "Backlog": "#6d7a8d", "Pending": "#4bb8e8", "In Progress": "#f0b03f", "Pending Review": "#8b7bff", "Needs Improvement": "#ff9f6e", "Done": "#35c48a", "Blocked": "#f0645f", "Cancelled": "#4b5563", "Promoted": "#8b7bff" })[s] || "#6d7a8d";
+  }
+
+  function cardTile(c) {
+    const badges = [];
+    if (c.kind !== "task") badges.push(`<span class="pill kind-${esc(c.kind)}">${esc(c.kind)}</span>`);
+    if (c.review_lease_active) badges.push(`<span class="pill inreview">in review · ${esc(c.review_owner ? c.review_owner.handle : "")}</span>`);
+    else if (c.lease_active && c.owner) badges.push(`<span class="pill claimed">claimed · ${esc(c.owner.handle)}</span>`);
+    if (c.is_blocked) badges.push(`<span class="pill status-Blocked">blocked by dep</span>`);
+    (c.labels || []).slice(0, 3).forEach((l) => badges.push(`<span class="pill label">${esc(l)}</span>`));
+    const sub = [];
+    if (c.kind === "epic") {
+      const pct = c.child_count ? Math.round((c.children_done / c.child_count) * 100) : 0;
+      sub.push(`<span>${c.children_done}/${c.child_count} children</span><span class="progress"><i style="width:${pct}%"></i></span>`);
+    }
+    if (c.priority) sub.push(`<span>P${c.priority}</span>`);
+    if (c.verification && c.verification.result === "verified") sub.push(`<span class="pill status-Done">✓ verified</span>`);
+    return `<article class="card-tile ${c.kind === "epic" ? "epic" : ""}" data-action="open-card" data-id="${c.id}" tabindex="0" role="button">
+      <div class="tile-title">#${c.id} ${esc(c.title)}</div>
+      <div class="tile-meta">${badges.join("")}</div>
+      ${sub.length ? `<div class="tile-sub">${sub.join("")}</div>` : ""}
+    </article>`;
+  }
+
+  // ------------------------------------------------------------------ ideas view
+  async function renderIdeas() {
+    const main = $("#main");
+    if (!state.projectId) { main.innerHTML = `<div class="empty">No project selected.</div>`; return; }
+    let cards = [];
+    try {
+      const data = await api("GET", `/api/cards?project_id=${state.projectId}&limit=1000`);
+      cards = (data.cards || []).filter((c) => c.kind === "idea" || c.kind === "question");
+    } catch (e) { main.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+    const open = cards.filter((c) => c.status !== "Promoted");
+    const promoted = cards.filter((c) => c.status === "Promoted");
+    main.innerHTML = `
+      <div class="page-head">
+        <h2>Ideas & questions</h2><span class="muted" style="font-size:12.5px">${open.length} open · ${promoted.length} promoted</span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm" data-action="new-idea">New idea</button>
+      </div>
+      <div class="ideagroup"><h3>Open</h3><div class="list">${open.length ? open.map(ideaItem).join("") : `<div class="empty">No open ideas. Capture vague ideas/questions here; promote to a linked task when ready.</div>`}</div></div>
+      <div class="ideagroup"><h3>Promoted</h3><div class="list">${promoted.length ? promoted.map(ideaItem).join("") : `<div class="empty">Nothing promoted yet.</div>`}</div></div>`;
+    bindActions(main);
+  }
+  function ideaItem(c) {
+    return `<div class="list-item" data-action="open-card" data-id="${c.id}" tabindex="0" role="button">
+      <h4><span class="pill kind-${esc(c.kind)}">${esc(c.kind)}</span> #${c.id} ${esc(c.title)}</h4>
+      <div class="snippet">${esc((c.description || "").slice(0, 240))}</div>
+      <div class="row" style="margin-top:6px"><span class="pill ${statusClass(c.status)}">${esc(c.status)}</span><span class="faint" style="font-size:11.5px">${timeAgo(c.updated_at)}</span></div>
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ graph view
+  async function renderGraph() {
+    const main = $("#main");
+    let root = state.graphRoot;
+    if (!root) {
+      try {
+        const data = await api("GET", `/api/cards?project_id=${state.projectId || ""}&limit=200`);
+        const cand = (data.cards || [])[0];
+        if (cand) root = { type: "card", id: cand.id };
+      } catch (_) {}
+    }
+    if (!root) { main.innerHTML = `<div class="empty">Create a card first to explore the graph.</div>`; return; }
+    main.innerHTML = `
+      <div class="page-head">
+        <h2>Interaction graph</h2>
+        <div class="row"><input id="graph-root-input" class="grow" style="min-width:160px;background:var(--bg-2);border:1px solid var(--border);border-radius:7px;padding:6px 9px" placeholder="card id or type:id e.g. card:5" value="${esc(root.type + ":" + root.id)}">
+        <button class="btn btn-sm" data-action="graph-load">Explore</button></div>
+      </div>
+      <div id="graph-content" class="graph-wrap"><div class="empty">Loading…</div></div>
+      <div class="help" style="margin-top:8px">Edges: parent/child, needs/blocks, promoted_from, attempts, produces, verifies, authored_by, discusses. Click a card node to open it.</div>`;
+    bindActions(main);
+    try {
+      const data = await api("GET", `/api/graph/neighborhood?root_type=${encodeURIComponent(root.type)}&root_id=${root.id}&depth=2&limit=120`);
+      state.graphData = data;
+      $("#graph-content").innerHTML = graphSvg(data);
+      bindGraphClicks();
+    } catch (e) {
+      $("#graph-content").innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    }
+  }
+
+  function graphSvg(data) {
+    const nodes = data.nodes || [];
+    if (!nodes.length) return `<div class="empty">No nodes.</div>`;
+    const edges = data.edges || [];
+    const W = 860, H = Math.max(420, 300 + nodes.length * 18);
+    const cx = W / 2, cy = H / 2;
+    const byDepth = {};
+    nodes.forEach((n) => { (byDepth[n.depth] = byDepth[n.depth] || []).push(n); });
+    const pos = {};
+    const depths = Object.keys(byDepth).map(Number).sort((a, b) => a - b);
+    depths.forEach((d, di) => {
+      const ring = byDepth[d];
+      const radius = d === 0 ? 0 : 110 + d * 130;
+      ring.forEach((n, i) => {
+        const ang = (2 * Math.PI * i) / Math.max(1, ring.length) - Math.PI / 2 + di * 0.4;
+        pos[n.type + ":" + n.id] = { x: cx + radius * Math.cos(ang), y: cy + radius * Math.sin(ang) };
+      });
+    });
+    const nodeW = 150, nodeH = 34;
+    const parts = [];
+    parts.push(`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Interaction graph">`);
+    edges.forEach((e) => {
+      const a = pos[e.src_type + ":" + e.src_id], b = pos[e.dst_type + ":" + e.dst_id];
+      if (!a || !b) return;
+      parts.push(`<line class="gedge" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"></line>`);
+      parts.push(`<text class="gedge-label" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 3}" text-anchor="middle">${esc(e.kind)}</text>`);
+    });
+    nodes.forEach((n) => {
+      const p = pos[n.type + ":" + n.id];
+      if (!p) return;
+      const label = (n.title || "").slice(0, 22);
+      parts.push(`<g class="gnode type-${esc(n.type)}" data-node-type="${esc(n.type)}" data-node-id="${n.id}" transform="translate(${p.x - nodeW / 2},${p.y - nodeH / 2})">
+        <rect width="${nodeW}" height="${nodeH}" rx="6"></rect>
+        <text x="8" y="14">${esc(n.type)} #${n.id}</text>
+        <text x="8" y="27" fill="var(--text-dim)">${esc(label)}</text>
+      </g>`);
+    });
+    parts.push(`</svg>`);
+    return parts.join("");
+  }
+
+  function bindGraphClicks() {
+    $all(".gnode").forEach((g) => g.addEventListener("click", () => {
+      const t = g.dataset.nodeType, id = Number(g.dataset.nodeId);
+      if (t === "card") openCard(id);
+      else { state.graphRoot = { type: t, id }; renderGraph(); }
+    }));
+  }
+
+  // ------------------------------------------------------------------ search view
+  async function renderSearch() {
+    const main = $("#main");
+    main.innerHTML = `
+      <div class="page-head"><h2>Search</h2></div>
+      <div class="row" style="margin-bottom:12px">
+        <input id="search-input" class="grow" placeholder="Search cards, comments, attempts, artifacts…" value="${esc(state.searchQuery)}" style="background:var(--bg-2);border:1px solid var(--border);border-radius:7px;padding:8px 10px">
+        <button class="btn btn-sm" data-action="search-run">Search</button>
+        ${isHuman() ? `<button class="btn btn-sm btn-ghost" data-action="search-reindex">Reindex</button>` : ""}
+      </div>
+      <div id="search-results"><div class="empty">Enter a query.</div></div>`;
+    bindActions(main);
+    $("#search-input").addEventListener("keydown", (ev) => { if (ev.key === "Enter") runSearch(); });
+    if (state.searchQuery) runSearch();
+  }
+  async function runSearch() {
+    const q = $("#search-input").value.trim();
+    state.searchQuery = q;
+    if (!q) return;
+    try {
+      const data = await api("GET", `/api/search?q=${encodeURIComponent(q)}&limit=60`);
+      const hits = data.hits || [];
+      $("#search-results").innerHTML = hits.length
+        ? `<div class="muted" style="margin-bottom:8px;font-size:12.5px">${hits.length} of ${data.total} results (${esc(data.mode)} match)</div><div class="list">${hits.map((h) => `
+            <div class="list-item" data-action="${h.card_id ? "open-card" : "noop"}" data-id="${h.card_id || ""}">
+              <h4><span class="pill">${esc(h.kind)}</span> ${esc(h.title || "")}</h4>
+              <div class="snippet">${h.snippet || ""}</div>
+            </div>`).join("")}</div>`
+        : `<div class="empty">No results for “${esc(q)}”.</div>`;
+      bindActions($("#search-results"));
+    } catch (e) { $("#search-results").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  }
+
+  // ------------------------------------------------------------------ status view
+  async function renderStatus() {
+    const main = $("#main");
+    let stats = null, proxy = null, events = [];
+    try { stats = await api("GET", "/api/stats"); } catch (e) {}
+    if (state.meta && state.meta.proxy_enabled) { try { proxy = await api("GET", "/api/proxy/status"); } catch (e) {} }
+    try { events = (await api("GET", "/api/events?limit=40")).events || []; } catch (e) {}
+    if (!stats) { main.innerHTML = `<div class="empty">Stats unavailable.</div>`; return; }
+    const statuses = stats.cards_by_status || {};
+    const maxStatus = Math.max(1, ...Object.values(statuses));
+    const tok = stats.tokens || {};
+    main.innerHTML = `
+      <div class="page-head"><h2>Status & observability</h2><span class="spacer"></span><button class="btn btn-sm btn-ghost" data-action="refresh-status">Refresh</button></div>
+      <div class="stat-grid">
+        <div class="stat"><div class="label">Ready queue</div><div class="value">${stats.ready_queue}</div><div class="sub">claimable leaf tasks</div></div>
+        <div class="stat"><div class="label">Active work</div><div class="value">${stats.active_claims}</div><div class="sub">claims in progress</div></div>
+        <div class="stat"><div class="label">Active reviews</div><div class="value">${stats.active_review_claims}</div><div class="sub">review leases</div></div>
+        <div class="stat"><div class="label">Verified / NI</div><div class="value">${stats.verifications.verified} / ${stats.verifications.needs_improvement}</div><div class="sub">review outcomes</div></div>
+        <div class="stat"><div class="label">Attempts</div><div class="value">${stats.attempts_total}</div><div class="sub">work · improvement · review</div></div>
+        <div class="stat"><div class="label">Tokens</div><div class="value">${fmtNum(tok.prompt + tok.completion)}</div><div class="sub">$${Number(tok.cost_usd || 0).toFixed(4)} est.</div></div>
+      </div>
+      <div class="panel"><h3>Cards by status</h3>
+        ${STATUSES.filter((s) => s !== "Promoted" || statuses[s]).map((s) => `<div class="bar-row"><span class="name">${esc(s)}</span><span class="bar"><i style="width:${Math.round(((statuses[s] || 0) / maxStatus) * 100)}%;background:${statusColor(s)}"></i></span><span class="n">${statuses[s] || 0}</span></div>`).join("")}
+        <div class="faint" style="font-size:12px;margin-top:6px">${stats.projects} projects · ${stats.boards} boards · ${stats.artifacts} artifacts · ${stats.edges} edges · ${stats.events} events</div>
+      </div>
+      ${proxy ? renderProxyPanel(proxy) : `<div class="panel"><h3>LLM proxy</h3><div class="muted">${state.meta && state.meta.proxy_enabled ? "Proxy enabled; status endpoint unavailable." : "Proxy not enabled on this server."}</div></div>`}
+      <div class="panel"><h3>Recent activity</h3>
+        ${events.length ? events.slice().reverse().map((e) => `<div class="event-row"><span class="t">${timeAgo(e.created_at)}</span><span class="typ">${esc(e.type)}</span><span class="muted">${e.actor ? esc(e.actor.handle) : ""}</span>${e.card_id ? `<a href="#/card/${e.card_id}" data-action="open-card" data-id="${e.card_id}">card #${e.card_id}</a>` : ""}<span class="faint">${esc(JSON.stringify(e.payload || {}).slice(0, 160))}</span></div>`).join("") : `<div class="empty">No events yet.</div>`}
+      </div>`;
+    bindActions(main);
+  }
+
+  function renderProxyPanel(p) {
+    const models = p.models || p.model_count || "";
+    return `<div class="panel"><h3>LLM proxy (llm.internal)</h3>
+      <div class="stat-grid">
+        <div class="stat"><div class="label">Active human</div><div class="value">${p.active_human != null ? p.active_human : "–"}</div><div class="sub">reserved capacity</div></div>
+        <div class="stat"><div class="label">Active swarm</div><div class="value">${p.active_swarm != null ? p.active_swarm : "–"}</div><div class="sub">of ${p.swarm_concurrency != null ? p.swarm_concurrency : "–"} non-reserve</div></div>
+        <div class="stat"><div class="label">Queued</div><div class="value">${p.queued != null ? p.queued : (p.queue_depth != null ? p.queue_depth : 0)}</div><div class="sub">waiting calls</div></div>
+        <div class="stat"><div class="label">Swarm paused</div><div class="value">${p.swarm_paused ? "yes" : "no"}</div><div class="sub">${p.human_active_until ? "idle window until " + fmtTime(p.human_active_until) : "human idle window 60s"}</div></div>
+      </div>
+      <div class="faint" style="font-size:12px">total concurrency ${p.total_concurrency != null ? p.total_concurrency : "–"} · upstream ${esc(p.upstream_base_url || "llm.internal")}${p.paused_attempts != null ? ` · paused attempts ${p.paused_attempts}` : ""}${p.ttft_ms != null ? ` · avg TTFT ${p.ttft_ms} ms` : ""}${models ? ` · models ${typeof models === "number" ? models : esc(JSON.stringify(models).slice(0, 200))}` : ""}</div>
+      ${p.preempted != null ? `<div class="faint" style="font-size:12px">preempted/429 swarm calls: ${p.preempted}</div>` : ""}
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ admin view
+  async function renderAdmin() {
+    const main = $("#main");
+    let actors = [];
+    try { actors = (await api("GET", "/api/actors")).actors || []; } catch (e) {}
+    const projects = state.projects || [];
+    main.innerHTML = `
+      <div class="page-head"><h2>Admin</h2><span class="spacer"></span>${isHuman() ? `<button class="btn btn-sm btn-ghost" data-action="demo-data">Load sample data</button>` : ""}</div>
+      ${!isHuman() ? `<div class="help" style="margin-bottom:10px">Signed in as ${state.whoami ? esc(state.whoami.handle) : "nobody"} (${state.whoami ? state.whoami.kind : "?"}). Admin actions require a human actor.</div>` : ""}
+      <div class="panel"><h3>Projects</h3>
+        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span><span class="grow"></span><span class="faint">${p.board_count} boards · ${p.card_count} cards</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
+        ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-project">New project</button> <button class="btn btn-sm btn-ghost" data-action="new-board">New board</button></div>` : ""}
+      </div>
+      <div class="panel"><h3>Actors</h3>
+        <div class="list">${actors.map((a) => `<div class="art-item"><span class="pill">${esc(a.kind)}</span><b>${esc(a.handle)}</b><span class="muted">${esc(a.display_name || "")}</span><span class="grow"></span>${isHuman() && a.kind !== "human" ? `<button class="btn btn-xs btn-ghost" data-action="rotate-token" data-id="${a.id}" data-handle="${esc(a.handle)}">Rotate token</button>` : ""}</div>`).join("")}</div>
+        ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-actor">New actor</button></div>` : ""}
+      </div>`;
+    bindActions(main);
+  }
+
+  // ------------------------------------------------------------------ card drawer
+  async function openCard(id) {
+    state.cardId = id;
+    state.drawerTab = state.drawerTab || "overview";
+    state.transcript = null;
+    state.transcriptAttemptId = null;
+    $("#drawer-backdrop").classList.remove("hidden");
+    $("#card-drawer").classList.remove("hidden");
+    $("#card-drawer").innerHTML = `<div class="empty">Loading card #${id}…</div>`;
+    await reloadCard();
+  }
+
+  function closeCard(silent) {
+    state.cardId = null;
+    state.cardDetail = null;
+    $("#drawer-backdrop").classList.add("hidden");
+    $("#card-drawer").classList.add("hidden");
+    if (!silent && location.hash.startsWith("#/card/")) history.back();
+  }
+
+  async function reloadCard() {
+    if (!state.cardId) return;
+    try {
+      state.cardDetail = await api("GET", `/api/cards/${state.cardId}`);
+    } catch (e) {
+      $("#card-drawer").innerHTML = `<div class="empty">Failed to load card: ${esc(e.message)}</div>`;
+      return;
+    }
+    renderCardDrawer();
+  }
+
+  function renderCardDrawer() {
+    const c = state.cardDetail;
+    if (!c) return;
+    const drawer = $("#card-drawer");
+    const badges = [
+      `<span class="pill ${statusClass(c.status)}">${esc(c.status)}</span>`,
+      `<span class="pill kind-${esc(c.kind)}">${esc(c.kind)}</span>`,
+      c.review_lease_active ? `<span class="pill inreview">in review · ${esc(c.review_owner ? c.review_owner.handle : "")}</span>` : "",
+      c.lease_active && c.owner ? `<span class="pill claimed">claimed · ${esc(c.owner.handle)}</span>` : "",
+      c.is_blocked ? `<span class="pill status-Blocked">blocked by dep</span>` : "",
+      (c.labels || []).map((l) => `<span class="pill label">${esc(l)}</span>`).join(""),
+    ].filter(Boolean).join("");
+
+    const tabs = [
+      ["overview", "Overview", ""],
+      ["discussion", "Discussion", c.comments ? c.comments.length : 0],
+      ["attempts", "Attempts", c.attempts ? c.attempts.length : 0],
+      ["artifacts", "Artifacts", c.artifacts ? c.artifacts.length : 0],
+      ["graph", "Graph", ""],
+      ["timeline", "Timeline", c.events ? c.events.length : 0],
+    ];
+
+    drawer.innerHTML = `
+      <div class="drawer-head">
+        <div class="title-wrap">
+          <h2>#${c.id} ${esc(c.title)}</h2>
+          <div class="meta-row">${badges}<span class="faint" style="font-size:11.5px">updated ${timeAgo(c.updated_at)}</span></div>
+        </div>
+        <button class="icon-btn" data-action="close-card" aria-label="Close">✕</button>
+      </div>
+      <div class="drawer-actions" id="card-actions">${cardActions(c)}</div>
+      <div class="drawer-body">
+        <div class="tabs">${tabs.map(([k, label, n]) => `<button class="tab ${state.drawerTab === k ? "active" : ""}" data-action="drawer-tab" data-tab="${k}">${label}${n ? `<span class="n">${n}</span>` : ""}</button>`).join("")}</div>
+        <div id="drawer-tab-content">${renderDrawerTab(c)}</div>
+      </div>`;
+    bindActions(drawer);
+    if (state.drawerTab === "graph") loadCardGraph(c.id);
+  }
+
+  function cardActions(c) {
+    const btns = [];
+    const human = isHuman();
+    const mine = state.whoami && c.owner_id === state.whoami.id && c.lease_active;
+    const myReview = state.whoami && c.review_owner_id === state.whoami.id && c.review_lease_active;
+    if (human) {
+      if (c.status === "Backlog" && (c.kind === "task" || c.kind === "bug")) btns.push(`<button class="btn btn-sm btn-ok" data-action="approve-card">Approve → Pending</button>`);
+      if ((c.kind === "idea" || c.kind === "question") && c.status !== "Promoted") btns.push(`<button class="btn btn-sm" data-action="promote-idea">Promote to task</button>`);
+    }
+    if (c.status === "Pending" && c.is_claimable) btns.push(`<button class="btn btn-sm" data-action="claim-work">Claim (start work)</button>`);
+    if (c.status === "Pending Review" && !c.review_lease_active) btns.push(`<button class="btn btn-sm" data-action="claim-review">Claim review</button>`);
+    if (c.status === "Needs Improvement" && state.whoami && c.builder_actor_id === state.whoami.id) btns.push(`<button class="btn btn-sm" data-action="claim-improvement">Resume improvement</button>`);
+    if (mine) {
+      btns.push(`<button class="btn btn-sm btn-ok" data-action="finish-work" data-status="succeeded">Finish: succeeded</button>`);
+      btns.push(`<button class="btn btn-sm btn-danger" data-action="finish-work" data-status="failed">Finish: failed</button>`);
+      btns.push(`<button class="btn btn-sm btn-ghost" data-action="release-claim">Release</button>`);
+    }
+    if (myReview) {
+      btns.push(`<button class="btn btn-sm btn-ok" data-action="finish-review" data-status="verified">Verify → Done</button>`);
+      btns.push(`<button class="btn btn-sm btn-warn" data-action="finish-review" data-status="needs_improvement">Needs improvement</button>`);
+      btns.push(`<button class="btn btn-sm btn-ghost" data-action="release-claim">Release review</button>`);
+    }
+    if (human || mine) {
+      btns.push(`<button class="btn btn-sm btn-ghost" data-action="edit-card">Edit</button>`);
+      if (!["Done", "Cancelled", "Promoted"].includes(c.status)) btns.push(`<button class="btn btn-sm btn-ghost" data-action="block-card">Block</button>`);
+      if (!["Done", "Cancelled"].includes(c.status)) btns.push(`<button class="btn btn-sm btn-ghost" data-action="cancel-card">Cancel</button>`);
+    }
+    if (human) {
+      if (c.status === "Blocked") btns.push(`<button class="btn btn-sm btn-ghost" data-action="unblock-card">Unblock</button>`);
+      btns.push(`<button class="btn btn-sm btn-ghost" data-action="override-card">Override status…</button>`);
+    }
+    if (!btns.length) return `<span class="faint" style="font-size:12px">No actions available for your actor (${state.whoami ? esc(state.whoami.handle) : "not signed in"}).</span>`;
+    return btns.join("");
+  }
+
+  function renderDrawerTab(c) {
+    if (state.drawerTab === "discussion") return renderDiscussion(c);
+    if (state.drawerTab === "attempts") return renderAttempts(c);
+    if (state.drawerTab === "artifacts") return renderArtifacts(c);
+    if (state.drawerTab === "graph") return `<div id="card-graph-box" class="graph-wrap"><div class="empty">Loading graph…</div></div>`;
+    if (state.drawerTab === "timeline") return renderTimeline(c);
+    return renderOverview(c);
+  }
+
+  function renderOverview(c) {
+    const parent = c.parent_card ? `<a href="#/card/${c.parent_card.id}" data-action="open-card" data-id="${c.parent_card.id}">#${c.parent_card.id} ${esc(c.parent_card.title)}</a>` : `<span class="faint">—</span>`;
+    const children = (c.children || []).length
+      ? `<div class="list">${c.children.map((ch) => `<div class="list-item" data-action="open-card" data-id="${ch.id}"><div class="row"><b>#${ch.id} ${esc(ch.title)}</b><span class="grow"></span><span class="pill ${statusClass(ch.status)}">${esc(ch.status)}</span></div></div>`).join("")}</div>`
+      : `<span class="faint">None</span>`;
+    const blockers = (c.blockers || []).length
+      ? c.blockers.map((b) => `<span class="pill ${b.done ? "status-Done" : "status-Blocked"}">${b.done ? "✓" : "⛔"} #${b.id} ${esc(b.title)}</span>`).join(" ")
+      : `<span class="faint">None</span>`;
+    const links = [];
+    ((c.edges || {}).outgoing || []).concat((c.edges || {}).incoming || []).forEach((e) => {
+      if (["needs", "blocks", "blocked_by", "related", "duplicate_of", "derived_from", "promoted_from", "promoted_to", "supersedes"].includes(e.kind) && e.node) {
+        links.push(`<span class="pill">${esc(e.kind)} → ${esc(e.node.type)} #${e.node.id} ${esc(e.node.title || "")}</span>`);
+      }
+    });
+    const v = c.verification || {};
+    const vBox = (c.verifications || []).length
+      ? `<div class="list">${c.verifications.slice().reverse().map((x) => `<div class="box"><div class="box-head"><span class="pill ${x.result === "verified" ? "status-Done" : "status-NeedsImprovement"}">${esc(x.result)}</span><b>${esc(x.reviewer ? x.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(x.created_at)}</span></div><div class="prose">${esc(x.evidence)}</div></div>`).join("")}</div>`
+      : `<span class="faint">No verification outcomes yet.</span>`;
+    return `
+      <div class="section"><h3>Description</h3><div class="prose">${esc(c.description) || `<span class="faint">No description.</span>`}</div></div>
+      <div class="section"><h3>Acceptance criteria</h3><div class="prose">${esc(c.acceptance_criteria) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
+      <div class="section"><h3>Verification instructions</h3><div class="prose">${esc(c.verification_instructions) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
+      ${c.result_summary ? `<div class="section"><h3>Result summary</h3><div class="prose">${esc(c.result_summary)}</div></div>` : ""}
+      <div class="section"><h3>Details</h3>
+        <dl class="kv">
+          <dt>Board</dt><dd>${esc(c.board ? c.board.name : "")} · ${esc(c.project ? c.project.name : "")}</dd>
+          <dt>Parent</dt><dd>${parent}</dd>
+          <dt>Created by</dt><dd>${esc(c.created_by_handle || (c.created_by != null ? "actor #" + c.created_by : "—"))} · ${timeAgo(c.created_at)}</dd>
+          <dt>Builder</dt><dd>${c.builder ? esc(c.builder.handle) : `<span class="faint">—</span>`}${c.builder_session_id ? ` <span class="mono faint">session ${esc(c.builder_session_id)}</span>` : ""}</dd>
+          <dt>Owner</dt><dd>${c.owner ? esc(c.owner.handle) : "—"}${c.lease_active ? ` <span class="faint">lease until ${fmtTime(c.lease_expires_at)}</span>` : ""}</dd>
+          <dt>Reviewer</dt><dd>${c.review_owner ? esc(c.review_owner.handle) : "—"}${c.review_lease_active ? ` <span class="faint">lease until ${fmtTime(c.review_lease_expires_at)}</span>` : ""}</dd>
+          <dt>Priority</dt><dd>${c.priority}</dd>
+          <dt>Dependencies</dt><dd>${blockers}</dd>
+          <dt>Links</dt><dd>${links.length ? links.join(" ") : `<span class="faint">None</span>`}</dd>
+        </dl>
+      </div>
+      <div class="section"><h3>Add link / dependency</h3>
+        <div class="row">
+          <select id="link-kind" style="background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:6px 8px">
+            <option value="needs">needs (blocked by)</option><option value="blocks">blocks</option><option value="related">related</option><option value="duplicate_of">duplicate of</option><option value="derived_from">derived from</option>
+          </select>
+          <input id="link-target" type="number" min="1" placeholder="target card id" style="background:var(--bg);border:1px solid var(--border);border-radius:7px;padding:6px 8px;width:130px">
+          <button class="btn btn-sm" data-action="add-link">Add link</button>
+        </div>
+      </div>
+      ${(c.children || []).length ? `<div class="section"><h3>Children (${c.children.length})</h3>${children}</div>` : ""}
+      <div class="section"><h3>Verification history</h3>${vBox}</div>`;
+  }
+
+  function renderDiscussion(c) {
+    const comments = c.comments || [];
+    const roots = comments.filter((x) => !x.reply_to);
+    const childrenOf = (id) => comments.filter((x) => x.reply_to === id);
+    const renderOne = (x, depth) => `
+      <div class="comment ${depth ? "reply" : ""}">
+        <div class="comment-head"><b>${esc(x.author ? x.author.handle : "actor")}</b><span>${timeAgo(x.created_at)}</span><span class="grow"></span><button class="btn btn-xs btn-ghost" data-action="reply-comment" data-id="${x.id}">Reply</button></div>
+        <div class="comment-body">${esc(x.body)}</div>
+        ${childrenOf(x.id).map((ch) => renderOne(ch, depth + 1)).join("")}
+      </div>`;
+    return `
+      <div class="section">
+        <h3>Threaded discussion (${comments.length})</h3>
+        ${roots.length ? roots.map((r) => renderOne(r, 0)).join("") : `<div class="empty">No comments yet. Discuss ideas, questions, or review findings here.</div>`}
+      </div>
+      <div class="section box">
+        <div class="field"><label id="comment-label">Add comment</label><textarea id="comment-body" placeholder="Write a comment…"></textarea></div>
+        <div class="row" style="margin-top:8px"><span id="reply-indicator" class="faint" style="font-size:12px"></span><span class="grow"></span><button class="btn btn-sm" data-action="post-comment">Post comment</button></div>
+      </div>`;
+  }
+
+  function renderAttempts(c) {
+    const attempts = c.attempts || [];
+    if (!attempts.length) return `<div class="empty">No attempts yet. Work, improvement, and review attempts appear here with transcripts and artifacts.</div>`;
+    return `<div class="list">${attempts.slice().reverse().map((a) => {
+      const statusCls = a.status === "succeeded" || a.status === "verified" ? "status-Done" : (a.status === "failed" ? "status-Blocked" : (a.status === "needs_improvement" ? "status-NeedsImprovement" : (a.status === "running" ? "status-InProgress" : "")));
+      const tr = (a.transcript_artifacts || [])[0];
+      return `<div class="box">
+        <div class="box-head">
+          <span class="pill">${esc(a.kind)}</span>
+          <b>Attempt #${a.id}</b>
+          <span class="pill ${statusCls}">${esc(a.status)}</span>
+          <span class="muted" style="font-size:12px">${esc(a.actor ? a.actor.handle : "actor #" + a.actor_id)}</span>
+          <span class="grow"></span>
+          <span class="faint" style="font-size:11.5px">${timeAgo(a.started_at)}${a.ended_at ? " → " + timeAgo(a.ended_at) : ""}</span>
+        </div>
+        <div class="row" style="font-size:12px;color:var(--text-dim);margin-bottom:6px">
+          ${a.model ? `<span>model ${esc(a.model)}</span>` : ""}
+          ${a.session_id ? `<span class="mono">session ${esc(a.session_id)}</span>` : ""}
+          <span>tokens ${fmtNum(a.prompt_tokens)} + ${fmtNum(a.completion_tokens)}</span>
+          ${a.cost_usd ? `<span>$${Number(a.cost_usd).toFixed(4)}</span>` : ""}
+          ${a.steps ? `<span>${a.steps} steps</span>` : ""}
+          ${a.parent_attempt_id ? `<span>resumed from #${a.parent_attempt_id}</span>` : ""}
+        </div>
+        ${a.summary ? `<div class="prose" style="margin-bottom:6px">${esc(a.summary)}</div>` : ""}
+        ${a.error ? `<div class="faint" style="color:var(--danger);font-size:12.5px;margin-bottom:6px">error: ${esc(a.error)}</div>` : ""}
+        <div class="row">
+          ${tr ? `<button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button> <a class="btn btn-xs btn-ghost" href="/api/artifacts/${tr.id}/download" target="_blank" rel="noopener">Download JSONL</a>` : `<span class="faint" style="font-size:12px">no transcript uploaded</span>`}
+          ${(a.artifacts || []).length ? `<span class="faint" style="font-size:12px">${a.artifacts.length} artifact(s)</span>` : ""}
+        </div>
+      </div>`;
+    }).join("")}</div>`;
+  }
+
+  function renderArtifacts(c) {
+    const arts = c.artifacts || [];
+    if (!arts.length) return `<div class="empty">No artifacts yet.</div>`;
+    return `<div class="art-list">${arts.map((a) => `<div class="art-item">
+      <span class="pill">${esc(a.kind)}</span>
+      <span class="grow"><b>${esc(a.filename)}</b> <span class="faint">${fmtBytes(a.size_bytes)}${a.sha256 ? " · sha256 " + esc(a.sha256.slice(0, 12)) + "…" : ""}</span></span>
+      <a class="btn btn-xs btn-ghost" href="/api/artifacts/${a.id}/download" target="_blank" rel="noopener">Open</a>
+    </div>`).join("")}</div>`;
+  }
+
+  function renderTimeline(c) {
+    const events = c.events || [];
+    if (!events.length) return `<div class="empty">No events.</div>`;
+    return `<div>${events.slice().reverse().map((e) => `<div class="event-row"><span class="t">${fmtTime(e.created_at)}</span><span class="typ">${esc(e.type)}</span><span class="muted">${e.actor ? esc(e.actor.handle) : ""}</span><span class="faint" style="word-break:break-word">${esc(JSON.stringify(e.payload || {}).slice(0, 220))}</span></div>`).join("")}</div>`;
+  }
+
+  async function loadCardGraph(cardId) {
+    const box = $("#card-graph-box");
+    if (!box) return;
+    try {
+      const data = await api("GET", `/api/graph/neighborhood?root_type=card&root_id=${cardId}&depth=1&limit=80`);
+      box.innerHTML = graphSvg(data);
+      bindGraphClicks();
+    } catch (e) { box.innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  }
+
+  async function openTranscript(attemptId) {
+    state.transcriptAttemptId = attemptId;
+    state.transcript = null;
+    modal(`Transcript — attempt #${attemptId}`, `<div class="empty">Loading transcript…</div>`, { wide: true });
+    try {
+      const data = await api("GET", `/api/attempts/${attemptId}/transcript`);
+      state.transcript = data;
+      renderTranscriptModal();
+    } catch (e) {
+      modal(`Transcript — attempt #${attemptId}`, `<div class="empty">${esc(e.message)}</div>`, { wide: true });
+    }
+  }
+
+  function renderTranscriptModal() {
+    const d = state.transcript;
+    if (!d) return;
+    const entries = d.entries || [];
+    const meta = d.meta || {};
+    const html = `
+      <div class="row" style="margin-bottom:8px;font-size:12px;color:var(--text-dim);flex-wrap:wrap">
+        <span class="pill">schema v${d.schema_version}</span>
+        <span>${esc(d.summary || "")}</span>
+        <span class="grow"></span>
+        <a class="btn btn-xs btn-ghost" href="/api/artifacts/${d.artifact_id}/download" target="_blank" rel="noopener">Download JSONL</a>
+      </div>
+      <div class="faint mono" style="font-size:11px;margin-bottom:8px">model ${esc(meta.model || "?")} · harness ${esc(meta.harness || "?")} · session ${esc(meta.session_id || "?")} · sha256 ${esc((d.sha256 || "").slice(0, 16))}…</div>
+      ${entries.map(renderTranscriptEntry).join("")}`;
+    modal(`Transcript — attempt #${d.attempt_id}`, html, { wide: true });
+  }
+
+  function renderTranscriptEntry(e) {
+    const t = e.type;
+    if (t === "meta") {
+      return `<div class="transcript-entry type-meta"><div class="te-head"><span class="te-role tool">meta</span><span class="faint">schema v${e.schema_version}</span></div><div class="te-body">${esc(JSON.stringify(e, null, 1))}</div></div>`;
+    }
+    if (t === "message") {
+      return `<div class="transcript-entry type-message"><div class="te-head"><span class="te-role ${esc(e.role)}">${esc(e.role)}</span></div><div class="te-body">${esc(e.content || "")}</div></div>`;
+    }
+    if (t === "tool_call") {
+      return `<div class="transcript-entry type-tool_call"><div class="te-head"><span class="te-role tool">tool call</span><b>${esc(e.name || "")}</b><span class="faint mono">${esc(e.id || "")}</span></div><div class="te-body">${esc(JSON.stringify(e.arguments || {}, null, 1))}</div></div>`;
+    }
+    if (t === "tool_result") {
+      const head = `<span class="te-role tool">tool result</span><span class="pill ${e.ok ? "status-Done" : "status-Blocked"}">${e.ok ? "ok" : "error"}</span>${e.name ? `<b>${esc(e.name)}</b>` : ""}<span class="faint mono">${esc(e.tool_call_id || "")}</span>${e.truncated ? `<span class="truncated-note">truncated</span>` : ""}${e.output_artifact ? `<a class="btn btn-xs btn-ghost" href="/api/artifacts?ref=${encodeURIComponent(e.output_artifact)}" target="_blank" rel="noopener">artifact: ${esc(e.output_artifact)}</a>` : ""}`;
+      return `<div class="transcript-entry type-tool_result"><div class="te-head">${head}</div><div class="te-body">${esc(e.error || e.output || "")}</div></div>`;
+    }
+    if (t === "result") {
+      return `<div class="transcript-entry type-result"><div class="te-head"><span class="te-role assistant">result</span></div><div class="te-body">${esc(JSON.stringify(e.result || {}, null, 1))}</div></div>`;
+    }
+    if (t === "error") {
+      return `<div class="transcript-entry type-error"><div class="te-head"><span class="te-role tool" style="color:var(--danger)">error</span></div><div class="te-body">${esc(e.message || "")}</div></div>`;
+    }
+    return `<div class="transcript-entry type-event"><div class="te-head"><span class="te-role tool">event</span><b>${esc(e.name || "")}</b></div><div class="te-body">${esc(JSON.stringify(e, null, 1))}</div></div>`;
+  }
+
+  // ------------------------------------------------------------------ modals
+  function modal(title, bodyHtml, opts) {
+    opts = opts || {};
+    const root = $("#modal-root");
+    root.innerHTML = `<div class="modal-backdrop" data-modal-backdrop><div class="modal ${opts.wide ? "wide" : ""}" role="dialog" aria-modal="true">
+      <div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn" data-action="close-modal" aria-label="Close">✕</button></div>
+      <div class="modal-body">${bodyHtml}</div>
+      ${opts.foot ? `<div class="modal-foot">${opts.foot}</div>` : ""}
+    </div></div>`;
+    bindActions(root);
+    const backdrop = $("[data-modal-backdrop]", root);
+    if (backdrop) backdrop.addEventListener("mousedown", (ev) => { if (ev.target === backdrop) closeModal(); });
+  }
+  function closeModal() { $("#modal-root").innerHTML = ""; }
+
+  function formModal(title, fieldsHtml, onSubmit, opts) {
+    opts = opts || {};
+    modal(title, `<form id="modal-form" class="form-grid">${fieldsHtml}</form>`, {
+      foot: `<button class="btn btn-ghost" data-action="close-modal">Cancel</button><button class="btn" id="modal-submit">${esc(opts.submitLabel || "Save")}</button>`,
+    });
+    const submit = async (ev) => {
+      if (ev) ev.preventDefault();
+      const btn = $("#modal-submit");
+      if (btn) btn.disabled = true;
+      try {
+        await onSubmit();
+      } catch (e) {
+        toast(e.message, "err");
+        if (btn) btn.disabled = false;
+      }
+    };
+    $("#modal-form").addEventListener("submit", submit);
+    $("#modal-submit").addEventListener("click", submit);
+  }
+  function fieldVal(name) { const el = $(`[name="${name}"]`); return el ? el.value.trim() : ""; }
+  function fieldHtml(label, name, opts) {
+    opts = opts || {};
+    const input = opts.textarea
+      ? `<textarea name="${name}" placeholder="${esc(opts.placeholder || "")}">${esc(opts.value || "")}</textarea>`
+      : `<input name="${name}" type="${opts.type || "text"}" value="${esc(opts.value || "")}" placeholder="${esc(opts.placeholder || "")}" ${opts.required ? "required" : ""}>`;
+    return `<div class="field"><label>${esc(label)}</label>${input}${opts.hint ? `<span class="hint">${esc(opts.hint)}</span>` : ""}</div>`;
+  }
+
+  // ------------------------------------------------------------------ actions
+  function bindActions(root) {
+    $all("[data-action]", root).forEach((el) => {
+      if (el.dataset.bound) return;
+      el.dataset.bound = "1";
+      const handler = (ev) => {
+        const action = el.dataset.action;
+        if (action === "noop") return;
+        if (action === "open-card") {
+          if (ev.target.closest && ev.target.closest("a")) { /* let link work */ }
+          ev.preventDefault();
+          openCard(Number(el.dataset.id));
+          return;
+        }
+        ev.preventDefault();
+        handleAction(action, el, ev);
+      };
+      el.addEventListener("click", handler);
+      if (el.getAttribute("role") === "button") el.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") handler(ev); });
+    });
+  }
+
+  async function handleAction(action, el, ev) {
+    try {
+      switch (action) {
+        case "close-card": closeCard(); return;
+        case "close-modal": closeModal(); return;
+        case "refresh-board": await renderBoard(); return;
+        case "refresh-status": await renderStatus(); return;
+        case "new-project": return openProjectForm();
+        case "new-board": return openBoardForm();
+        case "new-card": return openCardForm();
+        case "new-idea": return openCardForm("idea");
+        case "new-actor": return openActorForm();
+        case "demo-data": await api("POST", "/api/demo", {}); toast("Sample data loaded", "ok"); await loadProjects(); await route(); return;
+        case "drawer-tab": state.drawerTab = el.dataset.tab; renderCardDrawer(); return;
+        case "approve-card": await api("POST", `/api/cards/${state.cardId}/approve`, {}); toast("Approved → Pending", "ok"); await reloadCard(); await refreshUnderlying(); return;
+        case "claim-work": { const r = await api("POST", `/api/cards/${state.cardId}/claim`, { lease_seconds: 1800, session_id: "ui-" + Date.now() }); localStorage.setItem("sb_claim_" + state.cardId, r.claim_token); toast("Claimed (claim token saved in this browser)", "ok"); await reloadCard(); await refreshUnderlying(); return; }
+        case "claim-review": { const r = await api("POST", `/api/cards/${state.cardId}/claim-review`, { lease_seconds: 1800, session_id: "ui-review-" + Date.now() }); localStorage.setItem("sb_claim_" + state.cardId, r.claim_token); toast("Review claimed (token saved in this browser)", "ok"); await reloadCard(); await refreshUnderlying(); return; }
+        case "claim-improvement": { const r = await api("POST", `/api/cards/${state.cardId}/claim-improvement`, { lease_seconds: 1800 }); localStorage.setItem("sb_claim_" + state.cardId, r.claim_token); toast("Resumed improvement (token saved in this browser)", "ok"); await reloadCard(); await refreshUnderlying(); return; }
+        case "release-claim": return openReleaseForm();
+        case "finish-work": return openFinishWorkForm(el.dataset.status);
+        case "finish-review": return openFinishReviewForm(el.dataset.status);
+        case "block-card": return openSimpleReason("Block card", "Reason", async (reason) => { await api("POST", `/api/cards/${state.cardId}/block`, { reason }); closeModal(); toast("Blocked", "ok"); await reloadCard(); await refreshUnderlying(); });
+        case "unblock-card": await api("POST", `/api/cards/${state.cardId}/unblock`, {}); toast("Unblocked", "ok"); await reloadCard(); await refreshUnderlying(); return;
+        case "cancel-card": return openSimpleReason("Cancel card", "Reason", async (reason) => { await api("POST", `/api/cards/${state.cardId}/cancel`, { reason }); closeModal(); toast("Cancelled", "ok"); await reloadCard(); await refreshUnderlying(); });
+        case "override-card": return openOverrideForm();
+        case "edit-card": return openEditCardForm();
+        case "promote-idea": return openPromoteForm();
+        case "post-comment": return postComment();
+        case "reply-comment": return startReply(Number(el.dataset.id));
+        case "add-link": return addLink();
+        case "view-transcript": return openTranscript(Number(el.dataset.attemptId));
+        case "graph-load": return loadGraphFromInput();
+        case "search-run": return runSearch();
+        case "search-reindex": { const r = await api("POST", "/api/search/reindex", {}); toast(`Reindexed: ${JSON.stringify(r)}`, "ok"); return; }
+        case "rotate-token": return rotateToken(el);
+        default: toast("Unknown action: " + action, "err");
+      }
+    } catch (e) {
+      toast(e.message || String(e), "err");
+    }
+  }
+
+  async function refreshUnderlying() {
+    if (state.view === "board") await renderBoard();
+    else if (state.view === "ideas") await renderIdeas();
+  }
+
+  // -- forms --
+  function openLoginForm() {
+    formModal("Sign in", `
+      ${fieldHtml("Actor token", "token", { type: "password", placeholder: "sb_…", required: true, hint: "Tokens are issued by a maintainer; stored locally in this browser only." })}
+      ${state.meta && state.meta.auth_mode === "none" ? `<div class="help">This server runs in local no-auth mode; leave empty to use the default actor.</div>` : ""}
+    `, async () => {
+      const token = fieldVal("token");
+      state.token = token;
+      localStorage.setItem("sb_token", token);
+      const res = await fetch("/api/whoami", { headers: token ? { Authorization: "Bearer " + token } : { "X-Swarmboard-Actor": "operator" } });
+      if (!res.ok) throw new Error("Invalid token");
+      state.whoami = await res.json();
+      closeModal(); renderIdentity(); await loadProjects(); await route(); toast("Signed in as " + state.whoami.handle, "ok");
+    }, { submitLabel: "Sign in" });
+  }
+
+  function openProjectForm() {
+    formModal("New project", `
+      ${fieldHtml("Name", "name", { required: true, placeholder: "My Project" })}
+      ${fieldHtml("Description", "description", { textarea: true })}
+      ${fieldHtml("Repo path (local, on server)", "repo_path", { placeholder: "/srv/projects/my-project" })}
+      ${fieldHtml("Repo URL (optional)", "repo_url", { placeholder: "https://github.com/me/my-project" })}
+      ${fieldHtml("Base branch", "base_branch", { value: "main" })}
+      ${fieldHtml("Setup command", "setup_command", { placeholder: "npm ci" })}
+      ${fieldHtml("Test command", "test_command", { placeholder: "pytest -q" })}
+      ${fieldHtml("Lint command", "lint_command", { placeholder: "" })}
+      ${fieldHtml("Protected paths (comma separated)", "protected_paths", { placeholder: "tests/, .github/workflows/" })}
+      ${fieldHtml("Default model (optional)", "default_model", { placeholder: "default" })}
+    `, async () => {
+      const created = await api("POST", "/api/projects", {
+        name: fieldVal("name"), description: fieldVal("description"), repo_path: fieldVal("repo_path"), repo_url: fieldVal("repo_url"),
+        base_branch: fieldVal("base_branch") || "main", setup_command: fieldVal("setup_command"), test_command: fieldVal("test_command"), lint_command: fieldVal("lint_command"),
+        protected_paths: fieldVal("protected_paths") ? fieldVal("protected_paths").split(",").map((s) => s.trim()).filter(Boolean) : [],
+        default_model: fieldVal("default_model"),
+      });
+      closeModal(); toast("Project created", "ok");
+      await loadProjects(); state.projectId = created.id; localStorage.setItem("sb_project", String(created.id)); await loadBoards(); navigate("board");
+    }, { submitLabel: "Create project" });
+  }
+
+  function openBoardForm() {
+    if (!state.projectId) { toast("Create a project first", "err"); return; }
+    formModal("New board", `
+      ${fieldHtml("Name", "name", { required: true, placeholder: "Main board" })}
+      ${fieldHtml("Description", "description", { textarea: true })}
+      ${fieldHtml("WIP limits (JSON, optional)", "wip_limits", { placeholder: '{"In Progress": 4}' })}
+    `, async () => {
+      let wip = {};
+      if (fieldVal("wip_limits")) { try { wip = JSON.parse(fieldVal("wip_limits")); } catch (_) { throw new Error("WIP limits must be valid JSON"); } }
+      const created = await api("POST", `/api/projects/${state.projectId}/boards`, { name: fieldVal("name"), description: fieldVal("description"), wip_limits: wip });
+      closeModal(); toast("Board created", "ok");
+      await loadBoards(); state.boardId = created.id; localStorage.setItem("sb_board", String(created.id)); renderBoardTabs(); navigate("board");
+    }, { submitLabel: "Create board" });
+  }
+
+  function openCardForm(kindDefault) {
+    if (!state.boardId) { toast("Select a board first", "err"); return; }
+    const epics = state.cards.filter((c) => c.kind === "epic");
+    const kind = kindDefault || "task";
+    const human = isHuman();
+    formModal(kindDefault === "idea" ? "New idea / question" : "New card", `
+      <div class="row">
+        <div class="field grow"><label>Kind</label><select name="kind">
+          ${["task", "bug", "idea", "question"].map((k) => `<option value="${k}" ${k === kind ? "selected" : ""}>${k}</option>`).join("")}
+          ${human ? `<option value="epic">epic (container)</option>` : ""}
+        </select></div>
+        <div class="field grow"><label>Status</label><select name="status">
+          <option value="Backlog">Backlog</option>
+          ${human ? `<option value="Pending">Pending (needs acceptance + verification)</option>` : ""}
+        </select></div>
+      </div>
+      ${fieldHtml("Title", "title", { required: true, placeholder: "Short, specific title" })}
+      ${fieldHtml("Description", "description", { textarea: true, placeholder: "What/why; context, links, constraints" })}
+      ${fieldHtml("Acceptance criteria", "acceptance_criteria", { textarea: true, placeholder: "Required before Pending / for tasks" })}
+      ${fieldHtml("Verification instructions", "verification_instructions", { textarea: true, placeholder: "How an independent reviewer verifies this (tests/checks to run)" })}
+      ${epics.length ? `<div class="field"><label>Parent epic (optional)</label><select name="parent_card_id"><option value="">— none —</option>${epics.map((e) => `<option value="${e.id}">#${e.id} ${esc(e.title)}</option>`).join("")}</select></div>` : ""}
+      <div class="row">
+        <div class="field grow"><label>Priority</label><input name="priority" type="number" value="0"></div>
+        <div class="field grow"><label>Labels (comma separated)</label><input name="labels" placeholder="ui, backend"></div>
+      </div>
+    `, async () => {
+      const payload = {
+        kind: fieldVal("kind"), title: fieldVal("title"), description: fieldVal("description"),
+        acceptance_criteria: fieldVal("acceptance_criteria"), verification_instructions: fieldVal("verification_instructions"),
+        status: fieldVal("status"), priority: Number(fieldVal("priority") || 0),
+        labels: fieldVal("labels") ? fieldVal("labels").split(",").map((s) => s.trim()).filter(Boolean) : [],
+      };
+      const parentSel = $('[name="parent_card_id"]');
+      if (parentSel && parentSel.value) payload.parent_card_id = Number(parentSel.value);
+      const created = await api("POST", `/api/boards/${state.boardId}/cards`, payload);
+      closeModal(); toast(`Created #${created.id}`, "ok");
+      if (state.view === "board") await renderBoard(); else if (state.view === "ideas") await renderIdeas();
+      openCard(created.id);
+    }, { submitLabel: "Create" });
+  }
+
+  function openActorForm() {
+    formModal("New actor", `
+      ${fieldHtml("Handle", "handle", { required: true, placeholder: "builder-1", hint: "lowercase letters, digits, . _ -" })}
+      <div class="field"><label>Kind</label><select name="kind"><option value="agent">agent</option><option value="runner">runner</option><option value="human">human</option></select></div>
+      ${fieldHtml("Display name", "display_name", { placeholder: "Builder 1" })}
+    `, async () => {
+      const created = await api("POST", "/api/actors", { handle: fieldVal("handle"), kind: fieldVal("kind"), display_name: fieldVal("display_name") });
+      closeModal();
+      modal("Actor created — copy token now", `<p>Token for <b>${esc(created.handle)}</b> (${esc(created.kind)}):</p><pre class="code">${esc(created.token)}</pre><p class="help">This token is shown once; store it securely.</p>`, { foot: `<button class="btn" data-action="close-modal">Done</button>` });
+      if (state.view === "admin") renderAdmin();
+    }, { submitLabel: "Create actor" });
+  }
+
+  async function rotateToken(el) {
+    if (!confirm(`Rotate token for ${el.dataset.handle}? The old token stops working immediately.`)) return;
+    const r = await api("POST", `/api/actors/${el.dataset.id}/rotate-token`, {});
+    modal("Token rotated — copy now", `<p>New token for <b>${esc(r.handle)}</b>:</p><pre class="code">${esc(r.token)}</pre>`, { foot: `<button class="btn" data-action="close-modal">Done</button>` });
+  }
+
+  function openSimpleReason(title, label, onSubmit, opts) {
+    opts = opts || {};
+    formModal(title, fieldHtml(label, "reason", { textarea: true, required: true }), async () => { await onSubmit(fieldVal("reason")); }, { submitLabel: opts.submitLabel || "Confirm" });
+  }
+
+  function openOverrideForm() {
+    const c = state.cardDetail;
+    formModal("Human override status", `
+      <div class="field"><label>New status</label><select name="status">${STATUSES.map((s) => `<option value="${s}" ${s === c.status ? "selected" : ""}>${s}</option>`).join("")}</select></div>
+      ${fieldHtml("Reason (required, audited)", "reason", { textarea: true, required: true })}
+    `, async () => {
+      await api("POST", `/api/cards/${c.id}/override`, { status: fieldVal("status"), reason: fieldVal("reason") });
+      closeModal(); toast("Status overridden (audited)", "ok"); await reloadCard(); await refreshUnderlying();
+    }, { submitLabel: "Override" });
+  }
+
+  function openEditCardForm() {
+    const c = state.cardDetail;
+    formModal(`Edit card #${c.id}`, `
+      ${fieldHtml("Title", "title", { value: c.title, required: true })}
+      ${fieldHtml("Description", "description", { textarea: true, value: c.description })}
+      ${isHuman() ? fieldHtml("Acceptance criteria", "acceptance_criteria", { textarea: true, value: c.acceptance_criteria }) : ""}
+      ${isHuman() ? fieldHtml("Verification instructions", "verification_instructions", { textarea: true, value: c.verification_instructions }) : ""}
+      ${fieldHtml("Result summary", "result_summary", { textarea: true, value: c.result_summary || "" })}
+      <div class="row">
+        <div class="field grow"><label>Priority</label><input name="priority" type="number" value="${c.priority}"></div>
+        <div class="field grow"><label>Labels (comma separated)</label><input name="labels" value="${esc((c.labels || []).join(", "))}"></div>
+      </div>
+    `, async () => {
+      const payload = { title: fieldVal("title"), description: fieldVal("description"), result_summary: fieldVal("result_summary"), priority: Number(fieldVal("priority") || 0), labels: fieldVal("labels") ? fieldVal("labels").split(",").map((s) => s.trim()).filter(Boolean) : [] };
+      if (isHuman()) { payload.acceptance_criteria = fieldVal("acceptance_criteria"); payload.verification_instructions = fieldVal("verification_instructions"); }
+      await api("PATCH", `/api/cards/${c.id}`, payload);
+      closeModal(); toast("Saved", "ok"); await reloadCard(); await refreshUnderlying();
+    }, { submitLabel: "Save" });
+  }
+
+  function openPromoteForm() {
+    const c = state.cardDetail;
+    formModal("Promote idea → linked task", `
+      ${fieldHtml("Task title", "title", { value: c.title, required: true })}
+      ${fieldHtml("Description", "description", { textarea: true, value: c.description })}
+      ${fieldHtml("Acceptance criteria (required)", "acceptance_criteria", { textarea: true, required: true })}
+      ${fieldHtml("Verification instructions (required)", "verification_instructions", { textarea: true, required: true })}
+      <div class="row"><div class="field grow"><label>Priority</label><input name="priority" type="number" value="0"></div></div>
+      <div class="help">Creates a new Pending task linked with promoted_from; this idea is marked Promoted (history preserved).</div>
+    `, async () => {
+      const r = await api("POST", `/api/cards/${c.id}/promote`, { title: fieldVal("title"), description: fieldVal("description"), acceptance_criteria: fieldVal("acceptance_criteria"), verification_instructions: fieldVal("verification_instructions"), priority: Number(fieldVal("priority") || 0) });
+      closeModal(); toast(`Promoted → task #${r.task.id}`, "ok"); await reloadCard(); await refreshUnderlying();
+      openCard(r.task.id);
+    }, { submitLabel: "Promote" });
+  }
+
+  function currentClaimToken() {
+    // Claim tokens are not stored server-side in plaintext; UI users paste the token returned at claim time.
+    return localStorage.getItem("sb_claim_" + state.cardId) || "";
+  }
+
+  function openReleaseForm() {
+    formModal("Release claim", `
+      ${fieldHtml("Claim token (returned when you claimed)", "claim_token", { value: currentClaimToken(), required: true })}
+    `, async () => {
+      await api("POST", `/api/cards/${state.cardId}/release`, { claim_token: fieldVal("claim_token") });
+      closeModal(); toast("Released", "ok"); await reloadCard(); await refreshUnderlying();
+    }, { submitLabel: "Release" });
+  }
+
+  function openFinishWorkForm(status) {
+    formModal(`Finish work — ${status}`, `
+      ${fieldHtml("Summary", "summary", { textarea: true, required: status === "succeeded", placeholder: "What changed / what was tried" })}
+      ${status !== "succeeded" ? fieldHtml("Error", "error", { placeholder: "Failure reason (optional)" }) : ""}
+      ${fieldHtml("Claim token", "claim_token", { value: currentClaimToken(), required: true })}
+      <div class="help">${status === "succeeded" ? "Card moves to Pending Review for a fresh reviewer." : "Card returns to Pending with this failed attempt logged."}</div>
+    `, async () => {
+      const c = state.cardDetail;
+      const running = (c.attempts || []).filter((a) => a.kind !== "review" && a.status === "running").sort((a, b) => b.id - a.id)[0];
+      if (!running) throw new Error("No running attempt found for this card");
+      const r = await api("POST", `/api/attempts/${running.id}/finish`, { status, summary: fieldVal("summary"), error: fieldVal("error") || null });
+      closeModal(); toast(`Attempt finished → ${r.card.status}`, "ok"); await reloadCard(); await refreshUnderlying();
+    }, { submitLabel: "Finish" });
+  }
+
+  function openFinishReviewForm(status) {
+    formModal(status === "verified" ? "Verify → Done" : "Request improvements", `
+      ${fieldHtml("Evidence (required: tests/checks run, artifacts/transcript inspected)", "evidence", { textarea: true, required: true })}
+      ${fieldHtml("Summary", "summary", { textarea: true, placeholder: status === "needs_improvement" ? "Specific actionable findings for the builder" : "Verification summary" })}
+      ${fieldHtml("Claim token", "claim_token", { value: currentClaimToken(), required: true })}
+      <div class="help">${status === "verified" ? "Marks the card Done and records an append-only verification." : "Moves the card to Needs Improvement; the original builder resumes with your findings."}</div>
+    `, async () => {
+      const c = state.cardDetail;
+      const running = (c.attempts || []).filter((a) => a.kind === "review" && a.status === "running").sort((a, b) => b.id - a.id)[0];
+      if (!running) throw new Error("No running review attempt found");
+      const r = await api("POST", `/api/attempts/${running.id}/finish`, { status, evidence: fieldVal("evidence"), summary: fieldVal("summary") || fieldVal("evidence") });
+      closeModal(); toast(`Review → ${r.card.status}`, "ok"); await reloadCard(); await refreshUnderlying();
+    }, { submitLabel: status === "verified" ? "Verify" : "Send back" });
+  }
+
+  async function postComment() {
+    const body = ($("#comment-body") || {}).value || "";
+    if (!body.trim()) return;
+    const replyTo = state._replyTo || null;
+    await api("POST", `/api/cards/${state.cardId}/comments`, { body, reply_to: replyTo });
+    state._replyTo = null;
+    await reloadCard();
+  }
+  function startReply(commentId) {
+    state._replyTo = commentId;
+    const ind = $("#reply-indicator");
+    if (ind) ind.textContent = `Replying to comment #${commentId} — `;
+    const ta = $("#comment-body");
+    if (ta) { ta.focus(); ta.placeholder = "Write a reply…"; }
+  }
+  async function addLink() {
+    const kind = $("#link-kind").value;
+    const target = Number($("#link-target").value);
+    if (!target) { toast("Enter a target card id", "err"); return; }
+    await api("POST", `/api/cards/${state.cardId}/links`, { to_card_id: target, kind });
+    toast("Link added", "ok");
+    await reloadCard();
+  }
+  async function loadGraphFromInput() {
+    const raw = ($("#graph-root-input").value || "").trim();
+    const m = raw.match(/^([a-z]+):(\d+)$/);
+    if (!m) { toast("Use format type:id, e.g. card:5", "err"); return; }
+    state.graphRoot = { type: m[1], id: Number(m[2]) };
+    await renderGraph();
+  }
+
+  // ------------------------------------------------------------------ global listeners
+  document.addEventListener("click", (ev) => {
+    const t = ev.target;
+    if (t && t.id === "nav-toggle") { $("#main-nav").classList.toggle("open-mobile"); }
+    if (t && t.id === "login-btn") {
+      if (state.whoami && state.token) {
+        state.token = ""; localStorage.removeItem("sb_token");
+        refreshIdentity().then(() => loadProjects().then(route));
+      } else openLoginForm();
+    }
+  });
+  $("#drawer-backdrop").addEventListener("click", () => closeCard());
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { if ($("#modal-root").innerHTML) closeModal(); else if (state.cardId) closeCard(); } });
+
+  boot();
+})();

@@ -1,0 +1,284 @@
+"""Built-in agent tools: board/graph, workspace filesystem, sandboxed shell, optional browser.
+
+Tools are exposed as OpenAI function-calling schemas and dispatched in-process for the built-in
+agent loop. Board mutations are limited to comments/ideas/Backlog child cards/links (lifecycle
+claim/finish and verification are controlled by the runtime; agents can never verify/admin).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from typing import Any
+
+from . import sandbox, service
+
+
+class ToolError(Exception):
+    def __init__(self, message: str, code: str = "tool_error"):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _schema(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required or []},
+        },
+    }
+
+
+class BoardTools:
+    def __init__(self, conn: sqlite3.Connection, actor: sqlite3.Row):
+        self.conn = conn
+        self.actor = actor
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        return service.list_projects(self.conn)
+
+    def list_boards(self, project_id: int | None = None) -> list[dict[str, Any]]:
+        return service.list_boards(self.conn, project_id=project_id)
+
+    def list_cards(self, *, board_id: int | None = None, status: str | None = None, ready_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
+        return service.list_cards(self.conn, board_id=board_id, status=status, ready_only=ready_only, limit=min(500, max(1, int(limit or 100))))
+
+    def get_card(self, card_id: int) -> dict[str, Any]:
+        return service.get_card_detail(self.conn, int(card_id))
+
+    def comment(self, card_id: int, body: str) -> dict[str, Any]:
+        return service.add_comment(self.conn, self.actor, int(card_id), body)
+
+    def link_cards(self, card_id: int, to_card_id: int, kind: str) -> dict[str, Any]:
+        return service.add_link(self.conn, self.actor, int(card_id), int(to_card_id), kind)
+
+    def propose_idea(self, board_id: int, title: str, description: str = "", parent_card_id: int | None = None) -> dict[str, Any]:
+        return service.create_card(
+            self.conn,
+            self.actor,
+            int(board_id),
+            title,
+            kind="idea",
+            description=description,
+            status="Backlog",
+            parent_card_id=parent_card_id,
+        )
+
+    def create_child_card(
+        self,
+        parent_card_id: int,
+        title: str,
+        description: str = "",
+        acceptance_criteria: str = "",
+        verification_instructions: str = "",
+        priority: int = 0,
+    ) -> dict[str, Any]:
+        parent = service.get_card_detail(self.conn, int(parent_card_id))
+        board_id = int(parent["board_id"])
+        return service.create_card(
+            self.conn,
+            self.actor,
+            board_id,
+            title,
+            kind="task",
+            description=description,
+            acceptance_criteria=acceptance_criteria,
+            verification_instructions=verification_instructions,
+            status="Backlog",
+            priority=int(priority or 0),
+            parent_card_id=int(parent_card_id),
+        )
+
+    def search(self, query: str, kind: str | None = None, limit: int = 20) -> dict[str, Any]:
+        return service.search_query(self.conn, query, kind=kind, limit=min(100, max(1, int(limit or 20))))
+
+    def graph_neighborhood(self, card_id: int, depth: int = 2, limit: int = 100) -> dict[str, Any]:
+        return service.graph_neighborhood(self.conn, "card", int(card_id), depth=min(3, max(0, int(depth))), limit=min(500, max(1, int(limit))))
+
+
+class ToolRegistry:
+    """Per-attempt tool registry with OpenAI tool schemas and safe dispatch."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        actor: sqlite3.Row,
+        workspace: str,
+        *,
+        role: str = "builder",
+        sandbox_config: sandbox.SandboxConfig | None = None,
+        browser_allowlist: list[str] | None = None,
+        max_output_chars: int = 64 * 1024,
+    ):
+        self.conn = conn
+        self.actor = actor
+        self.role = role
+        self.workspace = os.path.realpath(workspace)
+        self.sb_cfg = sandbox_config or sandbox.SandboxConfig()
+        self.board = BoardTools(conn, actor)
+        self.fs = sandbox.WorkspaceTools(self.workspace, max_file_bytes=self.sb_cfg.max_file_bytes)
+        self.browser_allowlist = [str(x).rstrip("/") for x in (browser_allowlist or []) if str(x).strip()]
+        self.max_output_chars = max(1024, int(max_output_chars))
+        self.calls: list[dict[str, Any]] = []
+
+    def schemas(self) -> list[dict[str, Any]]:
+        tools: list[dict[str, Any]] = [
+            _schema("board_get_card", "Get a card/task with comments, links, children, attempts, artifacts, verification.", {"card_id": {"type": "integer"}}, ["card_id"]),
+            _schema("board_list_cards", "List cards on the board (optional status/ready filter).", {"board_id": {"type": "integer"}, "status": {"type": "string"}, "ready_only": {"type": "boolean"}, "limit": {"type": "integer"}}),
+            _schema("board_comment", "Add a comment to a card (for discussion/notes).", {"card_id": {"type": "integer"}, "body": {"type": "string"}}, ["card_id", "body"]),
+            _schema("board_link_cards", "Add a link edge between cards (needs/blocks/related/derived_from).", {"card_id": {"type": "integer"}, "to_card_id": {"type": "integer"}, "kind": {"type": "string"}}, ["card_id", "to_card_id", "kind"]),
+            _schema("board_propose_idea", "Propose a speculative idea card on a board (Backlog, provenance auto-linked).", {"board_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "parent_card_id": {"type": "integer"}}, ["board_id", "title"]),
+            _schema("board_create_child_card", "Create a Backlog child task under a parent card (requires acceptance criteria/verification for future Ready promotion).", {"parent_card_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "verification_instructions": {"type": "string"}, "priority": {"type": "integer"}}, ["parent_card_id", "title"]),
+            _schema("board_search", "Search the board (cards/comments/attempts/artifacts).", {"query": {"type": "string"}, "kind": {"type": "string"}, "limit": {"type": "integer"}}, ["query"]),
+            _schema("board_graph_neighborhood", "Read the interaction graph neighborhood around a card.", {"card_id": {"type": "integer"}, "depth": {"type": "integer"}, "limit": {"type": "integer"}}, ["card_id"]),
+            _schema("list_files", "List files in the attempt workspace (relative path).", {"path": {"type": "string"}}),
+            _schema("read_file", "Read a UTF-8 file from the attempt workspace.", {"path": {"type": "string"}}, ["path"]),
+            _schema("write_file", "Write/create a UTF-8 file in the attempt workspace.", {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+            _schema("edit_file", "Replace old string with new string in a workspace file.", {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "count": {"type": "integer"}}, ["path", "old", "new"]),
+            _schema("search_files", "Regex search files in the attempt workspace.", {"pattern": {"type": "string"}, "path": {"type": "string"}, "max_results": {"type": "integer"}}, ["pattern"]),
+            _schema("run_shell", "Run a shell command in the sandboxed attempt workspace (tests/lint/git/build).", {"command": {"type": "string"}, "timeout": {"type": "number"}}, ["command"]),
+        ]
+        if self.browser_allowlist:
+            from . import browser as browser_mod
+            tools.append(browser_mod.tool_schema())
+            tools.append(_schema("browser_open", "Open a URL in headless browser, capture DOM/title/console errors and a screenshot artifact.", {"url": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}}, ["url"]))
+        if self.role in ("builder", "reviewer", "both"):
+            tools.append(_schema("finish_task", "Finish the current work attempt with a concise summary of what changed and tests run.", {"summary": {"type": "string"}}, ["summary"]))
+        if self.role in ("reviewer", "both"):
+            tools.append(
+                _schema(
+                    "submit_review",
+                    "Submit the independent review decision with concrete evidence (tests run, artifacts/diff inspected).",
+                    {"decision": {"type": "string", "enum": ["verified", "needs_improvement"]}, "evidence": {"type": "string"}, "summary": {"type": "string"}},
+                    ["decision", "evidence"],
+                )
+            )
+        return tools
+
+    def _clip(self, text: str) -> str:
+        if len(text) <= self.max_output_chars:
+            return text
+        return text[: self.max_output_chars - 3] + "..."
+
+    def execute(self, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
+        arguments = arguments if isinstance(arguments, dict) else {}
+        try:
+            handler = getattr(self, f"_tool_{name}", None)
+            if handler is None:
+                return False, f"unknown tool '{name}'"
+            result = handler(arguments)
+            if isinstance(result, str):
+                out = result
+            else:
+                out = json.dumps(result, ensure_ascii=False, default=str)
+            out = self._clip(out)
+            self.calls.append({"tool": name, "arguments": arguments, "ok": True})
+            return True, out
+        except Exception as exc:  # noqa: BLE001 - tool errors go back to the model
+            msg = f"{type(exc).__name__}: {exc}"
+            self.calls.append({"tool": name, "arguments": arguments, "ok": False, "error": msg})
+            return False, self._clip(msg)
+
+    # -- tool implementations --------------------------------------------
+    def _tool_board_get_card(self, a: dict[str, Any]) -> Any:
+        return self.board.get_card(int(a["card_id"]))
+
+    def _tool_board_list_cards(self, a: dict[str, Any]) -> Any:
+        return self.board.list_cards(
+            board_id=a.get("board_id"), status=a.get("status"), ready_only=bool(a.get("ready_only", False)), limit=int(a.get("limit", 100) or 100)
+        )
+
+    def _tool_board_comment(self, a: dict[str, Any]) -> Any:
+        return self.board.comment(int(a["card_id"]), str(a["body"]))
+
+    def _tool_board_link_cards(self, a: dict[str, Any]) -> Any:
+        return self.board.link_cards(int(a["card_id"]), int(a["to_card_id"]), str(a["kind"]))
+
+    def _tool_board_propose_idea(self, a: dict[str, Any]) -> Any:
+        return self.board.propose_idea(int(a["board_id"]), str(a["title"]), str(a.get("description") or ""), a.get("parent_card_id"))
+
+    def _tool_board_create_child_card(self, a: dict[str, Any]) -> Any:
+        return self.board.create_child_card(
+            int(a["parent_card_id"]),
+            str(a["title"]),
+            str(a.get("description") or ""),
+            str(a.get("acceptance_criteria") or ""),
+            str(a.get("verification_instructions") or ""),
+            int(a.get("priority", 0) or 0),
+        )
+
+    def _tool_board_search(self, a: dict[str, Any]) -> Any:
+        return self.board.search(str(a["query"]), kind=a.get("kind"), limit=int(a.get("limit", 20) or 20))
+
+    def _tool_board_graph_neighborhood(self, a: dict[str, Any]) -> Any:
+        return self.board.graph_neighborhood(int(a["card_id"]), depth=int(a.get("depth", 2) or 2), limit=int(a.get("limit", 100) or 100))
+
+    def _tool_list_files(self, a: dict[str, Any]) -> Any:
+        return self.fs.list_files(str(a.get("path") or "."))
+
+    def _tool_read_file(self, a: dict[str, Any]) -> str:
+        return self.fs.read_file(str(a["path"]))
+
+    def _tool_write_file(self, a: dict[str, Any]) -> Any:
+        return self.fs.write_file(str(a["path"]), str(a["content"]))
+
+    def _tool_edit_file(self, a: dict[str, Any]) -> Any:
+        return self.fs.edit_file(str(a["path"]), str(a["old"]), str(a["new"]), count=int(a.get("count", 1) if a.get("count") is not None else 1))
+
+    def _tool_search_files(self, a: dict[str, Any]) -> Any:
+        return self.fs.search_files(str(a["pattern"]), str(a.get("path") or "."), max_results=a.get("max_results"))
+
+    def _tool_run_shell(self, a: dict[str, Any]) -> Any:
+        timeout = a.get("timeout")
+        return sandbox.run_shell(str(a["command"]), self.workspace, timeout=float(timeout) if timeout is not None else None, config=self.sb_cfg)
+
+    def _browser_session(self) -> Any:
+        from . import browser as browser_mod
+        sess = getattr(self, "_browser_sess", None)
+        if sess is None:
+            sess = browser_mod.BrowserSession(self.workspace, self.browser_allowlist)
+            self._browser_sess = sess
+        return sess
+
+    def _tool_browser(self, a: dict[str, Any]) -> Any:
+        action = str(a.get("action") or "")
+        args = {k: v for k, v in a.items() if k != "action"}
+        if action in ("open", "click", "fill", "press", "select", "wait_for"):
+            # enforce allowlist on any navigation-producing action too
+            if action == "open":
+                from . import browser as browser_mod
+                browser_mod.check_egress(str(args.get("url") or ""), self.browser_allowlist)
+        return self._browser_session().run(action, args)
+
+    def _tool_browser_open(self, a: dict[str, Any]) -> Any:
+        url = str(a.get("url") or "").strip()
+        if not url:
+            raise ToolError("url is required", "invalid_url")
+        if not any(url == prefix or url.startswith(prefix + "/") for prefix in self.browser_allowlist):
+            raise ToolError(f"url not in browser egress allowlist: {url}", "egress_blocked")
+        try:
+            from playwright.sync_api import sync_playwright  # type: ignore
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"browser tool unavailable (Playwright not installed): {exc}", "browser_unavailable")
+        width = int(a.get("width") or 1280)
+        height = int(a.get("height") or 800)
+        artifacts_dir = os.path.join(self.workspace, "artifacts")
+        os.makedirs(artifacts_dir, exist_ok=True)
+        shot = os.path.join(artifacts_dir, "browser-screenshot.png")
+        console_errors: list[str] = []
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": width, "height": height})
+                page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+                page.goto(url, wait_until="networkidle", timeout=30000)
+                title = page.title()
+                text = page.inner_text("body")[:4000]
+                page.screenshot(path=shot, full_page=True)
+            finally:
+                browser.close()
+        return {"url": url, "title": title, "text": text, "console_errors": console_errors, "screenshot": "artifacts/browser-screenshot.png"}

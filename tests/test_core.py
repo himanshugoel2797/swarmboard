@@ -1,0 +1,361 @@
+"""Core v7 domain tests: projects/boards/2-level tasks, lifecycle, fresh/resume rules, transcripts, artifacts, graph, search."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+
+from swarmboard import db, service, transcript
+
+
+def _tr(card_id, attempt_id, **extra):
+    entries = [
+        {"type": "meta", "schema_version": 1, "producer": "test", "harness": "builtin", "model": "default", "session_id": "s1", "card_id": card_id, "attempt_id": attempt_id},
+        {"type": "message", "role": "user", "content": "do the task"},
+        {"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"cmd": "pytest"}},
+        {"type": "tool_result", "tool_call_id": "c1", "ok": True, "output": "1 passed"},
+        {"type": "message", "role": "assistant", "content": "done"},
+        {"type": "result", "result": {"summary": "completed", "prompt_tokens": 10, "completion_tokens": 5}},
+    ]
+    return ("\n".join(json.dumps(e) for e in entries) + "\n").encode("utf-8")
+
+
+class CoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "t.db")
+        self.storage = os.path.join(self.tmp.name, "storage")
+        os.makedirs(self.storage)
+        db.init_db(self.db_path)
+        self.conn = db.connect(self.db_path)
+        self.op = service._get_actor_row(self.conn, service.create_actor(self.conn, "operator", "human")["id"])
+        self.b1 = service._get_actor_row(self.conn, service.create_actor(self.conn, "builder-1", "agent")["id"])
+        self.b2 = service._get_actor_row(self.conn, service.create_actor(self.conn, "builder-2", "agent")["id"])
+        self.r1 = service._get_actor_row(self.conn, service.create_actor(self.conn, "reviewer-1", "agent")["id"])
+        self.r2 = service._get_actor_row(self.conn, service.create_actor(self.conn, "reviewer-2", "agent")["id"])
+        self.project = service.create_project(self.conn, self.op, "Demo", repo_path="/tmp/demo", test_command="pytest", protected_paths=["tests/"])
+        self.board = service.create_board(self.conn, self.op, self.project["id"], "Main")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _pending_task(self, title="Task", **kw):
+        return service.create_card(self.conn, self.op, self.board["id"], title, acceptance_criteria="does the thing", verification_instructions="run tests", status="Pending", **kw)
+
+    def test_project_board_crud_and_permissions(self):
+        self.assertEqual(self.project["protected_paths"], ["tests/"])
+        with self.assertRaises(service.ApiError) as ctx:
+            service.create_project(self.conn, self.b1, "Nope")
+        self.assertEqual(ctx.exception.status, 403)
+        updated = service.update_project(self.conn, self.op, self.project["id"], {"test_command": "pytest -q"})
+        self.assertEqual(updated["test_command"], "pytest -q")
+        with self.assertRaises(service.ApiError):
+            service.update_board(self.conn, self.b1, self.board["id"], {"name": "hack"})
+
+    def test_two_level_hierarchy_and_rollup(self):
+        epic = service.create_card(self.conn, self.op, self.board["id"], "Epic", kind="epic")
+        child = self._pending_task("Child", parent_card_id=epic["id"])
+        self.assertEqual(child["status"], "Pending")
+        self.assertEqual(service._get_card_row(self.conn, epic["id"])["status"], "Pending")
+        # epics are not claimable
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_card(self.conn, self.b1, epic["id"])
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertIn(ctx.exception.code, ("invalid_transition", "not_claimable"))
+        # third level rejected
+        with self.assertRaises(service.ApiError) as ctx:
+            service.create_card(self.conn, self.op, self.board["id"], "Grandchild", parent_card_id=child["id"], status="Backlog")
+        self.assertEqual(ctx.exception.code, "parent_must_be_epic")
+        with self.assertRaises(service.ApiError):
+            service.create_card(self.conn, self.b1, self.board["id"], "Agent epic", kind="epic")
+        # non-epic parent rejected
+        with self.assertRaises(service.ApiError) as ctx:
+            service.create_card(self.conn, self.op, self.board["id"], "Orphan", parent_card_id=child["id"])
+        self.assertEqual(ctx.exception.code, "parent_must_be_epic")
+        # complete child -> epic Done
+        cl = service.claim_card(self.conn, self.b1, child["id"])
+        service.finish_attempt(self.conn, self.b1, cl["attempt"]["id"], "succeeded", summary="ok")
+        rv = service.claim_review(self.conn, self.r1, child["id"])
+        service.finish_attempt(self.conn, self.r1, rv["attempt"]["id"], "verified", evidence="tests pass", summary="ok")
+        self.assertEqual(service._get_card_row(self.conn, epic["id"])["status"], "Done")
+
+    def test_agent_proposals_gated_and_ideas_promotion(self):
+        idea = service.create_card(self.conn, self.b1, self.board["id"], "An idea", kind="idea", description="vague")
+        self.assertEqual(idea["status"], "Backlog")
+        self.assertFalse(idea["is_claimable"])
+        with self.assertRaises(service.ApiError) as ctx:
+            service.create_card(self.conn, self.b1, self.board["id"], "Sneaky", status="Pending", acceptance_criteria="a", verification_instructions="v")
+        self.assertEqual(ctx.exception.code, "forbidden_status")
+        with self.assertRaises(service.ApiError):
+            service.approve_card(self.conn, self.b1, idea["id"])
+        promoted = service.promote_idea(self.conn, self.op, idea["id"], acceptance_criteria="ac", verification_instructions="vi")
+        self.assertEqual(promoted["idea"]["status"], "Promoted")
+        self.assertEqual(promoted["task"]["status"], "Pending")
+        self.assertEqual(promoted["task"]["kind"], "task")
+        detail = service.get_card_detail(self.conn, promoted["task"]["id"])
+        kinds = [(e["kind"], e["dst_id"]) for e in detail["edges"]["outgoing"] if e["kind"] == "promoted_from"]
+        self.assertIn(("promoted_from", idea["id"]), kinds)
+        with self.assertRaises(service.ApiError):
+            service.promote_idea(self.conn, self.op, idea["id"], acceptance_criteria="ac", verification_instructions="vi")
+
+    def test_approve_requires_acceptance_and_deps(self):
+        backlog = service.create_card(self.conn, self.b1, self.board["id"], "Proposal")
+        with self.assertRaises(service.ApiError) as ctx:
+            service.approve_card(self.conn, self.op, backlog["id"])
+        self.assertEqual(ctx.exception.code, "missing_acceptance_criteria")
+        service.update_card(self.conn, self.op, backlog["id"], {"acceptance_criteria": "ac", "verification_instructions": "vi"})
+        dep = self._pending_task("Dep")
+        service.add_link(self.conn, self.op, backlog["id"], dep["id"], "needs")
+        with self.assertRaises(service.ApiError) as ctx:
+            service.approve_card(self.conn, self.op, backlog["id"])
+        self.assertEqual(ctx.exception.code, "deps_not_done")
+        self.assertFalse(service.get_card_detail(self.conn, backlog["id"])["is_claimable"])
+
+    def test_claim_fresh_builder_and_creator_restriction(self):
+        task = self._pending_task()
+        # creator is operator (human); human can claim (audit/override path) but agents must be fresh
+        t2 = service.create_card(self.conn, self.b1, self.board["id"], "Agent task", acceptance_criteria="a", verification_instructions="v")
+        service.approve_card(self.conn, self.op, t2["id"])
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_card(self.conn, self.b1, t2["id"])
+        self.assertEqual(ctx.exception.code, "not_fresh_builder")
+        cl = service.claim_card(self.conn, self.b2, t2["id"], session_id="sess-1")
+        self.assertEqual(cl["card"]["status"], "In Progress")
+        self.assertEqual(cl["attempt"]["kind"], "work")
+        self.assertNotIn("claim_token_hash", cl["card"])
+        # second claim while active fails
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_card(self.conn, self.b1, t2["id"])
+        self.assertEqual(ctx.exception.status, 409)
+        # another actor cannot finish someone else's attempt
+        with self.assertRaises(service.ApiError) as ctx:
+            service.finish_attempt(self.conn, self.r1, cl["attempt"]["id"], "succeeded", summary="x")
+        self.assertEqual(ctx.exception.status, 403)
+        # failed attempt -> Pending + logged, next claim must be fresh builder (b2 has attempt -> blocked; b1 creator -> blocked)
+        service.finish_attempt(self.conn, self.b2, cl["attempt"]["id"], "failed", summary="broke", error="boom")
+        self.assertEqual(service._get_card_row(self.conn, t2["id"])["status"], "Pending")
+        with self.assertRaises(service.ApiError):
+            service.claim_card(self.conn, self.b2, t2["id"])
+        with self.assertRaises(service.ApiError):
+            service.claim_card(self.conn, self.b1, t2["id"])
+        b3 = service._get_actor_row(self.conn, service.create_actor(self.conn, "builder-3", "agent")["id"])
+        cl3 = service.claim_card(self.conn, b3, t2["id"])
+        self.assertEqual(cl3["card"]["status"], "In Progress")
+
+    def test_review_flow_needs_improvement_resume_and_rereview(self):
+        task = self._pending_task()
+        cl = service.claim_card(self.conn, self.b1, task["id"], session_id="sess-b1")
+        att = cl["attempt"]["id"]
+        art = service.upload_transcript(self.conn, self.b1, att, _tr(task["id"], att), self.storage)
+        self.assertEqual(art["line_count"], 6)
+        fin = service.finish_attempt(self.conn, self.b1, att, "succeeded", summary="implemented")
+        self.assertEqual(fin["card"]["status"], "Pending Review")
+        # builder cannot review
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_review(self.conn, self.b1, task["id"])
+        self.assertEqual(ctx.exception.code, "not_fresh_reviewer")
+        # review claim + evidence required
+        rv = service.claim_review(self.conn, self.r1, task["id"], session_id="sess-r1")
+        self.assertEqual(rv["attempt"]["kind"], "review")
+        self.assertTrue(rv["card"]["review_lease_active"])
+        with self.assertRaises(service.ApiError) as ctx:
+            service.finish_attempt(self.conn, self.r1, rv["attempt"]["id"], "verified", evidence="")
+        self.assertEqual(ctx.exception.code, "missing_evidence")
+        ni = service.finish_attempt(self.conn, self.r1, rv["attempt"]["id"], "needs_improvement", evidence="edge case fails: test_x", summary="fix test_x")
+        self.assertEqual(ni["card"]["status"], "Needs Improvement")
+        self.assertEqual(ni["verification"]["result"], "needs_improvement")
+        # non-builder cannot claim improvement
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_improvement(self.conn, self.b2, task["id"])
+        self.assertEqual(ctx.exception.code, "not_builder")
+        imp = service.claim_improvement(self.conn, self.b1, task["id"], session_id="sess-b1")
+        self.assertEqual(imp["attempt"]["kind"], "improvement")
+        self.assertEqual(imp["attempt"]["parent_attempt_id"], att)
+        self.assertEqual(imp["attempt"]["session_id"], "sess-b1")
+        service.finish_attempt(self.conn, self.b1, imp["attempt"]["id"], "succeeded", summary="fixed test_x")
+        # same reviewer cannot re-review (freshness)
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_review(self.conn, self.r1, task["id"])
+        self.assertEqual(ctx.exception.code, "not_fresh_reviewer")
+        rv2 = service.claim_review(self.conn, self.r2, task["id"])
+        done = service.finish_attempt(self.conn, self.r2, rv2["attempt"]["id"], "verified", evidence="pytest passes; transcript shows test_x fix", summary="verified")
+        self.assertEqual(done["card"]["status"], "Done")
+        self.assertEqual(done["verification"]["result"], "verified")
+        # terminal immutability for agents
+        with self.assertRaises(service.ApiError):
+            service.update_card(self.conn, self.b1, task["id"], {"title": "changed"})
+        # human override audited with reason
+        with self.assertRaises(service.ApiError) as ctx:
+            service.override_status(self.conn, self.op, task["id"], "Pending", "")
+        self.assertEqual(ctx.exception.code, "missing_reason")
+        ov = service.override_status(self.conn, self.op, task["id"], "Pending", "reopen for follow-up")
+        self.assertEqual(ov["status"], "Pending")
+        events = service.list_events(self.conn, task["id"])
+        self.assertTrue(any(e["type"] == "state_change" and e["payload"].get("override") for e in events))
+        # detail shows separate attempts + verification history
+        detail = service.get_card_detail(self.conn, task["id"])
+        self.assertEqual([a["kind"] for a in detail["attempts"]], ["work", "review", "improvement", "review"])
+        self.assertEqual([v["result"] for v in detail["verifications"]], ["needs_improvement", "verified"])
+
+    def test_review_release_and_lease_expiry(self):
+        task = self._pending_task()
+        cl = service.claim_card(self.conn, self.b1, task["id"])
+        service.finish_attempt(self.conn, self.b1, cl["attempt"]["id"], "succeeded", summary="ok")
+        rv = service.claim_review(self.conn, self.r1, task["id"], lease_seconds=10)
+        # heartbeat keeps lease alive
+        hb = service.heartbeat(self.conn, self.r1, task["id"], rv["claim_token"], lease_seconds=10)
+        self.assertEqual(hb["kind"], "review")
+        rel = service.release(self.conn, self.r1, task["id"], rv["claim_token"])
+        self.assertFalse(rel["review_lease_active"])
+        self.assertEqual(rel["status"], "Pending Review")
+        # expired review lease can be claimed by another fresh reviewer (prior reviewer attempts are not fresh)
+        rv2 = service.claim_review(self.conn, self.r2, task["id"], lease_seconds=10)
+        self.conn.execute("UPDATE cards SET review_lease_expires_at=? WHERE id=?", (db.now() - 5, task["id"]))
+        r3 = service._get_actor_row(self.conn, service.create_actor(self.conn, "reviewer-3", "agent")["id"])
+        rv3 = service.claim_review(self.conn, r3, task["id"], lease_seconds=10)
+        self.assertEqual(rv3["attempt"]["actor_id"], r3["id"])
+        self.assertNotEqual(rv2["attempt"]["id"], rv3["attempt"]["id"])
+
+    def test_block_unblock_cancel_wip_and_override(self):
+        service.update_board(self.conn, self.op, self.board["id"], {"wip_limits": {"In Progress": 1}})
+        t1 = self._pending_task("T1")
+        t2 = self._pending_task("T2")
+        cl = service.claim_card(self.conn, self.b1, t1["id"])
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_card(self.conn, self.b2, t2["id"])
+        self.assertEqual(ctx.exception.code, "wip_limit")
+        # owner blocks -> Blocked; human unblocks -> Pending
+        service.block_card(self.conn, self.b1, t1["id"], "need answer")
+        self.assertEqual(service._get_card_row(self.conn, t1["id"])["status"], "Blocked")
+        with self.assertRaises(service.ApiError):
+            service.unblock_card(self.conn, self.b1, t1["id"])
+        un = service.unblock_card(self.conn, self.op, t1["id"], "answered")
+        self.assertEqual(un["status"], "Pending")
+        service.cancel_card(self.conn, self.op, t2["id"], "not needed")
+        self.assertEqual(service._get_card_row(self.conn, t2["id"])["status"], "Cancelled")
+
+    def test_transcript_validation_and_artifact_upload(self):
+        task = self._pending_task()
+        cl = service.claim_card(self.conn, self.b1, task["id"])
+        att = cl["attempt"]["id"]
+        # invalid transcript (no meta) rejected
+        with self.assertRaises(service.ApiError) as ctx:
+            service.upload_transcript(self.conn, self.b1, att, b'{"type":"message","role":"user","content":"hi"}\n', self.storage)
+        self.assertEqual(ctx.exception.code, "missing_meta")
+        # artifact then transcript with output_artifact ref
+        art = service.upload_artifact(self.conn, self.b1, att, "big.log", "text/plain", b"x" * 1000, self.storage, kind="log")
+        self.assertTrue(art["download_url"].endswith("/download"))
+        data = _tr(task["id"], att)
+        entries = [json.loads(l) for l in data.decode().splitlines()]
+        entries[3]["output_artifact"] = art["filename"]
+        data2 = ("\n".join(json.dumps(e) for e in entries) + "\n").encode()
+        tr = service.upload_transcript(self.conn, self.b1, att, data2, self.storage)
+        self.assertEqual(tr["line_count"], 6)
+        got = service.get_attempt_transcript(self.conn, att, self.storage)
+        self.assertEqual(got["summary"].count("tool_calls=1"), 1)
+        # unresolved artifact ref rejected
+        entries[3]["output_artifact"] = "missing.log"
+        with self.assertRaises(service.ApiError) as ctx:
+            service.upload_transcript(self.conn, self.b1, att, ("\n".join(json.dumps(e) for e in entries) + "\n").encode(), self.storage)
+        self.assertEqual(ctx.exception.code, "unresolved_artifact_ref")
+
+    def test_comments_threads_links_graph_search_stats(self):
+        t1 = self._pending_task("Alpha task")
+        t2 = self._pending_task("Beta task")
+        c1 = service.add_comment(self.conn, self.op, t1["id"], "first comment about widgets")
+        c2 = service.add_comment(self.conn, self.b1, t1["id"], "reply about widgets", reply_to=c1["id"])
+        self.assertEqual(c2["reply_to"], c1["id"])
+        with self.assertRaises(service.ApiError):
+            service.add_link(self.conn, self.op, t1["id"], t1["id"], "related")
+        # valid dependency, then reverse creates a cycle
+        service.add_link(self.conn, self.op, t1["id"], t2["id"], "needs")
+        with self.assertRaises(service.ApiError) as ctx:
+            service.add_link(self.conn, self.op, t2["id"], t1["id"], "needs")
+        self.assertEqual(ctx.exception.code, "dependency_cycle")
+        g = service.graph_neighborhood(self.conn, "card", t1["id"], depth=1)
+        self.assertGreaterEqual(g["count"], 2)
+        self.assertTrue(any(e["kind"] == "needs" for e in g["edges"]))
+        res = service.search_query(self.conn, "widgets")
+        self.assertGreaterEqual(res["total"], 1)
+        res2 = service.search_query(self.conn, "Alpha")
+        self.assertEqual(res2["hits"][0]["card_id"], t1["id"])
+        stats = service.get_stats(self.conn)
+        self.assertEqual(stats["projects"], 1)
+        self.assertEqual(stats["cards_total"], 2)
+        re = service.reindex_fts(self.conn)
+        self.assertGreaterEqual(re["card"], 2)
+
+    def test_demo_data_labelled(self):
+        out = service.create_demo_data(self.conn, self.op)
+        self.assertTrue(out["created"])
+        self.assertIn("[SAMPLE]", out["task"]["title"])
+        self.assertFalse(service.create_demo_data(self.conn, self.op)["created"])
+        # no fake attempts/transcripts created
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)
+
+
+class TranscriptValidatorTest(unittest.TestCase):
+    def _valid(self):
+        return _tr(1, 2)
+
+    def test_valid_and_summary(self):
+        parsed = transcript.validate_transcript(self._valid(), card_id=1, attempt_id=2)
+        self.assertEqual(parsed["schema_version"], 1)
+        self.assertEqual(parsed["line_count"], 6)
+        self.assertIn("tool_calls=1", parsed["summary"])
+
+    def test_rejections(self):
+        cases = {
+            "missing_meta": b'{"type":"message","role":"user","content":"hi"}\n',
+            "duplicate_meta": b'{"type":"meta","schema_version":1}\n{"type":"meta","schema_version":1}\n',
+            "unsupported_schema_version": b'{"type":"meta","schema_version":2}\n',
+            "invalid_message": b'{"type":"meta","schema_version":1}\n{"type":"message","role":"tool","content":"x"}\n',
+            "embedded_tool_calls": b'{"type":"meta","schema_version":1}\n{"type":"message","role":"assistant","content":"x","tool_calls":[]}\n',
+            "orphan_tool_result": b'{"type":"meta","schema_version":1}\n{"type":"tool_result","tool_call_id":"nope","ok":true}\n',
+            "duplicate_tool_call_id": b'{"type":"meta","schema_version":1}\n{"type":"tool_call","id":"a","name":"x","arguments":{}}\n{"type":"tool_call","id":"a","name":"y","arguments":{}}\n',
+            "invalid_entry_type": b'{"type":"meta","schema_version":1}\n{"type":"bogus"}\n',
+            "invalid_compaction": b'{"type":"meta","schema_version":1}\n{"type":"compaction"}\n',
+            "meta_mismatch": b'{"type":"meta","schema_version":1,"attempt_id":99}\n',
+        }
+        for code, data in cases.items():
+            with self.subTest(code=code):
+                with self.assertRaises(transcript.TranscriptError) as ctx:
+                    transcript.validate_transcript(data, card_id=1, attempt_id=2)
+                self.assertEqual(ctx.exception.code, code)
+
+    def test_inline_output_limit_and_artifact_ref(self):
+        big = "y" * (transcript.MAX_INLINE_OUTPUT + 10)
+        data = (
+            '{"type":"meta","schema_version":1}\n'
+            '{"type":"tool_call","id":"c","name":"shell","arguments":{}}\n'
+            + json.dumps({"type": "tool_result", "tool_call_id": "c", "ok": True, "output": big})
+            + "\n"
+        ).encode()
+        with self.assertRaises(transcript.TranscriptError) as ctx:
+            transcript.validate_transcript(data)
+        self.assertEqual(ctx.exception.code, "inline_output_too_large")
+        data2 = (
+            '{"type":"meta","schema_version":1}\n'
+            '{"type":"tool_call","id":"c","name":"shell","arguments":{}}\n'
+            '{"type":"tool_result","tool_call_id":"c","ok":true,"output":"truncated","truncated":true,"output_artifact":"../escape"}\n'
+        ).encode()
+        with self.assertRaises(transcript.TranscriptError) as ctx:
+            transcript.validate_transcript(data2, artifact_filenames={"ok.log"})
+        self.assertEqual(ctx.exception.code, "invalid_output_artifact")
+        data3 = (
+            '{"type":"meta","schema_version":1}\n'
+            '{"type":"tool_call","id":"c","name":"shell","arguments":{}}\n'
+            '{"type":"tool_result","tool_call_id":"c","ok":true,"output":"truncated","truncated":true,"output_artifact":"out.log"}\n'
+        ).encode()
+        self.assertEqual(transcript.validate_transcript(data3, artifact_filenames={"out.log"})["line_count"], 3)
+
+    def test_redaction(self):
+        self.assertEqual(transcript.redact_text("token sb_secret123 here", ["sb_secret123"]), "token [REDACTED] here")
+
+
+if __name__ == "__main__":
+    unittest.main()

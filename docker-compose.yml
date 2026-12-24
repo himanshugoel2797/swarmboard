@@ -1,0 +1,11 @@
+services:
+  swarmboard:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data:/data
+    environment:
+      SWARMBOARD_AUTH: token
+      SWARMBOARD_UPSTREAM: http://llm.internal/v1
+    restart: unless-stopped
