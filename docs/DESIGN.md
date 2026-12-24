@@ -51,6 +51,12 @@ Statuses: `Backlog`, `Pending`, `In Progress`, `Pending Review`, `Needs Improvem
 
 Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`, or `parent_card_id`; they may only edit cards they actively hold `In Progress` (title/description/result_summary/priority/labels).
 
+## Autonomy policy & provenance
+
+- **Project policy** (human-managed via `PATCH /api/projects/{id}` or Admin → Edit policy; audited as `project_policy_updated`): `autonomy` ∈ `supervised | semi_auto | auto` (default `semi_auto`), `plan_requires_approval`, `merge_requires_approval`, `max_work_attempts` (quarantine threshold, default 5), `token_budget` (0 = unlimited; claims fail `budget_exhausted` and attention shows `project_budget_exhausted`), `notify` (`none|ntfy`). `supervised` = plan tasks created Backlog for human approval + merges need approval; `semi_auto` = planner tasks Pending directly, merges need approval; `auto` = planner tasks Pending, merges may auto-integrate under policy (integration pipeline is the next slice). `plan_requires_approval` forces planner-created tasks to Backlog via the planner tools.
+- **Provenance chain**: idea → (`promoted_from`) project/task; plan card → (`planned_by`) every epic/task it created; attempts (`resumed_from` parent, workspace artifacts/diff, transcripts, tokens/cost/model/session); fresh review → append-only verification (trusted test/lint output injected); overrides audited with reason (`verification_result='override'` when Done); integration records (`integrated_as`) when the merge pipeline lands. Project/card detail expose `origin_idea`, `planned_by`, attempts/cost, workspace diff artifacts, verification; UI Overview has a Provenance section.
+- Proxy usage rows attribute actor id/handle + class/model/tokens/cost (metadata only).
+
 ## Controls, failure handling, observability
 
 - Projects can be paused/resumed by humans/planners (`paused` flag); workers skip paused projects and claims return `project_paused`. Card cancellation/override makes in-flight agent loops stop at the next step (ownership check before each model call) and mark the attempt cancelled.

@@ -664,7 +664,7 @@ function openPromoteIdeaProjectForm() {
       <div class="page-head"><h2>Admin</h2><span class="spacer"></span>${isHuman() ? `<button class="btn btn-sm btn-ghost" data-action="demo-data">Load sample data</button>` : ""}</div>
       ${!isHuman() ? `<div class="help" style="margin-bottom:10px">Signed in as ${state.whoami ? esc(state.whoami.handle) : "nobody"} (${state.whoami ? state.whoami.kind : "?"}). Admin actions require a human actor.</div>` : ""}
       <div class="panel"><h3>Projects</h3>
-        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.paused ? `<span class="pill status-Blocked">paused</span>` : ""}${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
+        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.paused ? `<span class="pill status-Blocked">paused</span>` : ""}${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="pill">autonomy: ${esc(p.autonomy || "semi_auto")}</span><span class="pill">plan ${p.plan_requires_approval ? "approval" : "auto"}</span><span class="pill">merge ${p.merge_requires_approval ? "approval" : "auto"}</span>${p.token_budget ? `<span class="pill">budget ${fmtNum(p.token_budget)} tok</span>` : ""}<span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button> <button class="btn btn-xs btn-ghost" data-action="edit-project-policy" data-project-id="${p.id}">Edit policy</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
         ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-project">New project</button> <button class="btn btn-sm btn-ghost" data-action="new-board">New board</button></div>` : ""}
       </div>
       <div class="panel"><h3>Actors</h3>
@@ -798,7 +798,7 @@ function openPromoteIdeaProjectForm() {
       : `<span class="faint">None</span>`;
     const links = [];
     ((c.edges || {}).outgoing || []).concat((c.edges || {}).incoming || []).forEach((e) => {
-      if (["needs", "blocks", "blocked_by", "related", "duplicate_of", "derived_from", "promoted_from", "promoted_to", "supersedes"].includes(e.kind) && e.node) {
+      if (["needs", "blocks", "blocked_by", "related", "duplicate_of", "derived_from", "promoted_from", "promoted_to", "supersedes", "planned_by", "integrated_as"].includes(e.kind) && e.node) {
         links.push(`<span class="pill">${esc(e.kind)} → ${esc(e.node.type)} #${e.node.id} ${esc(e.node.title || "")}</span>`);
       }
     });
@@ -811,6 +811,16 @@ function openPromoteIdeaProjectForm() {
       <div class="section"><h3>Acceptance criteria</h3><div class="prose">${esc(c.acceptance_criteria) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
       <div class="section"><h3>Verification instructions</h3><div class="prose">${esc(c.verification_instructions) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
       ${c.result_summary ? `<div class="section"><h3>Result summary</h3><div class="prose">${esc(c.result_summary)}</div></div>` : ""}
+      <div class="section"><h3>Provenance</h3>
+        <dl class="kv">
+          <dt>Project origin</dt><dd>${c.project && c.project.origin_idea ? `<a href="#" data-action="noop">idea #${c.project.origin_idea.id} ${esc(c.project.origin_idea.title || "")}</a>` : `<span class="faint">created directly</span>`}</dd>
+          <dt>Planned by</dt><dd>${(((c.edges || {}).outgoing || []).filter((e) => e.kind === "planned_by").map((e) => `<a href="#/card/${e.node.id}" data-action="open-card" data-id="${e.node.id}">plan card #${e.node.id} ${esc(e.node.title || "")}</a>`).join(" ")) || `<span class="faint">—</span>`}</dd>
+          <dt>Attempts</dt><dd>${(c.attempts || []).length ? c.attempts.map((a) => `<span class="pill">${esc(a.kind)} #${a.id} ${esc(a.status)} · ${esc(a.actor ? a.actor.handle : "?")}${a.model ? " · " + esc(a.model) : ""} · ${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} tok</span>`).join(" ") : `<span class="faint">none</span>`}</dd>
+          <dt>Changes</dt><dd>${(c.artifacts || []).filter((a) => a.kind === "diff" || a.kind === "workspace").map((a) => `<a href="/api/artifacts/${a.id}/download" target="_blank" rel="noopener">${esc(a.filename)}</a> <span class="faint">${fmtBytes(a.size_bytes)}</span>`).join(" · ") || `<span class="faint">no workspace artifacts yet</span>`}</dd>
+          <dt>Verification</dt><dd>${(c.verifications || []).length ? c.verifications.slice().reverse().map((v) => `<span class="pill ${v.result === "verified" ? "status-Done" : (v.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(v.result)} · ${esc(v.reviewer ? v.reviewer.handle : "?")}</span>`).join(" ") : `<span class="faint">not verified yet</span>`}</dd>
+          <dt>Cost</dt><dd>${fmtNum((c.attempts || []).reduce((n, a) => n + (a.prompt_tokens || 0) + (a.completion_tokens || 0), 0))} tokens · $${((c.attempts || []).reduce((n, a) => n + Number(a.cost_usd || 0), 0)).toFixed(4)}</dd>
+        </dl>
+      </div>
       <div class="section"><h3>Details</h3>
         <dl class="kv">
           <dt>Board</dt><dd>${esc(c.board ? c.board.name : "")} · ${esc(c.project ? c.project.name : "")}</dd>
@@ -1081,6 +1091,7 @@ function openPromoteIdeaProjectForm() {
         case "rotate-token": return rotateToken(el);
         case "open-idea": return openIdea(Number(el.dataset.id));
         case "plan-project": return planProject(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId);
+        case "edit-project-policy": return openEditProjectPolicy(Number(el.dataset.projectId || state.projectId));
         case "pause-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, true);
         case "resume-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, false);
         case "promote-idea-project": return openPromoteIdeaProjectForm();
@@ -1092,6 +1103,40 @@ function openPromoteIdeaProjectForm() {
     } catch (e) {
       toast(e.message || String(e), "err");
     }
+  }
+
+  async function openEditProjectPolicy(projectId) {
+    let p;
+    try { p = await api("GET", `/api/projects/${projectId}`); } catch (e) { toast(e.message, "err"); return; }
+    formModal(`Project policy — ${p.name}`, `
+      <div class="field"><label>Autonomy</label><select name="autonomy">
+        ${["supervised", "semi_auto", "auto"].map((a) => `<option value="${a}" ${p.autonomy === a ? "selected" : ""}>${a}</option>`).join("")}
+      </select></div>
+      <div class="row">
+        <label class="row" style="gap:6px"><input type="checkbox" name="plan_requires_approval" ${p.plan_requires_approval ? "checked" : ""} style="width:auto"> plan requires approval</label>
+        <label class="row" style="gap:6px"><input type="checkbox" name="merge_requires_approval" ${p.merge_requires_approval ? "checked" : ""} style="width:auto"> merge requires approval</label>
+      </div>
+      ${fieldHtml("Max work attempts before quarantine", "max_work_attempts", { type: "number", value: String(p.max_work_attempts || 5) })}
+      ${fieldHtml("Token budget (0 = unlimited)", "token_budget", { type: "number", value: String(p.token_budget || 0) })}
+      <div class="field"><label>Notifications</label><select name="notify"><option value="none" ${p.notify !== "ntfy" ? "selected" : ""}>none</option><option value="ntfy" ${p.notify === "ntfy" ? "selected" : ""}>ntfy (high-severity attention only)</option></select></div>
+      ${fieldHtml("Protected paths (comma separated)", "protected_paths", { value: (p.protected_paths || []).join(", ") })}
+      ${fieldHtml("Test command", "test_command", { value: p.test_command || "" })}
+      ${fieldHtml("Lint command", "lint_command", { value: p.lint_command || "" })}
+      ${fieldHtml("Setup command", "setup_command", { value: p.setup_command || "" })}
+    `, async () => {
+      const payload = {
+        autonomy: fieldVal("autonomy"),
+        plan_requires_approval: $('[name="plan_requires_approval"]').checked,
+        merge_requires_approval: $('[name="merge_requires_approval"]').checked,
+        max_work_attempts: Number(fieldVal("max_work_attempts") || 5),
+        token_budget: Number(fieldVal("token_budget") || 0),
+        notify: fieldVal("notify"),
+        protected_paths: fieldVal("protected_paths") ? fieldVal("protected_paths").split(",").map((s) => s.trim()).filter(Boolean) : [],
+        test_command: fieldVal("test_command"), lint_command: fieldVal("lint_command"), setup_command: fieldVal("setup_command"),
+      };
+      await api("PATCH", `/api/projects/${projectId}`, payload);
+      closeModal(); toast("Project policy updated", "ok"); await loadProjects(); if (state.view === "admin") await renderAdmin(); else if (state.view === "board") await renderBoard();
+    }, { submitLabel: "Save policy" });
   }
 
   async function setProjectPaused(projectId, paused) {
@@ -1146,12 +1191,20 @@ function openPromoteIdeaProjectForm() {
       ${fieldHtml("Lint command", "lint_command", { placeholder: "" })}
       ${fieldHtml("Protected paths (comma separated)", "protected_paths", { placeholder: "tests/, .github/workflows/" })}
       ${fieldHtml("Default model (optional)", "default_model", { placeholder: "default" })}
+      <div class="field"><label>Autonomy policy</label><select name="autonomy">
+        <option value="semi_auto" selected>semi_auto — planner auto-plans tasks; human approves merges</option>
+        <option value="supervised">supervised — planner tasks go Backlog for human approval; human approves merges</option>
+        <option value="auto">auto — planner auto-plans; verified work may integrate automatically (policy)</option>
+      </select></div>
+      ${fieldHtml("Token budget (0 = unlimited)", "token_budget", { type: "number", value: "0" })}
     `, async () => {
       const created = await api("POST", "/api/projects", {
         name: fieldVal("name"), description: fieldVal("description"), repo_path: fieldVal("repo_path"), repo_url: fieldVal("repo_url"),
         base_branch: fieldVal("base_branch") || "main", setup_command: fieldVal("setup_command"), test_command: fieldVal("test_command"), lint_command: fieldVal("lint_command"),
         protected_paths: fieldVal("protected_paths") ? fieldVal("protected_paths").split(",").map((s) => s.trim()).filter(Boolean) : [],
         default_model: fieldVal("default_model"),
+        autonomy: fieldVal("autonomy") || "semi_auto",
+        token_budget: Number(fieldVal("token_budget") || 0),
       });
       closeModal(); toast("Project created", "ok");
       await loadProjects(); state.projectId = created.id; localStorage.setItem("sb_project", String(created.id)); await loadBoards(); navigate("board");

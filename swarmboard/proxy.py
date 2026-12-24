@@ -1703,6 +1703,13 @@ class ProxyApp:
                     error=error,
                     streamed=streamed,
                 )
+                _actor_info: dict[str, Any] = {}
+                try:
+                    if actor is not None:
+                        _ad = actor if isinstance(actor, dict) else dict(actor)
+                        _actor_info = {"actor_id": _ad.get("id"), "actor_handle": _ad.get("handle")}
+                except Exception:
+                    _actor_info = {}
                 self._emit_usage(
                     cls=cls,
                     model=upstream_model,
@@ -1714,6 +1721,7 @@ class ProxyApp:
                     cost_usd=cost_usd,
                     error=error,
                     streamed=streamed,
+                    **_actor_info,
                 )
             finally:
                 self.policy.release(lease)

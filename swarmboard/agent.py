@@ -210,8 +210,7 @@ class AgentRuntime:
                 "labels and dependencies (depends_on / board_link_cards). Rules: max 2 task levels (epic container -> leaf tasks); do not modify "
                 "existing tasks or write code; avoid duplicates (existing tasks with the same title are returned instead of recreated); every leaf task that belongs to an epic must be created with "
                 "parent_card_id=<epic id> in board_create_task (board_link_cards only supports needs/blocks/related/duplicate_of/derived_from — never use it for parent links); "
-                "never leave an epic empty; keep tasks small enough for one agent attempt; typical plans are 4-12 leaf tasks; create tasks Pending (or Backlog only if "
-                "explicitly requested); be efficient (inspect existing cards once, avoid re-reading long transcripts), and as soon as the plan is complete call finish_task "
+                "never leave an epic empty; keep tasks small enough for one agent attempt; typical plans are 4-12 leaf tasks; create tasks Pending (the harness turns them into Backlog automatically when the project policy plan_requires_approval is true); be efficient (inspect existing cards once, avoid re-reading long transcripts), and as soon as the plan is complete call finish_task "
                 "with a concise summary of what you created (ids/titles) — do not keep polishing indefinitely."
             )
             if mode == "improvement":
@@ -502,6 +501,7 @@ class AgentRuntime:
             sandbox_config=self.cfg.sandbox,
             browser_allowlist=self.cfg.browser_allowlist,
             protected_paths=list(project_info.get("protected_paths") or []),
+            source_card_id=card_id if detail.get("kind") == "plan" else None,
         )
         if mode == "review":
             self._materialize_artifacts(detail, workspace)

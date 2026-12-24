@@ -104,6 +104,12 @@ CREATE TABLE IF NOT EXISTS projects (
   default_model TEXT NOT NULL DEFAULT '',
   default_tools TEXT NOT NULL DEFAULT '[]',
   paused INTEGER NOT NULL DEFAULT 0,
+  autonomy TEXT NOT NULL DEFAULT 'semi_auto',
+  plan_requires_approval INTEGER NOT NULL DEFAULT 0,
+  merge_requires_approval INTEGER NOT NULL DEFAULT 1,
+  max_work_attempts INTEGER NOT NULL DEFAULT 5,
+  token_budget INTEGER NOT NULL DEFAULT 0,
+  notify TEXT NOT NULL DEFAULT 'none',
   created_by INTEGER REFERENCES actors(id),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
@@ -335,6 +341,16 @@ def migrate(conn: sqlite3.Connection) -> None:
     project_cols = [r[1] for r in conn.execute("PRAGMA table_info(projects)").fetchall()]
     if "paused" not in project_cols:
         conn.execute("ALTER TABLE projects ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+    for col, ddl in (
+        ("autonomy", "TEXT NOT NULL DEFAULT 'semi_auto'"),
+        ("plan_requires_approval", "INTEGER NOT NULL DEFAULT 0"),
+        ("merge_requires_approval", "INTEGER NOT NULL DEFAULT 1"),
+        ("max_work_attempts", "INTEGER NOT NULL DEFAULT 5"),
+        ("token_budget", "INTEGER NOT NULL DEFAULT 0"),
+        ("notify", "TEXT NOT NULL DEFAULT 'none'"),
+    ):
+        if col not in project_cols:
+            conn.execute(f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
     # cards.kind CHECK may predate kind='plan' on existing DBs: rebuild table preserving rows
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
     if row is not None and "'plan'" not in (row[0] or ""):

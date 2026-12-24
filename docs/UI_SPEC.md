@@ -15,14 +15,14 @@ Vanilla JS SPA served by the board server (`/`, `/static/app.js`, `/static/style
 3. **Graph** — explore neighborhood by `type:id` (default first card); SVG nodes by type (card/attempt/artifact/actor/verification/…) and labelled edges; click card node opens card, other nodes re-root.
 4. **Search** — FTS query over cards/comments/attempts/artifacts with snippets; human-only Reindex.
 5. **Status & observability** — real metrics from `/api/stats`, `/api/proxy/status`, `/api/proxy/usage`, `/api/attention`, `/api/workers`: ready queue, active work claims, active review leases, verified/needs-improvement counts, attempts total, token/cost totals, cards-by-status bars, **Needs attention** panel (blocked/quarantined, Needs Improvement, stalled reviews, pending plans, paused projects), **Workers** panel (handle, role, status, model, last poll, error), proxy panel (active human/swarm, queued, swarm paused/idle window, concurrency, upstream, paused attempts, TTFT, persisted usage totals by class), recent activity feed with links.
-6. **Admin** — projects (repo/branch/test/protected paths, plan status, Plan project button), actors (kind, role badge, Rotate token for humans), New project/board/actor (role select includes planner), Load sample data.
+6. **Admin** — projects (repo/branch/test/protected paths, plan status, autonomy policy pills, Plan project + Edit policy buttons), actors (kind, role badge, Rotate token for humans), New project/board/actor (role select includes planner), Load sample data.
 
 ## Card drawer
 
 Header: `#id title`, status/kind/lease badges, close. Action bar contextual to actor + state: Approve, Promote, Claim, Claim review, Resume improvement, Finish succeeded/failed, Verify → Done, Needs improvement, Release, Edit, Block, Cancel, Unblock, Override status (human, reason required).
 
 Tabs:
-- **Overview** — description, acceptance criteria, verification instructions, result summary, details (board/project, parent, creator, builder + session, owner + lease, reviewer + lease, priority, dependencies, links), add link/dependency form, children list (epic), verification history (append-only records with evidence).
+- **Overview** — description, acceptance criteria, verification instructions, result summary, **Provenance** (project origin idea, planned_by plan card, attempts with actor/model/tokens, workspace diff artifacts, verification results, cost), details (board/project, parent, creator, builder + session, owner + lease, reviewer + lease, priority, dependencies, links), add link/dependency form, children list (epic), verification history (append-only records with evidence).
 - **Discussion** — threaded comments with reply.
 - **Attempts** — separate work/improvement/review attempts with kind/status/actor/model/session/tokens/cost/steps/resumed-from/summary/error; View transcript (modal viewer) + Download JSONL.
 - **Artifacts** — kind, filename, size, sha256, open/download.

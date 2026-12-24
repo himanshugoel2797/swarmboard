@@ -359,6 +359,12 @@ class Handler(BaseHTTPRequestHandler):
                     merge_target=p.get("merge_target", "main"),
                     default_model=p.get("default_model", ""),
                     default_tools=p.get("default_tools"),
+                    autonomy=p.get("autonomy", "semi_auto"),
+                    plan_requires_approval=p.get("plan_requires_approval"),
+                    merge_requires_approval=p.get("merge_requires_approval"),
+                    max_work_attempts=p.get("max_work_attempts", 5),
+                    token_budget=p.get("token_budget", 0),
+                    notify=p.get("notify", "none"),
                 )
             self._send_json(201, created)
             return

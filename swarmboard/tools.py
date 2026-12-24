@@ -34,9 +34,17 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 
 
 class BoardTools:
-    def __init__(self, conn: sqlite3.Connection, actor: sqlite3.Row):
+    def __init__(self, conn: sqlite3.Connection, actor: sqlite3.Row, source_card_id: int | None = None):
         self.conn = conn
         self.actor = actor
+        self.source_card_id = int(source_card_id) if source_card_id is not None else None
+
+    def _link_planned_by(self, card_id: int) -> None:
+        if self.source_card_id is not None:
+            try:
+                service._edge_add(self.conn, "card", int(card_id), "card", int(self.source_card_id), "planned_by", self.actor["id"])
+            except Exception:
+                pass
 
     def list_projects(self) -> list[dict[str, Any]]:
         return service.list_projects(self.conn)
@@ -94,7 +102,9 @@ class BoardTools:
         dup = self._find_duplicate(bid, "epic", title)
         if dup is not None:
             return dup
-        return service.create_card(self.conn, self.actor, bid, title, kind="epic", description=description, priority=priority, labels=labels, status="Backlog")
+        card = service.create_card(self.conn, self.actor, bid, title, kind="epic", description=description, priority=priority, labels=labels, status="Backlog")
+        self._link_planned_by(int(card["id"]))
+        return card
 
     def create_task(
         self,
@@ -115,6 +125,14 @@ class BoardTools:
         dup = self._find_duplicate(bid, "task", title)
         if dup is not None:
             return dup
+        if status == "Pending":
+            try:
+                board_row = service._get_board_row(self.conn, bid)
+                project_row = service._get_project_row(self.conn, int(board_row["project_id"]))
+                if bool(project_row["plan_requires_approval"]):
+                    status = "Backlog"  # supervised policy: planner proposes Backlog tasks for human approval
+            except Exception:
+                pass
         card = service.create_card(
             self.conn,
             self.actor,
@@ -131,6 +149,7 @@ class BoardTools:
         )
         for dep in depends_on or []:
             service.add_link(self.conn, self.actor, int(card["id"]), int(dep), "needs")
+        self._link_planned_by(int(card["id"]))
         return card
 
     def create_child_card(
@@ -283,6 +302,7 @@ class ToolRegistry:
         sandbox_config: sandbox.SandboxConfig | None = None,
         browser_allowlist: list[str] | None = None,
         protected_paths: list[str] | None = None,
+        source_card_id: int | None = None,
         max_output_chars: int = 64 * 1024,
     ):
         self.conn = conn
@@ -290,7 +310,7 @@ class ToolRegistry:
         self.role = role
         self.workspace = os.path.realpath(workspace)
         self.sb_cfg = sandbox_config or sandbox.SandboxConfig()
-        self.board = BoardTools(conn, actor)
+        self.board = BoardTools(conn, actor, source_card_id=source_card_id)
         self.fs = sandbox.WorkspaceTools(self.workspace, max_file_bytes=self.sb_cfg.max_file_bytes)
         self.browser_allowlist = [str(x).rstrip("/") for x in (browser_allowlist or []) if str(x).strip()]
         self.max_output_chars = max(1024, int(max_output_chars))

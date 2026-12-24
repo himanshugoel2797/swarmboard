@@ -58,3 +58,10 @@ Human harness requests through the proxy record metadata/usage only (counts, tok
 - **Secret redaction**: the built-in agent redacts its own token and environment secret values (names containing TOKEN/SECRET/PASSWORD/API_KEY) from canonical transcripts, tool-output artifacts, and workspace diffs before upload (`meta.redacted=true`); `transcript.redact_*` helpers implement it.
 - **Trusted checks**: in review mode the runtime runs the project `test_command` and `lint_command` in the reviewer's materialized workspace and injects the results into the reviewer prompt; project `repo_url` is used as a clone fallback when `repo_path` is absent.
 - **Proxy usage ledger**: every proxy request writes metadata/usage only (class, model, status, tokens, cost, TTFT, duration, streamed, error — never prompt/response content) to `proxy_usage`; `GET /api/proxy/usage` and stats/UI expose totals per class.
+
+
+## Autonomy policy and budgets
+
+- Humans (and planners) can update project policy (`autonomy`, `plan_requires_approval`, `merge_requires_approval`, `max_work_attempts`, `token_budget`, `notify`) via `PATCH /api/projects/{id}`; every change emits `project_policy_updated`. Policy is read-only to builders/reviewers.
+- `supervised` forces planner-created tasks to Backlog (human `approve` required); `semi_auto` lets planner tasks go Pending directly; `auto` additionally allows merge auto-integration under policy (integration pipeline pending).
+- `token_budget` (0 = unlimited) counts work/review attempt tokens per project; claims are refused with `budget_exhausted` once spent >= budget and the attention inbox lists `project_budget_exhausted`. `max_work_attempts` sets the per-project quarantine threshold.

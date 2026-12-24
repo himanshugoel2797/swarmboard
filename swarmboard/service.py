@@ -49,6 +49,8 @@ EDGE_KINDS = (
     "references",
     "mentions",
     "plan_for",
+    "planned_by",
+    "integrated_as",
 )
 LINK_CARD_KINDS = ("needs", "blocks", "related", "duplicate_of", "derived_from")
 NODE_TYPES = ("project", "board", "card", "comment", "idea", "idea_comment", "attempt", "artifact", "verification", "actor")
@@ -114,11 +116,63 @@ def _require_human_or_planner(actor: sqlite3.Row) -> None:
         raise ApiError(403, "forbidden", "only human/maintainer or planner actors can perform this action")
 
 
+AUTONOMY_LEVELS = ("supervised", "semi_auto", "auto")
+
+
 def _project_public(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["protected_paths"] = db.json_load(d.get("protected_paths"), [])
     d["default_tools"] = db.json_load(d.get("default_tools"), [])
+    d["autonomy"] = str(d.get("autonomy") or "semi_auto")
+    d["plan_requires_approval"] = bool(d.get("plan_requires_approval"))
+    d["merge_requires_approval"] = bool(d.get("merge_requires_approval"))
+    d["max_work_attempts"] = int(d.get("max_work_attempts") or 5)
+    d["token_budget"] = int(d.get("token_budget") or 0)
+    d["notify"] = str(d.get("notify") or "none")
+    d["paused"] = int(d.get("paused") or 0)
     return d
+
+
+def _autonomy_defaults(autonomy: str) -> tuple[int, int]:
+    if autonomy == "supervised":
+        return 1, 1
+    if autonomy == "auto":
+        return 0, 0
+    return 0, 1
+
+
+def _validate_policy_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if "autonomy" in fields:
+        val = str(fields["autonomy"] or "")
+        if val not in AUTONOMY_LEVELS:
+            raise ApiError(400, "invalid_autonomy", f"autonomy must be one of {AUTONOMY_LEVELS}")
+        out["autonomy"] = val
+    for key in ("plan_requires_approval", "merge_requires_approval"):
+        if key in fields:
+            out[key] = 1 if bool(fields[key]) else 0
+    if "max_work_attempts" in fields:
+        try:
+            n = int(fields["max_work_attempts"])
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_policy", "max_work_attempts must be an integer")
+        if n < 1 or n > 50:
+            raise ApiError(400, "invalid_policy", "max_work_attempts must be between 1 and 50")
+        out["max_work_attempts"] = n
+    if "token_budget" in fields:
+        try:
+            n = int(fields["token_budget"])
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_policy", "token_budget must be an integer (0 = unlimited)")
+        if n < 0:
+            raise ApiError(400, "invalid_policy", "token_budget must be >= 0")
+        out["token_budget"] = n
+    if "notify" in fields:
+        val = str(fields["notify"] or "none")
+        if val not in ("none", "ntfy"):
+            raise ApiError(400, "invalid_policy", "notify must be 'none' or 'ntfy'")
+        out["notify"] = val
+    return out
 
 
 def _board_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -371,6 +425,12 @@ def create_project(
     merge_target: str = "main",
     default_model: str = "",
     default_tools: list[str] | None = None,
+    autonomy: str = "semi_auto",
+    plan_requires_approval: bool | None = None,
+    merge_requires_approval: bool | None = None,
+    max_work_attempts: int = 5,
+    token_budget: int = 0,
+    notify: str = "none",
 ) -> dict[str, Any]:
     _require_human_or_planner(actor)
     name = (name or "").strip()
@@ -383,10 +443,26 @@ def create_project(
         candidate = f"{base}-{suffix}"
         suffix += 1
     ts = db.now()
+    pol = _validate_policy_fields({
+        "autonomy": autonomy,
+        "max_work_attempts": max_work_attempts,
+        "token_budget": token_budget,
+        "notify": notify,
+    })
+    default_plan, default_merge = _autonomy_defaults(pol["autonomy"])
+    if plan_requires_approval is not None:
+        pol["plan_requires_approval"] = 1 if plan_requires_approval else 0
+    else:
+        pol["plan_requires_approval"] = default_plan
+    if merge_requires_approval is not None:
+        pol["merge_requires_approval"] = 1 if merge_requires_approval else 0
+    else:
+        pol["merge_requires_approval"] = default_merge
     cur = conn.execute(
         """INSERT INTO projects (name, slug, description, repo_path, repo_url, base_branch, setup_command, test_command, lint_command,
-                                 protected_paths, merge_target, default_model, default_tools, created_by, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 protected_paths, merge_target, default_model, default_tools, autonomy, plan_requires_approval,
+                                 merge_requires_approval, max_work_attempts, token_budget, notify, created_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             name,
             candidate,
@@ -401,6 +477,12 @@ def create_project(
             merge_target or "main",
             default_model or "",
             db.json_dump(default_tools or []),
+            pol["autonomy"],
+            pol["plan_requires_approval"],
+            pol["merge_requires_approval"],
+            pol["max_work_attempts"],
+            pol["token_budget"],
+            pol["notify"],
             actor["id"],
             ts,
             ts,
@@ -415,12 +497,23 @@ def update_project(conn: sqlite3.Connection, actor: sqlite3.Row, project_id: int
     allowed = {
         "name", "description", "repo_path", "repo_url", "base_branch", "setup_command", "test_command",
         "lint_command", "protected_paths", "merge_target", "default_model", "default_tools",
+        "autonomy", "plan_requires_approval", "merge_requires_approval", "max_work_attempts", "token_budget", "notify",
     }
     unknown = set(fields) - allowed
     if unknown:
         raise ApiError(400, "invalid_fields", f"unsupported fields: {sorted(unknown)}")
     updates: dict[str, Any] = {}
+    policy_fields = {k: fields[k] for k in ("autonomy", "plan_requires_approval", "merge_requires_approval", "max_work_attempts", "token_budget", "notify") if k in fields}
+    if policy_fields:
+        pol = _validate_policy_fields(policy_fields)
+        if "autonomy" in pol and "plan_requires_approval" not in pol and "merge_requires_approval" not in pol:
+            dp, dm = _autonomy_defaults(pol["autonomy"])
+            pol["plan_requires_approval"] = dp
+            pol["merge_requires_approval"] = dm
+        updates.update(pol)
     for key, value in fields.items():
+        if key in policy_fields:
+            continue
         if key in ("protected_paths", "default_tools"):
             if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
                 raise ApiError(400, "invalid_fields", f"{key} must be a list of strings")
@@ -432,6 +525,8 @@ def update_project(conn: sqlite3.Connection, actor: sqlite3.Row, project_id: int
     updates["updated_at"] = db.now()
     sets = ", ".join(f"{k}=?" for k in updates)
     conn.execute(f"UPDATE projects SET {sets} WHERE id=?", list(updates.values()) + [project_id])
+    if policy_fields:
+        _log_event(conn, actor_id=actor["id"], type_="project_policy_updated", payload={"project_id": int(project_id), "policy": {k: v for k, v in updates.items() if k != "updated_at"}})
     return _project_public(_get_project_row(conn, project_id))
 
 
@@ -476,6 +571,8 @@ def get_project(conn: sqlite3.Connection, project_id: int) -> dict[str, Any]:
     d["plan_status"] = mapping.get(latest["status"], "requested") if latest else "unplanned"
     d["latest_plan_card"] = latest
     d["open_ideas"] = int(conn.execute("SELECT COUNT(*) FROM ideas WHERE project_id=? AND status='Open'", (int(project_id),)).fetchone()[0])
+    origin = conn.execute("SELECT dst_id FROM edges WHERE src_type='project' AND src_id=? AND dst_type='idea' AND kind='promoted_from' ORDER BY id LIMIT 1", (int(project_id),)).fetchone()
+    d["origin_idea"] = _node_label(conn, "idea", int(origin["dst_id"])) if origin is not None else None
     return d
 
 
@@ -1217,7 +1314,7 @@ def create_plan_request(conn: sqlite3.Connection, actor: sqlite3.Row, project_id
         labels=["planning"],
     )
     _edge_add(conn, "card", int(card["id"]), "project", int(project_id), "plan_for", actor["id"])
-    _log_event(conn, card_id=int(card["id"]), actor_id=actor["id"], type_="plan_requested", payload={"project_id": int(project_id)})
+    _log_event(conn, card_id=int(card["id"]), actor_id=actor["id"], type_="plan_requested", payload={"project_id": int(project_id), "autonomy": str(project["autonomy"]), "plan_requires_approval": bool(project["plan_requires_approval"])})
     return {"plan_card": card, "created": True, "board_id": board_id, "project_id": int(project_id)}
 
 
@@ -1523,6 +1620,14 @@ def claim_card(
         project = _get_project_row(conn, int(board["project_id"]))
         if int(project["paused"] or 0) == 1:
             raise ApiError(409, "project_paused", f"project '{project['name']}' is paused; resume it before claiming work")
+        budget = int(project["token_budget"] or 0)
+        if budget > 0:
+            spent = int(conn.execute(
+                """SELECT COALESCE(SUM(a.prompt_tokens + a.completion_tokens),0) FROM attempts a JOIN cards c ON c.id=a.card_id JOIN boards b ON b.id=c.board_id WHERE b.project_id=?""",
+                (int(project["id"]),),
+            ).fetchone()[0])
+            if spent >= budget:
+                raise ApiError(409, "budget_exhausted", f"project '{project['name']}' token budget exhausted ({spent}/{budget}); raise token_budget to continue")
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
         _expire_running_attempts(conn, card_id, ("work",), now)
         token = _new_token("sbclaim_")
@@ -1872,6 +1977,8 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
     card["parent_card"] = parent
     creator = _get_actor_row(conn, int(row["created_by"])) if row["created_by"] is not None else None
     card["created_by_handle"] = creator["handle"] if creator is not None else None
+    origin = conn.execute("SELECT dst_id FROM edges WHERE src_type='project' AND src_id=? AND dst_type='idea' AND kind='promoted_from' ORDER BY id LIMIT 1", (int(project["id"]),)).fetchone()
+    card["project"]["origin_idea"] = _node_label(conn, "idea", int(origin["dst_id"])) if origin is not None else None
     children = conn.execute("SELECT * FROM cards WHERE parent_card_id=? ORDER BY sort_key, id", (card_id,)).fetchall()
     card["children"] = [_card_public(conn, c) for c in children]
     edges_out = conn.execute("SELECT * FROM edges WHERE src_type='card' AND src_id=? ORDER BY id", (card_id,)).fetchall()
@@ -2180,7 +2287,14 @@ def finish_attempt(
                     "SELECT COUNT(*) FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status IN ('failed','cancelled','preempted')",
                     (card["id"],),
                 ).fetchone()[0]) + 1  # include the current failure (attempt row not yet updated)
-                if failed_count >= MAX_WORK_ATTEMPTS:
+                max_attempts = MAX_WORK_ATTEMPTS
+                try:
+                    board_row = _get_board_row(conn, int(card["board_id"]))
+                    project_row = _get_project_row(conn, int(board_row["project_id"]))
+                    max_attempts = max(1, int(project_row["max_work_attempts"] or MAX_WORK_ATTEMPTS))
+                except Exception:
+                    pass
+                if failed_count >= max_attempts:
                     new_status = "Blocked"
                     quarantined = True
             new_verification = None
@@ -2199,7 +2313,7 @@ def finish_attempt(
             )
             _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="attempt_finished", payload={"attempt_id": attempt_id, "kind": kind, "status": status, "card_status": new_status, "summary": summary, "error": error})
             if quarantined:
-                _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="quarantined", payload={"failed_attempts": int(failed_count), "max_attempts": MAX_WORK_ATTEMPTS, "reason": "repeated failures - needs human attention"})
+                _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="quarantined", payload={"failed_attempts": int(failed_count), "max_attempts": int(max_attempts), "reason": "repeated failures - needs human attention", "policy": "quarantine"})
             if new_status != card["status"]:
                 _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="state_change", payload={"from": card["status"], "to": new_status, "source": "attempt_finished"})
             if summary:
@@ -2602,6 +2716,13 @@ def get_attention(conn: sqlite3.Connection) -> dict[str, Any]:
     rows = conn.execute("SELECT * FROM projects WHERE COALESCE(paused,0)=1 ORDER BY updated_at DESC").fetchall()
     for r in rows:
         items.append({"type": "project_paused", "severity": "low", "project_id": int(r["id"]), "title": r["name"], "detail": "project paused by human", "updated_at": r["updated_at"]})
+    for r in conn.execute("SELECT * FROM projects WHERE COALESCE(token_budget,0) > 0").fetchall():
+        spent = int(conn.execute(
+            "SELECT COALESCE(SUM(a.prompt_tokens + a.completion_tokens),0) FROM attempts a JOIN cards c ON c.id=a.card_id JOIN boards b ON b.id=c.board_id WHERE b.project_id=?",
+            (int(r["id"]),),
+        ).fetchone()[0])
+        if spent >= int(r["token_budget"]):
+            items.append({"type": "project_budget_exhausted", "severity": "high", "project_id": int(r["id"]), "title": r["name"], "detail": f"token budget exhausted ({spent}/{int(r['token_budget'])})", "updated_at": r["updated_at"]})
     return {"count": len(items), "items": items, "generated_at": now}
 
 
