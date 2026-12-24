@@ -36,7 +36,7 @@ class AgentConfig:
     workspace_root: str | None = None
     lease_seconds: float = 1800.0
     heartbeat_seconds: float = 30.0
-    max_steps: int = 30
+    max_steps: int = 60
     max_tokens: int = 4_000_000
     max_attempt_seconds: float = 3600.0
     context_length: int = 100_000
@@ -206,7 +206,7 @@ class AgentRuntime:
                 planner += " This is a resumed Needs Improvement attempt: read the reviewer feedback/comments and improve the plan accordingly."
             return planner
         base = (
-            "You are a swarmboard agent working on a task card. Use the provided tools to inspect the workspace/card, "
+            "You are a swarmboard agent working on a task card. Your workspace is isolated: other workspaces and attempts are not accessible — build from the project repository files present in your workspace and the task description; do not try to read sibling workspaces or other agents' files. Use the provided tools to inspect the workspace/card, "
             "make concrete changes, and run tests/checks. Work only inside the workspace; never attempt to verify your own work, "
             "access admin endpoints, or leak secrets. Keep the final summary concise and factual. "
             "For code changes, prefer editing files and running tests with run_shell. Files in the workspace (outside artifacts/) are captured as workspace artifacts/diff for review automatically. Be efficient: implement the task with focused edits, run the relevant tests/checks once or twice, and call finish_task promptly once the acceptance criteria are met — do not over-engineer or polish indefinitely."

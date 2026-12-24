@@ -111,6 +111,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     sb_kwargs["default_timeout_seconds"] = float(sb_cfg_dict["command_timeout_seconds"])
                 if sb_cfg_dict.get("max_output_bytes") is not None:
                     sb_kwargs["max_output_bytes"] = int(sb_cfg_dict["max_output_bytes"])
+                sb_kwargs["workspace_root"] = paths.get("workspace_root") or ""
                 try:
                     sb_cfg = sandbox_mod.SandboxConfig(**sb_kwargs)
                 except Exception:
@@ -124,7 +125,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     workspace_root=os.path.join(paths["workspace_root"], handle),
                     lease_seconds=float(worker.get("lease_seconds") or agents_cfg.get("lease_seconds", 1800)),
                     heartbeat_seconds=float(worker.get("heartbeat_seconds") or agents_cfg.get("heartbeat_seconds", 30)),
-                    max_steps=int(worker.get("max_steps") or (30 if role == "planner" else agents_cfg.get("max_steps", 30))),
+                    max_steps=int(worker.get("max_steps") or (30 if role == "planner" else agents_cfg.get("max_steps", 60))),
                     max_tokens=int(worker.get("max_tokens") or (8_000_000 if role == "planner" else (4_000_000 if role == "reviewer" else agents_cfg.get("max_tokens", 4_000_000)))),
                     max_attempt_seconds=float(worker.get("max_attempt_seconds") or agents_cfg.get("max_attempt_seconds", 3600)),
                     context_length=context_length,

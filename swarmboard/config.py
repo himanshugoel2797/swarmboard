@@ -42,7 +42,7 @@ DEFAULTS: dict[str, Any] = {
         "enabled": True,
         "poll_seconds": 2.0,
         "max_tokens": 4000000,
-        "max_steps": 30,
+        "max_steps": 60,
         "lease_seconds": 1800,
         "heartbeat_seconds": 30,
         "max_attempt_seconds": 3600,
