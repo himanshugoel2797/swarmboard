@@ -312,3 +312,4 @@ button { cursor: pointer; }
 pre.code { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px; overflow: auto; font-family: var(--mono); font-size: 11.5px; max-height: 280px; }
 .empty { text-align: center; color: var(--text-faint); padding: 28px 10px; }
 .help { font-size: 12.5px; color: var(--text-dim); }
+.pill.kind-plan { color: var(--info); border-color: rgba(75, 184, 232, .5); }

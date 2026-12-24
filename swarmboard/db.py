@@ -28,9 +28,47 @@ STATUSES = [
     "Cancelled",
 ]
 
-CARD_KINDS = ("task", "idea", "question", "bug", "epic")
+CARD_KINDS = ("task", "bug", "epic", "plan")
 
 DEFAULT_COLUMNS = list(STATUSES)
+
+CARDS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS cards (
+  id INTEGER PRIMARY KEY,
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  parent_card_id INTEGER REFERENCES cards(id),
+  kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task','bug','epic','plan')),
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  acceptance_criteria TEXT NOT NULL DEFAULT '',
+  verification_instructions TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Backlog',
+  priority INTEGER NOT NULL DEFAULT 0,
+  sort_key REAL NOT NULL DEFAULT 0,
+  labels TEXT NOT NULL DEFAULT '[]',
+  created_by INTEGER REFERENCES actors(id),
+  owner_id INTEGER REFERENCES actors(id),
+  lease_expires_at REAL,
+  claim_token_hash TEXT,
+  claim_version INTEGER NOT NULL DEFAULT 0,
+  builder_actor_id INTEGER REFERENCES actors(id),
+  builder_session_id TEXT,
+  review_owner_id INTEGER REFERENCES actors(id),
+  review_lease_expires_at REAL,
+  review_claim_token_hash TEXT,
+  review_claim_version INTEGER NOT NULL DEFAULT 0,
+  review_entered_at REAL,
+  verified_by INTEGER REFERENCES actors(id),
+  verified_at REAL,
+  verification_result TEXT,
+  verification_note TEXT,
+  result_summary TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);"""
+
+CARDS_INDEXES_SQL = """CREATE INDEX IF NOT EXISTS idx_cards_board_status ON cards(board_id, status);
+CREATE INDEX IF NOT EXISTS idx_cards_parent ON cards(parent_card_id);"""
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -84,43 +122,8 @@ CREATE TABLE IF NOT EXISTS boards (
   UNIQUE(project_id, slug)
 );
 
-CREATE TABLE IF NOT EXISTS cards (
-  id INTEGER PRIMARY KEY,
-  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
-  parent_card_id INTEGER REFERENCES cards(id),
-  kind TEXT NOT NULL DEFAULT 'task' CHECK (kind IN ('task','idea','question','bug','epic')),
-  title TEXT NOT NULL,
-  description TEXT NOT NULL DEFAULT '',
-  acceptance_criteria TEXT NOT NULL DEFAULT '',
-  verification_instructions TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT 'Backlog',
-  priority INTEGER NOT NULL DEFAULT 0,
-  sort_key REAL NOT NULL DEFAULT 0,
-  labels TEXT NOT NULL DEFAULT '[]',
-  created_by INTEGER REFERENCES actors(id),
-  owner_id INTEGER REFERENCES actors(id),
-  lease_expires_at REAL,
-  claim_token_hash TEXT,
-  claim_version INTEGER NOT NULL DEFAULT 0,
-  builder_actor_id INTEGER REFERENCES actors(id),
-  builder_session_id TEXT,
-  review_owner_id INTEGER REFERENCES actors(id),
-  review_lease_expires_at REAL,
-  review_claim_token_hash TEXT,
-  review_claim_version INTEGER NOT NULL DEFAULT 0,
-  review_entered_at REAL,
-  verified_by INTEGER REFERENCES actors(id),
-  verified_at REAL,
-  verification_result TEXT,
-  verification_note TEXT,
-  result_summary TEXT,
-  version INTEGER NOT NULL DEFAULT 1,
-  created_at REAL NOT NULL,
-  updated_at REAL NOT NULL
-);
+{CARDS_DDL}
 
-CREATE INDEX IF NOT EXISTS idx_cards_board_status ON cards(board_id, status);
-CREATE INDEX IF NOT EXISTS idx_cards_parent ON cards(parent_card_id);
 CREATE INDEX IF NOT EXISTS idx_cards_owner ON cards(owner_id);
 
 CREATE TABLE IF NOT EXISTS verifications (
@@ -229,6 +232,38 @@ CREATE TABLE IF NOT EXISTS idempotency (
   created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ideas (
+  id INTEGER PRIMARY KEY,
+  scope TEXT NOT NULL DEFAULT 'task' CHECK (scope IN ('project','task')),
+  project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+  board_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
+  parent_card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  labels TEXT NOT NULL DEFAULT '[]',
+  priority INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open','Promoted','Dismissed')),
+  promoted_type TEXT CHECK (promoted_type IN ('project','task')),
+  promoted_id INTEGER,
+  created_by INTEGER REFERENCES actors(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ideas_project ON ideas(project_id);
+CREATE INDEX IF NOT EXISTS idx_ideas_status ON ideas(status);
+
+CREATE TABLE IF NOT EXISTS idea_comments (
+  id INTEGER PRIMARY KEY,
+  idea_id INTEGER NOT NULL REFERENCES ideas(id) ON DELETE CASCADE,
+  author_id INTEGER REFERENCES actors(id),
+  reply_to INTEGER REFERENCES idea_comments(id),
+  body TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_idea_comments_idea ON idea_comments(idea_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   kind UNINDEXED,
   ref_id UNINDEXED,
@@ -236,6 +271,9 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   tokenize='unicode61'
 );
 """
+
+
+SCHEMA = SCHEMA.replace("{CARDS_DDL}", CARDS_TABLE_SQL + "\n\n" + CARDS_INDEXES_SQL)
 
 
 def now() -> float:
@@ -257,6 +295,7 @@ def init_db(db_path: str) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        migrate(conn)
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (str(SCHEMA_VERSION),),
@@ -266,8 +305,36 @@ def init_db(db_path: str) -> None:
 
 
 def migrate(conn: sqlite3.Connection) -> None:
-    """Ensure schema exists; v7 uses fresh databases (old builds are archived)."""
+    """Ensure schema exists and migrate older v7 databases in place (additive/idempotent)."""
     conn.executescript(SCHEMA)
+    # actors.role (planner capability)
+    actor_cols = [r[1] for r in conn.execute("PRAGMA table_info(actors)").fetchall()]
+    if "role" not in actor_cols:
+        conn.execute("ALTER TABLE actors ADD COLUMN role TEXT")
+    # cards.kind CHECK may predate kind='plan' on existing DBs: rebuild table preserving rows
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
+    if row is not None and "'plan'" not in (row[0] or ""):
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ALTER TABLE cards RENAME TO cards_old")
+            conn.execute(CARDS_TABLE_SQL)
+            old_cols = [r[1] for r in conn.execute("PRAGMA table_info(cards_old)").fetchall()]
+            new_cols = [r[1] for r in conn.execute("PRAGMA table_info(cards)").fetchall()]
+            common = [c for c in new_cols if c in old_cols]
+            cols_sql = ", ".join(common)
+            conn.execute(f"INSERT INTO cards ({cols_sql}) SELECT {cols_sql} FROM cards_old")
+            conn.execute("DROP TABLE cards_old")
+            for stmt in CARDS_INDEXES_SQL.split(";"):
+                st = stmt.strip()
+                if st:
+                    conn.execute(st)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (str(SCHEMA_VERSION),),

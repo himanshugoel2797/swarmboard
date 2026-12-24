@@ -7,6 +7,8 @@
 - `auth_mode: none`: local-only attribution via `X-Swarmboard-Actor` header or `default_actor` (`operator`); server refuses to bind non-loopback with `none` (CLI guard + install script guard).
 - Proxy classification uses the same actor tokens via `token_classifier` (DB lookup): `human` → human preemption; `agent`/`runner` → swarm. Bare priority headers are not trusted (`allow_priority_header=false`).
 - Humans: create projects/boards, edit project config, create epics, create/approve/promote cards, override status with reason, manage actors/tokens, reindex, load demo data. Agents/runner cannot create projects/boards/epics/actors, cannot create non-Backlog cards, cannot approve/promote, cannot override, cannot PATCH status, cannot verify their own work.
+- **Planner role** (`actors.role='planner'`, agent actors only; worker config `role: planner`): may create projects/boards/epics/plan cards, create tasks directly `Pending` (requires acceptance criteria + verification instructions), approve Backlog→Pending, and promote ideas (task idea → linked task; project idea → project + board + plan card). Planner workers claim only `kind=plan` cards (fresh, or Needs Improvement resume of their own plan); they never claim normal tasks/reviews, cannot edit project config, cannot override, and cannot verify their own plan (fresh reviewer rule applies). Plan cards cannot be claimed by builders/reviewers. Everything planner does is attributed to its actor and audited.
+- **Ideas**: any actor (human/agent/runner) may create/comment on ideas; editing/dismissing allowed for author, planner, or human; promotion allowed for human or planner only.
 - Token rotation invalidates the old token immediately; disabling keeps the actor row for audit.
 
 ## Enforced ownership rules

@@ -26,7 +26,7 @@ class CliBackupTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_init_creates_operator_and_demo_data(self):
-        rc = cli.main(["init", "--db", self.db_path, "--storage", self.storage, "--operator-token-file", self.token_file, "--demo-data", "--create-workers", "1", "--create-reviewers", "1"])
+        rc = cli.main(["init", "--db", self.db_path, "--storage", self.storage, "--operator-token-file", self.token_file, "--demo-data", "--create-workers", "1", "--create-reviewers", "1", "--create-planners", "1"])
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.isfile(self.token_file))
         token = open(self.token_file, encoding="utf-8").read().strip()
@@ -37,7 +37,9 @@ class CliBackupTest(unittest.TestCase):
             self.assertEqual(op["kind"], "human")
             actors = service.list_actors(conn)
             handles = {a["handle"] for a in actors}
-            self.assertTrue({"operator", "builder-1", "reviewer-1"} <= handles)
+            self.assertTrue({"operator", "builder-1", "reviewer-1", "planner-1"} <= handles)
+            planner = [a for a in actors if a["handle"] == "planner-1"][0]
+            self.assertEqual((planner["kind"], planner["role"]), ("agent", "planner"))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM projects WHERE slug='sample-project'").fetchone()[0], 1)
             # idempotent re-init does not recreate operator/token
             rc2 = cli.main(["init", "--db", self.db_path, "--storage", self.storage, "--operator-token-file", self.token_file])

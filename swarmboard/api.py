@@ -239,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
         if resource == "boards":
             self._route_boards(method, actor, conn, parts, q)
             return
+        if resource == "ideas":
+            self._route_ideas(method, actor, conn, parts, q)
+            return
         if resource == "cards":
             self._route_cards(method, actor, conn, parts, q)
             return
@@ -353,6 +356,12 @@ class Handler(BaseHTTPRequestHandler):
             with db.transaction(conn):
                 updated = service.update_project(conn, actor, int(parts[2]), p)
             self._send_json(200, updated)
+            return
+        if len(parts) == 4 and parts[3] == "plan" and method == "POST":
+            p = self._json()
+            with db.transaction(conn):
+                result = service.create_plan_request(conn, actor, int(parts[2]), title=p.get("title"), description=p.get("description"))
+            self._send_json(201 if result.get("created") else 200, result)
             return
         if len(parts) == 4 and parts[3] == "boards" and method == "GET":
             self._send_json(200, {"boards": service.list_boards(conn, int(parts[2]))})
@@ -564,6 +573,97 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, service.graph_neighborhood(conn, "card", card_id, depth=_q_int(q, "depth", 2) or 2, limit=_q_int(q, "limit", 200) or 200))
             return
         self._send_error(404, "not_found", "card route not found")
+
+
+    # -- ideas (seeds for projects and tasks) -----------------------------
+    def _route_ideas(self, method: str, actor: sqlite3.Row, conn: sqlite3.Connection, parts: list[str], q: dict[str, list[str]]) -> None:
+        if len(parts) == 2 and method == "GET":
+            ideas = service.list_ideas(
+                conn,
+                project_id=_q_int(q, "project_id"),
+                scope=_q_str(q, "scope"),
+                status=_q_str(q, "status"),
+                include_new_projects=_q_bool(q, "include_new_projects"),
+                limit=_q_int(q, "limit", 200) or 200,
+            )
+            self._send_json(200, {"ideas": ideas})
+            return
+        if len(parts) == 2 and method == "POST":
+            p = self._json()
+            with db.transaction(conn):
+                created = service.create_idea(
+                    conn,
+                    actor,
+                    p.get("title", ""),
+                    p.get("description", ""),
+                    scope=p.get("scope", "task"),
+                    project_id=p.get("project_id"),
+                    board_id=p.get("board_id"),
+                    parent_card_id=p.get("parent_card_id"),
+                    labels=p.get("labels"),
+                    priority=p.get("priority", 0),
+                )
+            self._send_json(201, created)
+            return
+        if len(parts) < 3:
+            self._send_error(404, "not_found", "idea route not found")
+            return
+        try:
+            idea_id = int(parts[2])
+        except ValueError:
+            self._send_error(404, "not_found", "invalid idea id")
+            return
+        tail = parts[3] if len(parts) > 3 else None
+        if tail is None and method == "GET":
+            self._send_json(200, service.get_idea_detail(conn, idea_id))
+            return
+        if tail is None and method == "PATCH":
+            p = self._json()
+            with db.transaction(conn):
+                updated = service.update_idea(conn, actor, idea_id, p)
+            self._send_json(200, updated)
+            return
+        if tail == "promote" and method == "POST" and len(parts) == 4:
+            p = self._json()
+            with db.transaction(conn):
+                result = service.promote_idea(
+                    conn,
+                    actor,
+                    idea_id,
+                    target=p.get("target"),
+                    title=p.get("title"),
+                    description=p.get("description"),
+                    acceptance_criteria=p.get("acceptance_criteria", ""),
+                    verification_instructions=p.get("verification_instructions", ""),
+                    priority=p.get("priority", 0),
+                    labels=p.get("labels"),
+                    board_id=p.get("board_id"),
+                    parent_card_id=p.get("parent_card_id"),
+                    project_fields=p.get("project_fields"),
+                    request_plan=bool(p.get("request_plan", True)),
+                )
+            self._send_json(201, result)
+            return
+        if tail == "dismiss" and method == "POST" and len(parts) == 4:
+            p = self._json()
+            with db.transaction(conn):
+                updated = service.dismiss_idea(conn, actor, idea_id, p.get("reason", ""))
+            self._send_json(200, updated)
+            return
+        if tail == "comments" and len(parts) == 4:
+            if method == "GET":
+                self._send_json(200, {"comments": service._idea_comments(conn, idea_id)})
+                return
+            if method == "POST":
+                p = self._json()
+                with db.transaction(conn):
+                    created = service.add_idea_comment(conn, actor, idea_id, p.get("body", ""), p.get("reply_to"))
+                self._send_json(201, created)
+                return
+        if tail == "graph" and method == "GET" and len(parts) == 4:
+            self._send_json(200, service.graph_neighborhood(conn, "idea", idea_id, depth=_q_int(q, "depth", 1) or 1, limit=_q_int(q, "limit", 100) or 100))
+            return
+        self._send_error(404, "not_found", "idea route not found")
 
     # -- attempts ---------------------------------------------------------
     def _route_attempts(self, method: str, actor: sqlite3.Row, conn: sqlite3.Connection, parts: list[str], q: dict[str, list[str]]) -> None:

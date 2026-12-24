@@ -10,12 +10,12 @@ Vanilla JS SPA served by the board server (`/`, `/static/app.js`, `/static/style
 
 ## Views
 
-1. **Board** — columns from board config (Backlog, Pending, In Progress, Pending Review, Needs Improvement, Done, Blocked, Cancelled) with colour dots, counts and WIP limits. Card tiles: `#id title`, kind badge, in-review badge (review lease + reviewer), claimed badge (owner), blocked-by-dependency badge, labels, priority, epic progress bar, verified badge. Toolbar: Refresh, New card. Empty states guide project/board creation.
-2. **Ideas** — `idea`/`question` cards grouped Open vs Promoted; new idea; card opens drawer with Promote action.
+1. **Board** — columns from board config (Backlog, Pending, In Progress, Pending Review, Needs Improvement, Done, Blocked, Cancelled) with colour dots, counts and WIP limits; toolbar shows project plan status + "Plan project" button (human/planner) which creates a plan card for planner agents; card kinds task/bug/epic/plan. Card tiles: `#id title`, kind badge, in-review badge (review lease + reviewer), claimed badge (owner), blocked-by-dependency badge, labels, priority, epic progress bar, verified badge. Toolbar: Refresh, New card. Empty states guide project/board creation.
+2. **Ideas** — seed inbox: sections New project ideas (seeds for new projects), Project ideas (current project), Task ideas (current project), Promoted/dismissed; New idea form with scope (task / project / new project); idea modal with description, threaded comments, Dismiss and Promote actions (human/planner): Promote → new project form (creates project + board + plan card) or Promote → task form (creates linked Pending task with acceptance criteria + verification instructions).
 3. **Graph** — explore neighborhood by `type:id` (default first card); SVG nodes by type (card/attempt/artifact/actor/verification/…) and labelled edges; click card node opens card, other nodes re-root.
 4. **Search** — FTS query over cards/comments/attempts/artifacts with snippets; human-only Reindex.
 5. **Status & observability** — real metrics from `/api/stats` and `/api/proxy/status`: ready queue, active work claims, active review leases, verified/needs-improvement counts, attempts total, token/cost totals, cards-by-status bars, proxy panel (active human/swarm, queued, swarm paused/idle window, concurrency, upstream, paused attempts, TTFT), recent activity feed with links.
-6. **Admin** — projects (repo/branch/test/protected paths), actors with Rotate token (human only), New project/board/actor, Load sample data.
+6. **Admin** — projects (repo/branch/test/protected paths, plan status, Plan project button), actors (kind, role badge, Rotate token for humans), New project/board/actor (role select includes planner), Load sample data.
 
 ## Card drawer
 

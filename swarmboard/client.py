@@ -240,3 +240,29 @@ class SwarmboardClient:
 
     def proxy_status(self) -> dict[str, Any]:
         return self.get("/api/proxy/status")
+
+    # -- ideas (seeds) & planning ----------------------------------------
+    def list_ideas(self, **params: Any) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        return self.get("/api/ideas" + (("?" + q) if q else "")).get("ideas", [])
+
+    def create_idea(self, title: str, description: str = "", **fields: Any) -> dict[str, Any]:
+        return self.post("/api/ideas", {"title": title, "description": description, **fields})
+
+    def get_idea(self, idea_id: int) -> dict[str, Any]:
+        return self.get(f"/api/ideas/{idea_id}")
+
+    def promote_idea(self, idea_id: int, **fields: Any) -> dict[str, Any]:
+        return self.post(f"/api/ideas/{idea_id}/promote", fields)
+
+    def dismiss_idea(self, idea_id: int, reason: str = "") -> dict[str, Any]:
+        return self.post(f"/api/ideas/{idea_id}/dismiss", {"reason": reason})
+
+    def comment_idea(self, idea_id: int, body: str, reply_to: int | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {"body": body}
+        if reply_to is not None:
+            payload["reply_to"] = reply_to
+        return self.post(f"/api/ideas/{idea_id}/comments", payload)
+
+    def request_plan(self, project_id: int, **fields: Any) -> dict[str, Any]:
+        return self.post(f"/api/projects/{project_id}/plan", fields)

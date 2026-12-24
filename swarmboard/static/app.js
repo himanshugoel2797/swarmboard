@@ -246,16 +246,18 @@
       bindActions(main);
       return;
     }
-    let board, cardsData;
+    let board, cardsData, projectDetail = null;
     try {
-      [board, cardsData] = await Promise.all([
+      [board, cardsData, projectDetail] = await Promise.all([
         api("GET", `/api/boards/${state.boardId}`),
         api("GET", `/api/boards/${state.boardId}/cards?limit=1000`),
+        api("GET", `/api/projects/${state.projectId}`).catch(() => null),
       ]);
     } catch (e) {
       main.innerHTML = `<div class="empty">Failed to load board: ${esc(e.message)}</div>`;
       return;
     }
+    state.projectDetail = projectDetail;
     state.cards = cardsData.cards || [];
     const columns = (board.columns || COLUMN_ORDER).filter((c) => c !== "Promoted");
     const leafCards = state.cards.filter((c) => c.kind !== "idea" && c.kind !== "question");
@@ -271,7 +273,9 @@
         <h2>${esc(board.name)}</h2>
         <span class="muted" style="font-size:12.5px">${esc(board.project ? board.project.name : "")}</span>
         <span class="spacer"></span>
+        ${projectDetail && projectDetail.plan_status && projectDetail.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(projectDetail.plan_status)}</span>` : ""}
         <button class="btn btn-sm btn-ghost" data-action="refresh-board">Refresh</button>
+        ${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-sm btn-ghost" data-action="plan-project">Plan project</button>` : ""}
         <button class="btn btn-sm" data-action="new-card">New card</button>
       </div>
       <div class="board-columns">
@@ -322,34 +326,154 @@
 
   // ------------------------------------------------------------------ ideas view
   async function renderIdeas() {
-    const main = $("#main");
-    if (!state.projectId) { main.innerHTML = `<div class="empty">No project selected.</div>`; return; }
-    let cards = [];
-    try {
-      const data = await api("GET", `/api/cards?project_id=${state.projectId}&limit=1000`);
-      cards = (data.cards || []).filter((c) => c.kind === "idea" || c.kind === "question");
-    } catch (e) { main.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
-    const open = cards.filter((c) => c.status !== "Promoted");
-    const promoted = cards.filter((c) => c.status === "Promoted");
-    main.innerHTML = `
-      <div class="page-head">
-        <h2>Ideas & questions</h2><span class="muted" style="font-size:12.5px">${open.length} open · ${promoted.length} promoted</span>
-        <span class="spacer"></span>
-        <button class="btn btn-sm" data-action="new-idea">New idea</button>
-      </div>
-      <div class="ideagroup"><h3>Open</h3><div class="list">${open.length ? open.map(ideaItem).join("") : `<div class="empty">No open ideas. Capture vague ideas/questions here; promote to a linked task when ready.</div>`}</div></div>
-      <div class="ideagroup"><h3>Promoted</h3><div class="list">${promoted.length ? promoted.map(ideaItem).join("") : `<div class="empty">Nothing promoted yet.</div>`}</div></div>`;
-    bindActions(main);
-  }
-  function ideaItem(c) {
-    return `<div class="list-item" data-action="open-card" data-id="${c.id}" tabindex="0" role="button">
-      <h4><span class="pill kind-${esc(c.kind)}">${esc(c.kind)}</span> #${c.id} ${esc(c.title)}</h4>
-      <div class="snippet">${esc((c.description || "").slice(0, 240))}</div>
-      <div class="row" style="margin-top:6px"><span class="pill ${statusClass(c.status)}">${esc(c.status)}</span><span class="faint" style="font-size:11.5px">${timeAgo(c.updated_at)}</span></div>
-    </div>`;
-  }
+  const main = $("#main");
+  let ideas = [];
+  try {
+    const q = state.projectId
+      ? `?include_new_projects=1&project_id=${state.projectId}&limit=500`
+      : `?scope=project&include_new_projects=1&limit=500`;
+    const data = await api("GET", "/api/ideas" + q);
+    ideas = data.ideas || [];
+  } catch (e) { main.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const open = ideas.filter((x) => x.status === "Open");
+  const closed = ideas.filter((x) => x.status !== "Open");
+  const newProjectIdeas = open.filter((x) => x.scope === "project" && x.project_id == null);
+  const projectIdeas = open.filter((x) => x.scope === "project" && x.project_id != null);
+  const taskIdeas = open.filter((x) => x.scope === "task");
+  const canPromote = isHuman() || (state.whoami && state.whoami.role === "planner");
+  main.innerHTML = `
+    <div class="page-head">
+      <h2>Ideas — seeds for projects & tasks</h2>
+      <span class="muted" style="font-size:12.5px">${open.length} open · ${closed.length} promoted/dismissed</span>
+      <span class="spacer"></span>
+      <button class="btn btn-sm" data-action="new-idea">New idea</button>
+    </div>
+    <div class="help" style="margin-bottom:12px">Capture vague thoughts here: a <b>new project idea</b> ("let's build a tetris game") can be promoted into a project (planner then plans it into tasks); a <b>task idea</b> ("add red squares to tetris") promotes into a linked task. ${canPromote ? "" : "Promotion is done by humans or planner agents."}</div>
+    ${groupHtml("New project ideas", newProjectIdeas, "No new-project ideas yet.")}
+    ${state.projectId ? groupHtml("Project ideas — " + currentProjectName(), projectIdeas, "No project-level ideas for this project.") : ""}
+    ${state.projectId ? groupHtml("Task ideas — " + currentProjectName(), taskIdeas, "No task ideas for this project.") : ""}
+    <div class="ideagroup"><h3>Promoted / dismissed</h3><div class="list">${closed.length ? closed.map(ideaItem).join("") : `<div class="empty">Nothing promoted or dismissed yet.</div>`}</div></div>`;
+  bindActions(main);
+}
+function currentProjectName() {
+  const p = (state.projects || []).find((x) => x.id === state.projectId);
+  return p ? p.name : "project";
+}
+function groupHtml(title, items, emptyText) {
+  return `<div class="ideagroup"><h3>${esc(title)}</h3><div class="list">${items.length ? items.map(ideaItem).join("") : `<div class="empty">${esc(emptyText)}</div>`}</div></div>`;
+}
+function ideaItem(c) {
+  const scopeLabel = c.scope === "project" ? (c.project_id == null ? "new project seed" : "project seed") : "task seed";
+  const statusCls = c.status === "Open" ? "status-Pending" : (c.status === "Promoted" ? "status-Promoted" : "status-Cancelled");
+  return `<div class="list-item" data-action="open-idea" data-id="${c.id}" tabindex="0" role="button">
+    <h4><span class="pill kind-idea">${esc(scopeLabel)}</span> #${c.id} ${esc(c.title)}</h4>
+    <div class="snippet">${esc((c.description || "").slice(0, 260))}</div>
+    <div class="row" style="margin-top:6px"><span class="pill ${statusCls}">${esc(c.status)}</span>${c.project ? `<span class="pill">${esc(c.project.name)}</span>` : ""}${c.author ? `<span class="faint" style="font-size:11.5px">by ${esc(c.author.handle)}</span>` : ""}<span class="faint" style="font-size:11.5px">${timeAgo(c.updated_at)}</span></div>
+  </div>`;
+}
 
-  // ------------------------------------------------------------------ graph view
+async function openIdea(id) {
+  try {
+    state.idea = await api("GET", `/api/ideas/${id}`);
+    renderIdeaModal();
+  } catch (e) { toast(e.message, "err"); }
+}
+function renderIdeaModal() {
+  const it = state.idea;
+  if (!it) return;
+  const canPromote = isHuman() || (state.whoami && state.whoami.role === "planner");
+  const comments = it.comments || [];
+  const commentsHtml = comments.length
+    ? comments.map((x) => `<div class="comment ${x.reply_to ? "reply" : ""}"><div class="comment-head"><b>${esc(x.author ? x.author.handle : "actor")}</b><span>${timeAgo(x.created_at)}</span></div><div class="comment-body">${esc(x.body)}</div></div>`).join("")
+    : `<div class="empty">No comments yet.</div>`;
+  const scopeLabel = it.scope === "project" ? (it.project_id == null ? "new project seed" : "project seed") : "task seed";
+  const promoted = it.promoted ? `<div class="box"><b>Promoted to ${esc(it.promoted.type)} #${it.promoted.id}</b> — ${esc(it.promoted.title || "")}</div>` : "";
+  const actions = it.status === "Open" && canPromote
+    ? `<div class="row" style="margin-bottom:10px">
+        ${(it.scope === "project" && it.project_id == null) ? `<button class="btn btn-sm btn-ok" data-action="promote-idea-project">Promote → new project</button>` : ""}
+        ${(it.project_id != null || it.scope === "task") ? `<button class="btn btn-sm btn-ok" data-action="promote-idea-task">Promote → task</button>` : ""}
+        <button class="btn btn-sm btn-ghost" data-action="dismiss-idea">Dismiss</button>
+      </div>`
+    : (it.status === "Open" ? `<div class="help" style="margin-bottom:10px">Promotion is done by humans or planner agents.</div>` : "");
+  modal(`Idea #${it.id} — ${it.title}`, `
+    <div class="row" style="margin-bottom:8px"><span class="pill kind-idea">${esc(scopeLabel)}</span><span class="pill">${esc(it.status)}</span>${it.project ? `<span class="pill">${esc(it.project.name)}</span>` : ""}<span class="faint" style="font-size:12px">by ${esc(it.author ? it.author.handle : "?")} · ${timeAgo(it.created_at)}</span></div>
+    ${actions}${promoted}
+    <div class="section"><h3>Description</h3><div class="prose">${esc(it.description) || `<span class="faint">No description.</span>`}</div></div>
+    <div class="section"><h3>Discussion (${comments.length})</h3>${commentsHtml}
+      <div class="field" style="margin-top:8px"><textarea id="idea-comment-body" placeholder="Add a comment…"></textarea></div>
+      <div class="row" style="margin-top:6px"><span class="grow"></span><button class="btn btn-sm" data-action="idea-comment">Post comment</button></div>
+    </div>`, { wide: true });
+}
+function openIdeaForm() {
+  const opts = [];
+  if (state.projectId) opts.push(`<option value="task">Task idea for ${esc(currentProjectName())}</option>`);
+  if (state.projectId) opts.push(`<option value="project_current">Project idea for ${esc(currentProjectName())}</option>`);
+  opts.push(`<option value="new_project">New project idea (seed for a new project)</option>`);
+  formModal("New idea", `
+    <div class="field"><label>Idea scope</label><select name="scope">${opts.join("")}</select></div>
+    ${fieldHtml("Title", "title", { required: true, placeholder: "e.g. build a tetris game / add red squares to tetris" })}
+    ${fieldHtml("Description", "description", { textarea: true, placeholder: "What/why; vague is fine — discuss in comments, promote later" })}
+    ${fieldHtml("Priority", "priority", { type: "number", value: "0" })}
+  `, async () => {
+    const sc = fieldVal("scope");
+    const payload = { title: fieldVal("title"), description: fieldVal("description"), priority: Number(fieldVal("priority") || 0) };
+    if (sc === "new_project") { payload.scope = "project"; }
+    else if (sc === "project_current") { payload.scope = "project"; payload.project_id = state.projectId; }
+    else { payload.scope = "task"; payload.project_id = state.projectId; }
+    const created = await api("POST", "/api/ideas", payload);
+    closeModal(); toast(`Idea #${created.id} captured`, "ok"); await renderIdeas();
+  }, { submitLabel: "Capture idea" });
+}
+async function openPromoteIdeaTaskForm() {
+  const it = state.idea;
+  if (!it) return;
+  let epics = [];
+  try { const d = await api("GET", `/api/cards?project_id=${it.project_id}&kind=epic&limit=200`); epics = d.cards || []; } catch (_) {}
+  formModal("Promote idea → task", `
+    ${fieldHtml("Task title", "title", { value: it.title, required: true })}
+    ${fieldHtml("Description", "description", { textarea: true, value: it.description || "" })}
+    ${fieldHtml("Acceptance criteria (required)", "acceptance_criteria", { textarea: true, required: true })}
+    ${fieldHtml("Verification instructions (required)", "verification_instructions", { textarea: true, required: true })}
+    ${epics.length ? `<div class="field"><label>Parent epic (optional)</label><select name="parent_card_id"><option value="">— none —</option>${epics.map((e) => `<option value="${e.id}">#${e.id} ${esc(e.title)}</option>`).join("")}</select></div>` : ""}
+    <div class="field"><label>Priority</label><input name="priority" type="number" value="${it.priority || 0}"></div>
+    <div class="help">Creates a new Pending task linked with promoted_from; this idea becomes Promoted (history/comments preserved).</div>
+  `, async () => {
+    const payload = { target: "task", title: fieldVal("title"), description: fieldVal("description"), acceptance_criteria: fieldVal("acceptance_criteria"), verification_instructions: fieldVal("verification_instructions"), priority: Number(fieldVal("priority") || 0) };
+    const ps = $('[name="parent_card_id"]');
+    if (ps && ps.value) payload.parent_card_id = Number(ps.value);
+    const r = await api("POST", `/api/ideas/${it.id}/promote`, payload);
+    closeModal(); toast(`Promoted → task #${r.task.id}`, "ok");
+    if (state.view === "ideas") await renderIdeas();
+    await openCard(r.task.id);
+  }, { submitLabel: "Promote to task" });
+}
+function openPromoteIdeaProjectForm() {
+  const it = state.idea;
+  if (!it) return;
+  formModal("Promote idea → new project", `
+    ${fieldHtml("Project name", "name", { value: it.title, required: true })}
+    ${fieldHtml("Description", "description", { textarea: true, value: it.description || "" })}
+    ${fieldHtml("Repo path (local, on server)", "repo_path", { placeholder: "/srv/projects/my-project" })}
+    ${fieldHtml("Repo URL (optional)", "repo_url", {})}
+    ${fieldHtml("Base branch", "base_branch", { value: "main" })}
+    ${fieldHtml("Test command", "test_command", { placeholder: "pytest -q" })}
+    ${fieldHtml("Setup command", "setup_command", {})}
+    ${fieldHtml("Protected paths (comma separated)", "protected_paths", { placeholder: "tests/, .github/workflows/" })}
+    <label class="row" style="gap:6px"><input type="checkbox" name="request_plan" checked style="width:auto"> Create a plan card so a planner agent turns this into tasks (recommended)</label>
+  `, async () => {
+    const pf = { name: fieldVal("name"), description: fieldVal("description"), repo_path: fieldVal("repo_path"), repo_url: fieldVal("repo_url"), base_branch: fieldVal("base_branch") || "main", test_command: fieldVal("test_command"), setup_command: fieldVal("setup_command"), protected_paths: fieldVal("protected_paths") ? fieldVal("protected_paths").split(",").map((x) => x.trim()).filter(Boolean) : [] };
+    const rp = $('[name="request_plan"]');
+    const r = await api("POST", `/api/ideas/${it.id}/promote`, { target: "project", project_fields: pf, request_plan: rp ? rp.checked : true });
+    closeModal(); toast(`Promoted → project #${r.project.id}`, "ok");
+    await loadProjects();
+    state.projectId = r.project.id; localStorage.setItem("sb_project", String(state.projectId));
+    await loadBoards();
+    if (r.plan_card) { toast(`Plan card #${r.plan_card.id} created — planner will plan the project`, "ok"); }
+    navigate("board");
+  }, { submitLabel: "Promote to project" });
+}
+
+// ------------------------------------------------------------------ graph view
   async function renderGraph() {
     const main = $("#main");
     let root = state.graphRoot;
@@ -518,11 +642,11 @@
       <div class="page-head"><h2>Admin</h2><span class="spacer"></span>${isHuman() ? `<button class="btn btn-sm btn-ghost" data-action="demo-data">Load sample data</button>` : ""}</div>
       ${!isHuman() ? `<div class="help" style="margin-bottom:10px">Signed in as ${state.whoami ? esc(state.whoami.handle) : "nobody"} (${state.whoami ? state.whoami.kind : "?"}). Admin actions require a human actor.</div>` : ""}
       <div class="panel"><h3>Projects</h3>
-        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span><span class="grow"></span><span class="faint">${p.board_count} boards · ${p.card_count} cards</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
+        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
         ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-project">New project</button> <button class="btn btn-sm btn-ghost" data-action="new-board">New board</button></div>` : ""}
       </div>
       <div class="panel"><h3>Actors</h3>
-        <div class="list">${actors.map((a) => `<div class="art-item"><span class="pill">${esc(a.kind)}</span><b>${esc(a.handle)}</b><span class="muted">${esc(a.display_name || "")}</span><span class="grow"></span>${isHuman() && a.kind !== "human" ? `<button class="btn btn-xs btn-ghost" data-action="rotate-token" data-id="${a.id}" data-handle="${esc(a.handle)}">Rotate token</button>` : ""}</div>`).join("")}</div>
+        <div class="list">${actors.map((a) => `<div class="art-item"><span class="pill">${esc(a.kind)}</span>${a.role ? `<span class="pill kind-plan">${esc(a.role)}</span>` : ""}<b>${esc(a.handle)}</b><span class="muted">${esc(a.display_name || "")}</span><span class="grow"></span>${isHuman() && a.kind !== "human" ? `<button class="btn btn-xs btn-ghost" data-action="rotate-token" data-id="${a.id}" data-handle="${esc(a.handle)}">Rotate token</button>` : ""}</div>`).join("")}</div>
         ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-actor">New actor</button></div>` : ""}
       </div>`;
     bindActions(main);
@@ -908,7 +1032,7 @@
         case "new-project": return openProjectForm();
         case "new-board": return openBoardForm();
         case "new-card": return openCardForm();
-        case "new-idea": return openCardForm("idea");
+        case "new-idea": return openIdeaForm();
         case "new-actor": return openActorForm();
         case "demo-data": await api("POST", "/api/demo", {}); toast("Sample data loaded", "ok"); await loadProjects(); await route(); return;
         case "drawer-tab": state.drawerTab = el.dataset.tab; renderCardDrawer(); return;
@@ -933,11 +1057,27 @@
         case "search-run": return runSearch();
         case "search-reindex": { const r = await api("POST", "/api/search/reindex", {}); toast(`Reindexed: ${JSON.stringify(r)}`, "ok"); return; }
         case "rotate-token": return rotateToken(el);
+        case "open-idea": return openIdea(Number(el.dataset.id));
+        case "plan-project": return planProject(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId);
+        case "promote-idea-project": return openPromoteIdeaProjectForm();
+        case "promote-idea-task": return openPromoteIdeaTaskForm();
+        case "dismiss-idea": { await api("POST", `/api/ideas/${state.idea.id}/dismiss`, { reason: "dismissed from UI" }); closeModal(); toast("Idea dismissed", "ok"); if (state.view === "ideas") await renderIdeas(); return; }
+        case "idea-comment": { const b = ($("#idea-comment-body") || {}).value || ""; if (!b.trim()) return; await api("POST", `/api/ideas/${state.idea.id}/comments`, { body: b }); await openIdea(state.idea.id); return; }
         default: toast("Unknown action: " + action, "err");
       }
     } catch (e) {
       toast(e.message || String(e), "err");
     }
+  }
+
+  async function planProject(projectId) {
+    if (!projectId) { toast("Select a project first", "err"); return; }
+    const r = await api("POST", `/api/projects/${projectId}/plan`, {});
+    const card = r.plan_card;
+    toast(r.created ? `Plan card #${card.id} created — planner agents will pick it up` : `Plan already requested: card #${card.id} (${card.status})`, "ok");
+    if (state.view === "board") await renderBoard();
+    else if (state.view === "admin") await renderAdmin();
+    else if (state.view === "status") await renderStatus();
   }
 
   async function refreshUnderlying() {
@@ -1008,7 +1148,7 @@
     formModal(kindDefault === "idea" ? "New idea / question" : "New card", `
       <div class="row">
         <div class="field grow"><label>Kind</label><select name="kind">
-          ${["task", "bug", "idea", "question"].map((k) => `<option value="${k}" ${k === kind ? "selected" : ""}>${k}</option>`).join("")}
+          ${["task", "bug"].map((k) => `<option value="${k}" ${k === kind ? "selected" : ""}>${k}</option>`).join("")}
           ${human ? `<option value="epic">epic (container)</option>` : ""}
         </select></div>
         <div class="field grow"><label>Status</label><select name="status">
@@ -1045,9 +1185,10 @@
     formModal("New actor", `
       ${fieldHtml("Handle", "handle", { required: true, placeholder: "builder-1", hint: "lowercase letters, digits, . _ -" })}
       <div class="field"><label>Kind</label><select name="kind"><option value="agent">agent</option><option value="runner">runner</option><option value="human">human</option></select></div>
+      <div class="field"><label>Role</label><select name="role"><option value="">builder/reviewer (default)</option><option value="planner">planner (plan projects into tasks)</option></select></div>
       ${fieldHtml("Display name", "display_name", { placeholder: "Builder 1" })}
     `, async () => {
-      const created = await api("POST", "/api/actors", { handle: fieldVal("handle"), kind: fieldVal("kind"), display_name: fieldVal("display_name") });
+      const created = await api("POST", "/api/actors", { handle: fieldVal("handle"), kind: fieldVal("kind"), role: fieldVal("role") || null, display_name: fieldVal("display_name") });
       closeModal();
       modal("Actor created — copy token now", `<p>Token for <b>${esc(created.handle)}</b> (${esc(created.kind)}):</p><pre class="code">${esc(created.token)}</pre><p class="help">This token is shown once; store it securely.</p>`, { foot: `<button class="btn" data-action="close-modal">Done</button>` });
       if (state.view === "admin") renderAdmin();

@@ -64,6 +64,19 @@ def cmd_init(args: argparse.Namespace) -> int:
         if args.demo_data:
             with db.transaction(conn):
                 out["demo"] = service.create_demo_data(conn, service._get_actor_by_handle(conn, operator["handle"]))
+        if getattr(args, "create_planners", 0):
+            for i in range(1, args.create_planners + 1):
+                handle = f"planner-{i}"
+                if service._get_actor_by_handle(conn, handle) is None:
+                    created_p = service.create_actor(conn, handle, "agent", f"Planner {i}", role="planner")
+                    pf = os.path.join(os.path.dirname(token_file), handle + ".token")
+                    with open(pf, "w", encoding="utf-8") as fh:
+                        fh.write(created_p["token"] + "\n")
+                    try:
+                        os.chmod(pf, 0o600)
+                    except OSError:
+                        pass
+                    out.setdefault("planners", []).append({"handle": handle, "token_file": pf})
         if args.create_workers:
             for i in range(1, args.create_workers + 1):
                 handle = f"builder-{i}"
@@ -101,7 +114,7 @@ def cmd_actor(args: argparse.Namespace) -> int:
     conn = db.connect(paths["db_path"])
     try:
         if args.actor_cmd == "create":
-            created = service.create_actor(conn, args.handle, args.kind, args.display_name)
+            created = service.create_actor(conn, args.handle, args.kind, args.display_name, role=getattr(args, "role", None))
             if args.token_file:
                 os.makedirs(os.path.dirname(os.path.abspath(args.token_file)), exist_ok=True)
                 with open(args.token_file, "w", encoding="utf-8") as fh:
@@ -378,6 +391,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--demo-data", action="store_true")
     p_init.add_argument("--create-workers", type=int, default=0)
     p_init.add_argument("--create-reviewers", type=int, default=0)
+    p_init.add_argument("--create-planners", type=int, default=0)
     p_init.set_defaults(func=cmd_init)
 
     p_serve = sub.add_parser("serve", help="run HTTP API + UI + proxy + agent runtime")
@@ -393,7 +407,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_local(p_actor)
     asub = p_actor.add_subparsers(dest="actor_cmd", required=True)
     a = asub.add_parser("create")
-    a.add_argument("handle"); a.add_argument("--kind", choices=["human", "agent", "runner"], default="agent"); a.add_argument("--display-name"); a.add_argument("--token-file")
+    a.add_argument("handle"); a.add_argument("--kind", choices=["human", "agent", "runner"], default="agent"); a.add_argument("--display-name"); a.add_argument("--token-file"); a.add_argument("--role", choices=["planner"])
     asub.add_parser("list")
     a = asub.add_parser("rotate"); a.add_argument("handle"); a.add_argument("--token-file")
     a = asub.add_parser("disable"); a.add_argument("handle")

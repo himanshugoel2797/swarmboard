@@ -3,16 +3,22 @@
 ## Hierarchy
 
 ```
+Ideas (seed pool: scope=project for new/existing projects; scope=task for a task inside a project)
+  ├── promote project idea ──► Project + default board + plan card (kind=plan)
+  └── promote task idea    ──► linked task card (promoted_from edge)
+
 Project (repo, base branch, setup/test/lint, protected paths, merge target, default model/tools)
   └── Board (flat; columns + WIP limits; one or more per project)
-        └── Card (kind: task | bug | idea | question | epic)
+        └── Card (kind: task | bug | epic | plan)
               ├── epic (container, non-claimable) ──► leaf tasks/bugs (claimable)
+              ├── plan (claimable only by planner agents; planning work card)
               └── edges to other cards/comments/attempts/artifacts/verifications/actors
 ```
 
 - **No nested boards.** Projects hold flat boards; cards have at most 2 levels (epic → leaf). Deeper breakdown = split into sibling leaves or add an explicit integration leaf.
 - Parent epics derive status from children (`Needs Improvement`/`Blocked` propagate; any `In Progress`; any `Pending Review`; all Done/Cancelled/Promoted → `Done`) and expose progress `done/total`. WIP limits count non-epic cards.
-- `idea`/`question` cards are non-claimable, live on an Ideas view (or any board). **Promotion** creates a new linked `task` card (`promoted_from`/`promoted_to` edges, acceptance criteria + verification instructions required) and marks the idea `Promoted`; history stays on the idea.
+- **Ideas are seeds, not cards** (`ideas` table): `scope='project'` with `project_id NULL` = seed for a new project ("let's build a tetris game"); `scope='project'` with `project_id` = project-level idea; `scope='task'` with `project_id` (+ optional board/epic) = task seed ("add red squares to tetris"). Anyone (agents/humans) can capture/comment/dismiss; threaded `idea_comments`; graph edges (`authored_by`, `about`, `promoted_from`/`promoted_to`). **Promotion** (humans or planner agents): project idea → new project + default board + plan card (`request_plan`, default true) linked via `promoted_from`; task idea → new linked Pending task card (acceptance criteria + verification instructions required). Idea marked `Promoted` with `promoted_type`/`promoted_id`; history/comments stay.
+- **Planning a project** (`kind=plan` cards): `POST /api/projects/{id}/plan` (human/planner, or UI "Plan project") ensures a board and creates a Pending `plan` card with plan acceptance criteria/verification instructions (idempotent while an active plan card exists). Only planner agents (actor `role='planner'`, worker `role: planner`) can claim plan cards. The planner inspects project description/repo workspace/existing cards and uses planner tools (`board_create_epic`, `board_create_task`, `board_link_cards`, `finish_task`) to create optional epics + leaf tasks with acceptance criteria, verification instructions, priorities and dependencies; tasks are created `Pending` (planner may also approve Backlog→Pending). Planner work is a normal attempt with canonical transcript/artifacts; success → `Pending Review`; a **fresh reviewer** verifies the plan (tasks exist, actionable, criteria/verification present, matches description, no code/protected-path changes) → `Done` or `Needs Improvement` (planner resumes). Builders then claim the planned tasks.
 - Projects are admin/operator-managed (human actors only); agents read project info via card detail (`GET /api/cards/{id}` includes `project`).
 
 ## Interaction graph

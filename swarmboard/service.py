@@ -48,11 +48,15 @@ EDGE_KINDS = (
     "compacted_from",
     "references",
     "mentions",
+    "plan_for",
 )
 LINK_CARD_KINDS = ("needs", "blocks", "related", "duplicate_of", "derived_from")
-NODE_TYPES = ("project", "board", "card", "comment", "attempt", "artifact", "verification", "actor")
+NODE_TYPES = ("project", "board", "card", "comment", "idea", "idea_comment", "attempt", "artifact", "verification", "actor")
 ATTEMPT_STATUSES = ("running", "succeeded", "failed", "cancelled", "preempted", "verified", "needs_improvement")
 FINAL_ATTEMPT_STATUSES = ("succeeded", "failed", "cancelled", "preempted", "verified", "needs_improvement")
+IDEA_STATUSES = ("Open", "Promoted", "Dismissed")
+PLAN_ACCEPTANCE = "Project plan contains concrete, actionable tasks (max 2 levels: optional epics + leaf tasks), each with acceptance criteria and verification instructions, priorities/dependencies where relevant, and matches the project description."
+PLAN_VERIFICATION = "Fresh reviewer checks that the plan tasks exist on the project board, are actionable and consistent with the project description, have acceptance criteria and verification instructions, and that no protected paths/code were modified by planning."
 
 
 class ApiError(Exception):
@@ -91,10 +95,23 @@ def _actor_public(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | 
     return {
         "id": d["id"],
         "kind": d["kind"],
+        "role": d.get("role"),
         "handle": d["handle"],
         "display_name": d.get("display_name"),
         "created_at": d.get("created_at"),
     }
+
+
+def _is_planner(actor: sqlite3.Row | dict[str, Any] | None) -> bool:
+    if actor is None:
+        return False
+    d = dict(actor)
+    return d.get("kind") == "agent" and d.get("role") == "planner"
+
+
+def _require_human_or_planner(actor: sqlite3.Row) -> None:
+    if actor["kind"] != "human" and not _is_planner(actor):
+        raise ApiError(403, "forbidden", "only human/maintainer or planner actors can perform this action")
 
 
 def _project_public(row: sqlite3.Row) -> dict[str, Any]:
@@ -241,18 +258,24 @@ def _require_human(actor: sqlite3.Row) -> None:
 # actors & auth
 
 
-def create_actor(conn: sqlite3.Connection, handle: str, kind: str, display_name: str | None = None) -> dict[str, Any]:
+def create_actor(conn: sqlite3.Connection, handle: str, kind: str, display_name: str | None = None, role: str | None = None) -> dict[str, Any]:
     handle = (handle or "").strip().lower()
     if kind not in ACTOR_KINDS:
         raise ApiError(400, "invalid_actor_kind", f"kind must be one of {ACTOR_KINDS}")
+    if role in ("", None):
+        role = None
+    if role not in (None, "planner"):
+        raise ApiError(400, "invalid_role", "role must be null or 'planner'")
+    if role == "planner" and kind != "agent":
+        raise ApiError(400, "invalid_role", "planner role is only valid for agent actors")
     if not HANDLE_RE.match(handle):
         raise ApiError(400, "invalid_handle", "handle must match ^[a-z0-9][a-z0-9._-]{1,63}$")
     if _get_actor_by_handle(conn, handle) is not None:
         raise ApiError(409, "actor_exists", f"actor '{handle}' already exists")
     token = _new_token("sb_")
     cur = conn.execute(
-        "INSERT INTO actors (kind, handle, display_name, token_hash, created_at) VALUES (?,?,?,?,?)",
-        (kind, handle, display_name or handle, _hash_token(token), db.now()),
+        "INSERT INTO actors (kind, role, handle, display_name, token_hash, created_at) VALUES (?,?,?,?,?,?)",
+        (kind, role, handle, display_name or handle, _hash_token(token), db.now()),
     )
     row = _get_actor_row(conn, int(cur.lastrowid))
     assert row is not None
@@ -264,7 +287,7 @@ def create_actor(conn: sqlite3.Connection, handle: str, kind: str, display_name:
 
 def create_actor_from_api(conn: sqlite3.Connection, actor: sqlite3.Row, payload: dict[str, Any]) -> dict[str, Any]:
     _require_human(actor)
-    return create_actor(conn, payload.get("handle", ""), payload.get("kind", "agent"), payload.get("display_name"))
+    return create_actor(conn, payload.get("handle", ""), payload.get("kind", "agent"), payload.get("display_name"), role=payload.get("role"))
 
 
 def authenticate(conn: sqlite3.Connection, token: str | None) -> sqlite3.Row:
@@ -349,7 +372,7 @@ def create_project(
     default_model: str = "",
     default_tools: list[str] | None = None,
 ) -> dict[str, Any]:
-    _require_human(actor)
+    _require_human_or_planner(actor)
     name = (name or "").strip()
     if not name:
         raise ApiError(400, "invalid_name", "project name is required")
@@ -432,6 +455,20 @@ def get_project(conn: sqlite3.Connection, project_id: int) -> dict[str, Any]:
     d = _project_public(row)
     boards = conn.execute("SELECT * FROM boards WHERE project_id=? ORDER BY id", (project_id,)).fetchall()
     d["boards"] = [_board_public(b) for b in boards]
+    plan_rows = conn.execute(
+        """SELECT c.* FROM cards c JOIN boards b ON b.id=c.board_id
+           WHERE b.project_id=? AND c.kind='plan' ORDER BY c.id DESC LIMIT 20""",
+        (int(project_id),),
+    ).fetchall()
+    plan_cards = []
+    for r in plan_rows:
+        plan_cards.append({"id": r["id"], "title": r["title"], "status": r["status"], "board_id": r["board_id"], "created_at": r["created_at"], "updated_at": r["updated_at"], "result_summary": r["result_summary"]})
+    d["plan_cards"] = plan_cards
+    latest = plan_cards[0] if plan_cards else None
+    mapping = {"Pending": "requested", "In Progress": "planning", "Pending Review": "in_review", "Needs Improvement": "needs_improvement", "Done": "planned", "Cancelled": "cancelled", "Blocked": "blocked", "Backlog": "requested"}
+    d["plan_status"] = mapping.get(latest["status"], "requested") if latest else "unplanned"
+    d["latest_plan_card"] = latest
+    d["open_ideas"] = int(conn.execute("SELECT COUNT(*) FROM ideas WHERE project_id=? AND status='Open'", (int(project_id),)).fetchone()[0])
     return d
 
 
@@ -446,7 +483,7 @@ def create_board(
     columns: list[str] | None = None,
     wip_limits: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    _require_human(actor)
+    _require_human_or_planner(actor)
     _get_project_row(conn, project_id)
     name = (name or "").strip()
     if not name:
@@ -565,6 +602,14 @@ def _node_label(conn: sqlite3.Connection, node_type: str, node_id: int) -> dict[
         row = conn.execute("SELECT id, card_id, result FROM verifications WHERE id=?", (node_id,)).fetchone()
         if row:
             return {"type": "verification", "id": node_id, "title": f"Verification {row['result']}", "result": row["result"], "card_id": row["card_id"]}
+    elif node_type == "idea":
+        row = conn.execute("SELECT id, title, status, scope FROM ideas WHERE id=?", (node_id,)).fetchone()
+        if row:
+            return {"type": "idea", "id": node_id, "title": row["title"], "status": row["status"], "scope": row["scope"]}
+    elif node_type == "idea_comment":
+        row = conn.execute("SELECT id, idea_id, body FROM idea_comments WHERE id=?", (node_id,)).fetchone()
+        if row:
+            return {"type": "idea_comment", "id": node_id, "title": (row["body"] or "")[:80], "idea_id": row["idea_id"]}
     return {"type": node_type, "id": node_id, "title": f"{node_type} #{node_id}"}
 
 
@@ -712,8 +757,11 @@ def create_card(
         raise ApiError(400, "invalid_title", "card title is required")
     if kind not in db.CARD_KINDS:
         raise ApiError(400, "invalid_kind", f"kind must be one of {db.CARD_KINDS}")
-    if kind == "epic" and actor["kind"] != "human":
-        raise ApiError(403, "forbidden", "only human/maintainer actors can create epics")
+    privileged = actor["kind"] == "human" or _is_planner(actor)
+    if kind == "epic" and not privileged:
+        raise ApiError(403, "forbidden", "only human/maintainer or planner actors can create epics")
+    if kind == "plan" and not privileged:
+        raise ApiError(403, "forbidden", "only human/maintainer or planner actors can create plan cards")
     parent_row = None
     if parent_card_id is not None:
         parent_row = _get_card_row(conn, int(parent_card_id))
@@ -723,28 +771,33 @@ def create_card(
             raise ApiError(400, "parent_must_be_epic", "only epic cards can be parents (max 2 task levels)")
         if parent_row["parent_card_id"] is not None:
             raise ApiError(400, "invalid_parent", "max 2 task levels: epic -> leaf task")
-        if kind == "epic":
-            raise ApiError(400, "invalid_parent", "epics cannot be children")
+        if kind in ("epic", "plan"):
+            raise ApiError(400, "invalid_parent", f"{kind} cards cannot be children")
+    if kind in ("epic", "plan") and parent_card_id is not None:
+        raise ApiError(400, "invalid_parent", f"{kind} cards cannot have a parent")
     if labels is None:
         labels = []
     if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
         raise ApiError(400, "invalid_labels", "labels must be a list of non-empty strings")
-    requested_status = status or "Backlog"
+    if kind == "plan":
+        requested_status = status or "Pending"
+        if requested_status != "Pending":
+            raise ApiError(400, "invalid_status", "plan cards must be created Pending")
+    else:
+        requested_status = status or "Backlog"
     if requested_status not in db.STATUSES:
         raise ApiError(400, "invalid_status", f"status must be one of {db.STATUSES}")
-    if actor["kind"] != "human":
+    if not privileged:
         if requested_status != "Backlog":
-            raise ApiError(403, "forbidden_status", "agents may only create Backlog proposals/ideas")
-        if kind == "epic":
-            raise ApiError(403, "forbidden", "agents cannot create epics")
+            raise ApiError(403, "forbidden_status", "agents may only create Backlog proposals (promote Backlog via planner/human)")
     if requested_status == "Pending":
         if not acceptance_criteria.strip():
             raise ApiError(400, "missing_acceptance_criteria", "Pending tasks require acceptance_criteria")
         if not verification_instructions.strip():
             raise ApiError(400, "missing_verification_instructions", "Pending tasks require verification_instructions")
         _check_wip(conn, board, "Pending")
-    if kind in ("idea", "question", "epic") and requested_status == "Pending":
-        raise ApiError(400, "invalid_status", f"{kind} cards cannot be Pending/claimable")
+    if kind == "epic" and requested_status == "Pending":
+        raise ApiError(400, "invalid_status", "epic cards are containers (rollup status derived from children)")
     if sort_key is None:
         row = conn.execute("SELECT COALESCE(MAX(sort_key), 0) AS m FROM cards WHERE board_id=?", (board_id,)).fetchone()
         sort_key = float(row["m"]) + 1.0
@@ -864,7 +917,7 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
 
 
 def approve_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int) -> dict[str, Any]:
-    _require_human(actor)
+    _require_human_or_planner(actor)
     row = _get_card_row(conn, card_id)
     if row["status"] != "Backlog":
         raise ApiError(409, "invalid_transition", f"only Backlog cards can be approved (currently {row['status']})")
@@ -888,35 +941,361 @@ def approve_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int) -> 
     return _card_public(conn, _get_card_row(conn, card_id))
 
 
+# ---------------------------------------------------------------------------
+# ideas (seeds for projects and tasks) + project planning
+
+
+def _get_idea_row(conn: sqlite3.Connection, idea_id: int) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM ideas WHERE id=?", (int(idea_id),)).fetchone()
+    if row is None:
+        raise ApiError(404, "idea_not_found", f"idea {idea_id} not found")
+    return row
+
+
+def _idea_public(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["labels"] = db.json_load(d.get("labels"), [])
+    d["author"] = _actor_public(_get_actor_row(conn, d["created_by"])) if d.get("created_by") is not None else None
+    return d
+
+
+def create_idea(
+    conn: sqlite3.Connection,
+    actor: sqlite3.Row,
+    title: str,
+    description: str = "",
+    *,
+    scope: str = "task",
+    project_id: int | None = None,
+    board_id: int | None = None,
+    parent_card_id: int | None = None,
+    labels: list[str] | None = None,
+    priority: int = 0,
+) -> dict[str, Any]:
+    """Capture an idea/seed. scope='project' (project_id None => seed for a new project; or an existing project)
+    or scope='task' (seed for a task inside project_id, optional board/epic). Any actor may capture ideas."""
+    title = (title or "").strip()
+    if not title:
+        raise ApiError(400, "invalid_title", "idea title is required")
+    if scope not in ("project", "task"):
+        raise ApiError(400, "invalid_scope", "scope must be 'project' or 'task'")
+    if board_id is not None:
+        board = _get_board_row(conn, int(board_id))
+        if project_id is None:
+            project_id = int(board["project_id"])
+        elif int(board["project_id"]) != int(project_id):
+            raise ApiError(400, "invalid_board", "board does not belong to project")
+    if project_id is not None:
+        _get_project_row(conn, int(project_id))
+    if scope == "task" and project_id is None:
+        raise ApiError(400, "missing_project", "task-scoped ideas require project_id (or board_id)")
+    if parent_card_id is not None:
+        parent = _get_card_row(conn, int(parent_card_id))
+        if parent["kind"] != "epic":
+            raise ApiError(400, "parent_must_be_epic", "idea parent must be an epic card")
+        if project_id is not None:
+            pboard = _get_board_row(conn, int(parent["board_id"]))
+            if int(pboard["project_id"]) != int(project_id):
+                raise ApiError(400, "invalid_parent", "parent epic is not in the same project")
+        elif scope == "task":
+            raise ApiError(400, "missing_project", "parent epic requires project context")
+        if board_id is None:
+            board_id = int(parent["board_id"])
+    if labels is None:
+        labels = []
+    if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
+        raise ApiError(400, "invalid_labels", "labels must be a list of non-empty strings")
+    ts = db.now()
+    cur = conn.execute(
+        """INSERT INTO ideas (scope, project_id, board_id, parent_card_id, title, description, labels, priority, status, created_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (scope, int(project_id) if project_id is not None else None, int(board_id) if board_id is not None else None,
+         int(parent_card_id) if parent_card_id is not None else None, title, description or "", db.json_dump(labels), int(priority or 0), "Open", actor["id"], ts, ts),
+    )
+    idea_id = int(cur.lastrowid)
+    _edge_add(conn, "actor", actor["id"], "idea", idea_id, "authored_by", actor["id"])
+    if project_id is not None:
+        _edge_add(conn, "idea", idea_id, "project", int(project_id), "about", actor["id"])
+    if board_id is not None:
+        _edge_add(conn, "idea", idea_id, "board", int(board_id), "about", actor["id"])
+    if parent_card_id is not None:
+        _edge_add(conn, "idea", idea_id, "card", int(parent_card_id), "about", actor["id"])
+    _fts_set(conn, "idea", idea_id, f"{title}\n{description or ''}")
+    _log_event(conn, actor_id=actor["id"], type_="idea_created", payload={"idea_id": idea_id, "title": title, "scope": scope, "project_id": project_id})
+    return _idea_public(conn, _get_idea_row(conn, idea_id))
+
+
+def list_ideas(
+    conn: sqlite3.Connection,
+    *,
+    project_id: int | None = None,
+    scope: str | None = None,
+    status: str | None = None,
+    include_new_projects: bool = False,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if scope is not None:
+        if scope not in ("project", "task"):
+            raise ApiError(400, "invalid_scope", "scope must be 'project' or 'task'")
+        where.append("scope=?")
+        params.append(scope)
+    if status is not None:
+        if status not in IDEA_STATUSES:
+            raise ApiError(400, "invalid_status", f"status must be one of {IDEA_STATUSES}")
+        where.append("status=?")
+        params.append(status)
+    if project_id is not None:
+        if include_new_projects:
+            where.append("(project_id=? OR (scope='project' AND project_id IS NULL))")
+            params.append(int(project_id))
+        else:
+            where.append("project_id=?")
+            params.append(int(project_id))
+    elif include_new_projects:
+        where.append("(scope='project' AND project_id IS NULL)")
+    sql = "SELECT * FROM ideas"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY priority DESC, updated_at DESC, id DESC LIMIT ?"
+    params.append(max(1, min(int(limit), 1000)))
+    return [_idea_public(conn, r) for r in conn.execute(sql, params).fetchall()]
+
+
+def _idea_comments(conn: sqlite3.Connection, idea_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT cm.*, a.handle AS author_handle, a.display_name AS author_display_name
+           FROM idea_comments cm LEFT JOIN actors a ON a.id=cm.author_id WHERE cm.idea_id=? ORDER BY cm.id""",
+        (idea_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["author"] = {"id": r["author_id"], "handle": r["author_handle"], "display_name": r["author_display_name"]} if r["author_id"] is not None else None
+        out.append(d)
+    return out
+
+
+def get_idea_detail(conn: sqlite3.Connection, idea_id: int) -> dict[str, Any]:
+    row = _get_idea_row(conn, idea_id)
+    idea = _idea_public(conn, row)
+    if idea.get("project_id") is not None:
+        try:
+            p = _get_project_row(conn, int(idea["project_id"]))
+            idea["project"] = {"id": p["id"], "name": p["name"], "slug": p["slug"]}
+        except ApiError:
+            idea["project"] = None
+    else:
+        idea["project"] = None
+    if idea.get("promoted_type") and idea.get("promoted_id"):
+        idea["promoted"] = _node_label(conn, "project" if idea["promoted_type"] == "project" else "card", int(idea["promoted_id"]))
+    else:
+        idea["promoted"] = None
+    edges_out = conn.execute("SELECT * FROM edges WHERE src_type='idea' AND src_id=? ORDER BY id", (idea_id,)).fetchall()
+    edges_in = conn.execute("SELECT * FROM edges WHERE dst_type='idea' AND dst_id=? ORDER BY id", (idea_id,)).fetchall()
+    idea["edges"] = {
+        "outgoing": [dict(_edge_public(conn, e), node=_node_label(conn, e["dst_type"], int(e["dst_id"]))) for e in edges_out],
+        "incoming": [dict(_edge_public(conn, e), node=_node_label(conn, e["src_type"], int(e["src_id"]))) for e in edges_in],
+    }
+    idea["comments"] = _idea_comments(conn, idea_id)
+    return idea
+
+
+def update_idea(conn: sqlite3.Connection, actor: sqlite3.Row, idea_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+    row = _get_idea_row(conn, idea_id)
+    if actor["kind"] != "human" and not _is_planner(actor) and row["created_by"] != actor["id"]:
+        raise ApiError(403, "forbidden", "only the idea author, a planner, or a human can edit an idea")
+    if row["status"] != "Open":
+        raise ApiError(409, "invalid_state", f"idea is {row['status']} and cannot be edited")
+    allowed = {"title", "description", "labels", "priority"}
+    unknown = set(fields) - allowed
+    if unknown:
+        raise ApiError(400, "invalid_fields", f"unsupported fields: {sorted(unknown)}")
+    updates: dict[str, Any] = {}
+    if "title" in fields:
+        title = str(fields["title"] or "").strip()
+        if not title:
+            raise ApiError(400, "invalid_title", "idea title cannot be empty")
+        updates["title"] = title
+    if "description" in fields:
+        updates["description"] = str(fields["description"] or "")
+    if "labels" in fields:
+        labels = fields["labels"]
+        if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
+            raise ApiError(400, "invalid_labels", "labels must be a list of non-empty strings")
+        updates["labels"] = db.json_dump(labels)
+    if "priority" in fields:
+        updates["priority"] = int(fields["priority"] or 0)
+    if not updates:
+        return _idea_public(conn, row)
+    updates["updated_at"] = db.now()
+    sets = ", ".join(f"{k}=?" for k in updates)
+    conn.execute(f"UPDATE ideas SET {sets} WHERE id=?", list(updates.values()) + [idea_id])
+    updated = _get_idea_row(conn, idea_id)
+    _fts_set(conn, "idea", idea_id, f"{updated['title']}\n{updated['description'] or ''}")
+    return _idea_public(conn, updated)
+
+
+def add_idea_comment(conn: sqlite3.Connection, actor: sqlite3.Row, idea_id: int, body: str, reply_to: int | None = None) -> dict[str, Any]:
+    _get_idea_row(conn, idea_id)
+    body = (body or "").strip()
+    if not body:
+        raise ApiError(400, "invalid_body", "comment body is required")
+    if reply_to is not None:
+        parent = conn.execute("SELECT id, idea_id FROM idea_comments WHERE id=?", (int(reply_to),)).fetchone()
+        if parent is None or int(parent["idea_id"]) != int(idea_id):
+            raise ApiError(400, "invalid_reply_to", "reply_to must reference a comment on the same idea")
+    cur = conn.execute("INSERT INTO idea_comments (idea_id, author_id, reply_to, body, created_at) VALUES (?,?,?,?,?)", (idea_id, actor["id"], reply_to, body, db.now()))
+    comment_id = int(cur.lastrowid)
+    _edge_add(conn, "idea_comment", comment_id, "idea", idea_id, "discusses", actor["id"])
+    _edge_add(conn, "actor", actor["id"], "idea_comment", comment_id, "authored_by", actor["id"])
+    if reply_to is not None:
+        _edge_add(conn, "idea_comment", comment_id, "idea_comment", int(reply_to), "replies_to", actor["id"])
+    _fts_set(conn, "idea_comment", comment_id, body)
+    row = conn.execute(
+        "SELECT cm.*, a.handle AS author_handle, a.display_name AS author_display_name FROM idea_comments cm LEFT JOIN actors a ON a.id=cm.author_id WHERE cm.id=?",
+        (comment_id,),
+    ).fetchone()
+    d = dict(row)
+    d["author"] = {"id": row["author_id"], "handle": row["author_handle"], "display_name": row["author_display_name"]}
+    return d
+
+
+def dismiss_idea(conn: sqlite3.Connection, actor: sqlite3.Row, idea_id: int, reason: str = "") -> dict[str, Any]:
+    row = _get_idea_row(conn, idea_id)
+    if actor["kind"] != "human" and not _is_planner(actor) and row["created_by"] != actor["id"]:
+        raise ApiError(403, "forbidden", "only the idea author, a planner, or a human can dismiss an idea")
+    if row["status"] != "Open":
+        raise ApiError(409, "invalid_state", f"idea is already {row['status']}")
+    conn.execute("UPDATE ideas SET status='Dismissed', updated_at=? WHERE id=?", (db.now(), idea_id))
+    _log_event(conn, actor_id=actor["id"], type_="idea_dismissed", payload={"idea_id": idea_id, "reason": reason})
+    return _idea_public(conn, _get_idea_row(conn, idea_id))
+
+
+def create_plan_request(conn: sqlite3.Connection, actor: sqlite3.Row, project_id: int, *, title: str | None = None, description: str | None = None) -> dict[str, Any]:
+    """Request planning for a project: ensures a board and creates a kind='plan' card (Pending) on it."""
+    _require_human_or_planner(actor)
+    project = _get_project_row(conn, int(project_id))
+    boards = list_boards(conn, int(project_id))
+    if not boards:
+        board = create_board(conn, actor, int(project_id), "Main", description="Default project board")
+        boards = [board]
+    board_id = int(boards[0]["id"])
+    # reuse an existing active plan card if present
+    active = conn.execute(
+        """SELECT c.* FROM cards c JOIN boards b ON b.id=c.board_id
+           WHERE b.project_id=? AND c.kind='plan' AND c.status NOT IN ('Done','Cancelled') ORDER BY c.id DESC LIMIT 1""",
+        (int(project_id),),
+    ).fetchone()
+    if active is not None:
+        return {"plan_card": _card_public(conn, active), "created": False, "board_id": int(active["board_id"]), "project_id": int(project_id)}
+    desc = description or (
+        f"Create an actionable project plan for '{project['name']}'.\n\nProject description:\n{project['description'] or '(none)'}\n\n"
+        f"Repository: {project['repo_path'] or project['repo_url'] or '(none)'} (base branch {project['base_branch']})\n"
+        f"Test command: {project['test_command'] or '(none)'}\nProtected paths: {', '.join(db.json_load(project['protected_paths'], [])) or '(none)'}\n\n"
+        "Inspect the repository/workspace and existing cards, then create optional epics and leaf tasks with concrete acceptance criteria and verification instructions, priorities and dependencies. Do not write code."
+    )
+    card = create_card(
+        conn,
+        actor,
+        board_id,
+        title or f"Plan project: {project['name']}",
+        kind="plan",
+        description=desc,
+        acceptance_criteria=PLAN_ACCEPTANCE,
+        verification_instructions=PLAN_VERIFICATION,
+        status="Pending",
+        priority=10,
+        labels=["planning"],
+    )
+    _edge_add(conn, "card", int(card["id"]), "project", int(project_id), "plan_for", actor["id"])
+    _log_event(conn, card_id=int(card["id"]), actor_id=actor["id"], type_="plan_requested", payload={"project_id": int(project_id)})
+    return {"plan_card": card, "created": True, "board_id": board_id, "project_id": int(project_id)}
+
+
 def promote_idea(
     conn: sqlite3.Connection,
     actor: sqlite3.Row,
     idea_id: int,
     *,
+    target: str | None = None,
     title: str | None = None,
     description: str | None = None,
-    acceptance_criteria: str,
-    verification_instructions: str,
+    acceptance_criteria: str = "",
+    verification_instructions: str = "",
     priority: int = 0,
     labels: list[str] | None = None,
     board_id: int | None = None,
     parent_card_id: int | None = None,
+    project_fields: dict[str, Any] | None = None,
+    request_plan: bool = True,
 ) -> dict[str, Any]:
-    _require_human(actor)
-    idea = _get_card_row(conn, idea_id)
-    if idea["kind"] not in ("idea", "question"):
-        raise ApiError(400, "invalid_kind", "only idea/question cards can be promoted")
-    if idea["status"] == "Promoted":
-        raise ApiError(409, "already_promoted", "idea is already Promoted")
+    """Promote an idea seed: target='task' creates a linked Pending task; target='project' creates a linked
+    project (+ default board + plan card when request_plan). Allowed for humans and planner actors."""
+    _require_human_or_planner(actor)
+    idea = _get_idea_row(conn, idea_id)
+    if idea["status"] != "Open":
+        raise ApiError(409, "invalid_state", f"idea is {idea['status']} and cannot be promoted")
+    if target is None:
+        target = "project" if (idea["scope"] == "project" and idea["project_id"] is None) else "task"
+    if target not in ("project", "task"):
+        raise ApiError(400, "invalid_target", "target must be 'project' or 'task'")
+    ts = db.now()
+    if target == "project":
+        fields = dict(project_fields or {})
+        name = str(fields.get("name") or title or idea["title"]).strip()
+        if not name:
+            raise ApiError(400, "invalid_name", "project name is required")
+        project = create_project(
+            conn,
+            actor,
+            name,
+            slug=fields.get("slug"),
+            description=str(fields.get("description") or description or idea["description"] or ""),
+            repo_path=str(fields.get("repo_path") or ""),
+            repo_url=str(fields.get("repo_url") or ""),
+            base_branch=str(fields.get("base_branch") or "main"),
+            setup_command=str(fields.get("setup_command") or ""),
+            test_command=str(fields.get("test_command") or ""),
+            lint_command=str(fields.get("lint_command") or ""),
+            protected_paths=fields.get("protected_paths"),
+            merge_target=str(fields.get("merge_target") or "main"),
+            default_model=str(fields.get("default_model") or ""),
+            default_tools=fields.get("default_tools"),
+        )
+        board = create_board(conn, actor, int(project["id"]), str(fields.get("board_name") or "Main"), description="Default project board")
+        _edge_add(conn, "project", int(project["id"]), "idea", idea_id, "promoted_from", actor["id"])
+        _edge_add(conn, "idea", idea_id, "project", int(project["id"]), "promoted_to", actor["id"])
+        conn.execute(
+            "UPDATE ideas SET status='Promoted', promoted_type='project', promoted_id=?, updated_at=? WHERE id=?",
+            (int(project["id"]), ts, idea_id),
+        )
+        _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "project", "project_id": int(project["id"])})
+        out: dict[str, Any] = {"idea": _idea_public(conn, _get_idea_row(conn, idea_id)), "project": project, "board": board, "plan_card": None}
+        if request_plan:
+            plan = create_plan_request(conn, actor, int(project["id"]))
+            out["plan_card"] = plan["plan_card"]
+        return out
+    # target == task
+    project_id = idea["project_id"]
+    if project_id is None:
+        raise ApiError(400, "missing_project", "task promotion requires an idea scoped to an existing project")
     if not acceptance_criteria.strip():
         raise ApiError(400, "missing_acceptance_criteria", "promotion requires acceptance_criteria")
     if not verification_instructions.strip():
         raise ApiError(400, "missing_verification_instructions", "promotion requires verification_instructions")
-    target_board = int(board_id) if board_id is not None else int(idea["board_id"])
+    if board_id is None and idea["board_id"] is not None:
+        board_id = int(idea["board_id"])
+    if board_id is None:
+        boards = list_boards(conn, int(project_id))
+        if not boards:
+            raise ApiError(409, "no_board", "project has no board; create one first")
+        board_id = int(boards[0]["id"])
     task = create_card(
         conn,
         actor,
-        target_board,
+        int(board_id),
         (title or idea["title"]).strip(),
         kind="task",
         parent_card_id=parent_card_id if parent_card_id is not None else idea["parent_card_id"],
@@ -924,16 +1303,15 @@ def promote_idea(
         acceptance_criteria=acceptance_criteria,
         verification_instructions=verification_instructions,
         status="Pending",
-        priority=priority,
+        priority=priority if priority else int(idea["priority"] or 0),
         labels=labels if labels is not None else db.json_load(idea["labels"], []),
     )
-    _edge_add(conn, "card", int(task["id"]), "card", idea_id, "promoted_from", actor["id"])
-    _edge_add(conn, "card", idea_id, "card", int(task["id"]), "promoted_to", actor["id"])
-    conn.execute("UPDATE cards SET status='Promoted', updated_at=?, version=version+1 WHERE id=?", (db.now(), idea_id))
-    _log_event(conn, card_id=idea_id, actor_id=actor["id"], type_="promoted", payload={"task_id": int(task["id"])})
+    _edge_add(conn, "card", int(task["id"]), "idea", idea_id, "promoted_from", actor["id"])
+    _edge_add(conn, "idea", idea_id, "card", int(task["id"]), "promoted_to", actor["id"])
+    conn.execute("UPDATE ideas SET status='Promoted', promoted_type='task', promoted_id=?, updated_at=? WHERE id=?", (int(task["id"]), ts, idea_id))
     _log_event(conn, card_id=int(task["id"]), actor_id=actor["id"], type_="promoted_from", payload={"idea_id": idea_id})
-    _rollup_epic(conn, idea["parent_card_id"], actor["id"])
-    return {"idea": _card_public(conn, _get_card_row(conn, idea_id)), "task": task}
+    _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "task", "task_id": int(task["id"])})
+    return {"idea": _idea_public(conn, _get_idea_row(conn, idea_id)), "task": task}
 
 
 def block_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, reason: str = "") -> dict[str, Any]:
@@ -1048,7 +1426,10 @@ def claim_card(
         row = _get_card_row(conn, card_id)
         if row["status"] != "Pending":
             raise ApiError(409, "invalid_transition", f"only Pending tasks can be claimed (currently {row['status']})")
-        if not _is_claimable_kind(row["kind"]):
+        if row["kind"] == "plan":
+            if not _is_planner(actor):
+                raise ApiError(409, "not_claimable", "plan cards can only be claimed by planner agents")
+        elif not _is_claimable_kind(row["kind"]):
             raise ApiError(409, "not_claimable", f"{row['kind']} cards are not claimable")
         if row["parent_card_id"] is not None:
             parent = _get_card_row(conn, int(row["parent_card_id"]))
@@ -1062,7 +1443,7 @@ def claim_card(
         if row["owner_id"] is not None and row["lease_expires_at"] and row["lease_expires_at"] > now:
             raise ApiError(409, "card_claimed", "card is actively claimed", {"owner_id": row["owner_id"], "lease_expires_at": row["lease_expires_at"]})
         if actor["kind"] != "human":
-            if actor["id"] == row["created_by"]:
+            if actor["id"] == row["created_by"] and row["kind"] != "plan":
                 raise ApiError(403, "not_fresh_builder", "builder must be a fresh agent (not the creator)")
             prior = conn.execute(
                 "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement','review')", (card_id, actor["id"])
@@ -1923,11 +2304,23 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
             return None
         base.update({"title": f"Artifact: {row['filename']}", "card_id": row["card_id"], "board_id": row["board_id"], "project_id": row["project_id"], "artifact_id": row["id"], "download_url": f"/api/artifacts/{row['id']}/download"})
         return base
+    if kind == "idea":
+        row = conn.execute("SELECT id, title, status, scope, project_id FROM ideas WHERE id=?", (ref_id,)).fetchone()
+        if row is None:
+            return None
+        base.update({"title": row["title"], "idea_id": row["id"], "idea_scope": row["scope"], "status": row["status"], "project_id": row["project_id"]})
+        return base
+    if kind == "idea_comment":
+        row = conn.execute("SELECT cm.id, cm.idea_id, i.title, i.project_id FROM idea_comments cm JOIN ideas i ON i.id=cm.idea_id WHERE cm.id=?", (ref_id,)).fetchone()
+        if row is None:
+            return None
+        base.update({"title": f"Comment on idea: {row['title']}", "idea_id": row["idea_id"], "project_id": row["project_id"]})
+        return base
     return None
 
 
 def reindex_fts(conn: sqlite3.Connection) -> dict[str, int]:
-    counts = {"card": 0, "comment": 0, "attempt": 0, "artifact": 0}
+    counts = {"card": 0, "comment": 0, "attempt": 0, "artifact": 0, "idea": 0, "idea_comment": 0}
     with db.transaction(conn):
         conn.execute("DELETE FROM fts")
         for row in conn.execute("SELECT * FROM cards ORDER BY id").fetchall():
@@ -1948,6 +2341,15 @@ def reindex_fts(conn: sqlite3.Connection) -> dict[str, int]:
             if body:
                 conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('artifact',?,?)", (row["id"], body))
                 counts["artifact"] += 1
+        for row in conn.execute("SELECT id, title, description FROM ideas ORDER BY id").fetchall():
+            body = f"{row['title']}\n{row['description'] or ''}".strip()
+            if body:
+                conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('idea',?,?)", (row["id"], body))
+                counts["idea"] += 1
+        for row in conn.execute("SELECT id, body FROM idea_comments ORDER BY id").fetchall():
+            if (row["body"] or "").strip():
+                conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('idea_comment',?,?)", (row["id"], row["body"]))
+                counts["idea_comment"] += 1
     return counts
 
 
@@ -1980,6 +2382,12 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         "events": int(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]),
         "artifacts": int(conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]),
         "edges": int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]),
+        "ideas": {
+            "open": int(conn.execute("SELECT COUNT(*) FROM ideas WHERE status='Open'").fetchone()[0]),
+            "promoted": int(conn.execute("SELECT COUNT(*) FROM ideas WHERE status='Promoted'").fetchone()[0]),
+            "dismissed": int(conn.execute("SELECT COUNT(*) FROM ideas WHERE status='Dismissed'").fetchone()[0]),
+        },
+        "plan_cards": int(conn.execute("SELECT COUNT(*) FROM cards WHERE kind='plan'").fetchone()[0]),
     }
 
 
@@ -2013,14 +2421,14 @@ def create_demo_data(conn: sqlite3.Connection, actor: sqlite3.Row) -> dict[str, 
         description="Sample epic container; children roll up into its status.",
         status="Backlog",
     )
-    idea = create_card(
+    idea = create_idea(
         conn,
         actor,
-        int(board["id"]),
         "[SAMPLE] Idea: add a health check endpoint",
-        kind="idea",
-        description="Sample idea card; promote it to create a linked task.",
-        status="Backlog",
+        "Sample idea seed; promote it to create a linked task.",
+        scope="task",
+        project_id=int(project["id"]),
+        board_id=int(board["id"]),
     )
     task = create_card(
         conn,

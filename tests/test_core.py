@@ -83,24 +83,80 @@ class CoreTest(unittest.TestCase):
         service.finish_attempt(self.conn, self.r1, rv["attempt"]["id"], "verified", evidence="tests pass", summary="ok")
         self.assertEqual(service._get_card_row(self.conn, epic["id"])["status"], "Done")
 
-    def test_agent_proposals_gated_and_ideas_promotion(self):
-        idea = service.create_card(self.conn, self.b1, self.board["id"], "An idea", kind="idea", description="vague")
-        self.assertEqual(idea["status"], "Backlog")
-        self.assertFalse(idea["is_claimable"])
+    def test_ideas_as_seeds_for_projects_and_tasks(self):
+        # agents can capture ideas (seeds) but cannot promote them
+        idea = service.create_idea(self.conn, self.b1, "Let's build a tetris game", "vague thought", scope="project")
+        self.assertEqual((idea["scope"], idea["status"], idea["project_id"]), ("project", "Open", None))
         with self.assertRaises(service.ApiError) as ctx:
-            service.create_card(self.conn, self.b1, self.board["id"], "Sneaky", status="Pending", acceptance_criteria="a", verification_instructions="v")
-        self.assertEqual(ctx.exception.code, "forbidden_status")
-        with self.assertRaises(service.ApiError):
-            service.approve_card(self.conn, self.b1, idea["id"])
-        promoted = service.promote_idea(self.conn, self.op, idea["id"], acceptance_criteria="ac", verification_instructions="vi")
+            service.promote_idea(self.conn, self.b1, idea["id"], project_fields={"name": "Tetris"})
+        self.assertEqual(ctx.exception.status, 403)
+        # planner can promote a project idea -> creates project + default board + plan card (Pending)
+        planner = service._get_actor_row(self.conn, service.create_actor(self.conn, "planner-1", "agent", "Planner 1", role="planner")["id"])
+        self.assertEqual(dict(planner)["role"], "planner")
+        promoted = service.promote_idea(self.conn, planner, idea["id"], target="project", project_fields={"name": "Tetris", "description": "a browser tetris game", "test_command": "pytest"}, request_plan=True)
         self.assertEqual(promoted["idea"]["status"], "Promoted")
-        self.assertEqual(promoted["task"]["status"], "Pending")
-        self.assertEqual(promoted["task"]["kind"], "task")
-        detail = service.get_card_detail(self.conn, promoted["task"]["id"])
-        kinds = [(e["kind"], e["dst_id"]) for e in detail["edges"]["outgoing"] if e["kind"] == "promoted_from"]
-        self.assertIn(("promoted_from", idea["id"]), kinds)
-        with self.assertRaises(service.ApiError):
-            service.promote_idea(self.conn, self.op, idea["id"], acceptance_criteria="ac", verification_instructions="vi")
+        self.assertEqual(promoted["idea"]["promoted_type"], "project")
+        self.assertEqual(promoted["project"]["name"], "Tetris")
+        self.assertEqual(len(promoted["board"]["name"]), len("Main"))
+        plan_card = promoted["plan_card"]
+        self.assertIsNotNone(plan_card)
+        self.assertEqual((plan_card["kind"], plan_card["status"]), ("plan", "Pending"))
+        self.assertTrue(plan_card["acceptance_criteria"].strip())
+        self.assertTrue(plan_card["verification_instructions"].strip())
+        # plan card is only claimable by planner agents, not builders
+        with self.assertRaises(service.ApiError) as ctx:
+            service.claim_card(self.conn, self.b1, plan_card["id"])
+        self.assertEqual(ctx.exception.code, "not_claimable")
+        # duplicate plan request returns the existing active plan card
+        again = service.create_plan_request(self.conn, self.op, promoted["project"]["id"])
+        self.assertFalse(again["created"])
+        self.assertEqual(again["plan_card"]["id"], plan_card["id"])
+        # planner can create epics + Pending tasks with criteria; builders cannot create Pending
+        epic = service.create_card(self.conn, planner, promoted["board"]["id"], "Core gameplay", kind="epic")
+        task = service.create_card(self.conn, planner, promoted["board"]["id"], "Render board", parent_card_id=epic["id"], acceptance_criteria="board renders", verification_instructions="run tests", status="Pending")
+        self.assertEqual(task["status"], "Pending")
+        with self.assertRaises(service.ApiError) as ctx:
+            service.create_card(self.conn, self.b1, promoted["board"]["id"], "Sneaky pending", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        self.assertEqual(ctx.exception.code, "forbidden_status")
+        # task idea within existing project -> promotes to a linked Pending task
+        tidea = service.create_idea(self.conn, self.b1, "Add red squares to tetris", "red squares", scope="task", project_id=promoted["project"]["id"], board_id=promoted["board"]["id"])
+        self.assertEqual(tidea["status"], "Open")
+        prom_task = service.promote_idea(self.conn, planner, tidea["id"], acceptance_criteria="red squares appear", verification_instructions="visual + test check")
+        self.assertEqual(prom_task["idea"]["status"], "Promoted")
+        self.assertEqual(prom_task["task"]["status"], "Pending")
+        self.assertEqual(prom_task["task"]["title"], "Add red squares to tetris")
+        detail = service.get_card_detail(self.conn, prom_task["task"]["id"])
+        self.assertIn(("promoted_from", tidea["id"]), [(e["kind"], e["dst_id"]) for e in detail["edges"]["outgoing"]])
+        # promote without criteria fails; already promoted fails
+        tidea2 = service.create_idea(self.conn, self.b1, "Another idea", scope="task", project_id=promoted["project"]["id"])
+        with self.assertRaises(service.ApiError) as ctx:
+            service.promote_idea(self.conn, self.op, tidea2["id"], acceptance_criteria="", verification_instructions="v")
+        self.assertEqual(ctx.exception.code, "missing_acceptance_criteria")
+        with self.assertRaises(service.ApiError) as ctx:
+            service.promote_idea(self.conn, self.op, tidea["id"], acceptance_criteria="a", verification_instructions="v")
+        self.assertEqual(ctx.exception.code, "invalid_state")
+        # idea comments (threaded), update, dismiss, filters, search
+        c1 = service.add_idea_comment(self.conn, self.b1, tidea2["id"], "first thought about it")
+        c2 = service.add_idea_comment(self.conn, self.op, tidea2["id"], "reply thought", reply_to=c1["id"])
+        self.assertEqual(c2["reply_to"], c1["id"])
+        upd = service.update_idea(self.conn, self.op, tidea2["id"], {"description": "refined description", "priority": 3})
+        self.assertEqual(upd["priority"], 3)
+        dis = service.dismiss_idea(self.conn, self.op, tidea2["id"], "not now")
+        self.assertEqual(dis["status"], "Dismissed")
+        open_ideas = service.list_ideas(self.conn, project_id=promoted["project"]["id"], status="Open")
+        self.assertNotIn(tidea2["id"], [x["id"] for x in open_ideas])
+        new_proj_ideas = service.list_ideas(self.conn, project_id=promoted["project"]["id"], include_new_projects=True)
+        self.assertIn(idea["id"], [x["id"] for x in new_proj_ideas])
+        res = service.search_query(self.conn, "red squares")
+        self.assertTrue(any(h.get("kind") == "idea" and h.get("idea_id") == tidea["id"] for h in res["hits"]))
+        # graph neighborhood for idea includes project/task edges
+        g = service.graph_neighborhood(self.conn, "idea", tidea["id"], depth=1)
+        self.assertGreaterEqual(g["count"], 2)
+        # project detail exposes plan status
+        pd = service.get_project(self.conn, promoted["project"]["id"])
+        self.assertEqual(pd["plan_status"], "requested")
+        self.assertEqual(pd["plan_cards"][0]["id"], plan_card["id"])
+        self.assertGreaterEqual(pd["open_ideas"], 0)
 
     def test_approve_requires_acceptance_and_deps(self):
         backlog = service.create_card(self.conn, self.b1, self.board["id"], "Proposal")
@@ -301,6 +357,8 @@ class CoreTest(unittest.TestCase):
         out = service.create_demo_data(self.conn, self.op)
         self.assertTrue(out["created"])
         self.assertIn("[SAMPLE]", out["task"]["title"])
+        self.assertEqual(out["idea"]["scope"], "task")
+        self.assertEqual(out["idea"]["status"], "Open")
         self.assertFalse(service.create_demo_data(self.conn, self.op)["created"])
         # no fake attempts/transcripts created
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 0)

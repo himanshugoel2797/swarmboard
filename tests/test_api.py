@@ -204,18 +204,61 @@ class ApiTest(unittest.TestCase):
 
     def test_ideas_and_promotion_over_http(self):
         op, b1 = self.op["token"], self.b1["token"]
-        st, proj = self.call("POST", "/api/projects", {"name": "P"}, token=op)
-        st, board = self.call("POST", f"/api/projects/{proj['id']}/boards", {"name": "Ideas"}, token=op)
-        st, idea = self.call("POST", f"/api/boards/{board['id']}/cards", {"title": "Maybe add X", "kind": "idea", "description": "vague thought"}, token=b1)
-        self.assertEqual((st, idea["status"], idea["kind"]), (201, "Backlog", "idea"))
-        st, prom = self.call("POST", f"/api/cards/{idea['id']}/promote", {"acceptance_criteria": "X works", "verification_instructions": "test X"}, token=op)
+        # agent captures a new-project idea
+        st, idea = self.call("POST", "/api/ideas", {"title": "Let's build a tetris game", "description": "vague", "scope": "project"}, token=b1)
+        self.assertEqual((st, idea["scope"], idea["status"]), (201, "project", "Open"))
+        # agent cannot promote
+        st, err = self.call("POST", f"/api/ideas/{idea['id']}/promote", {"target": "project", "project_fields": {"name": "Tetris"}}, token=b1)
+        self.assertEqual(st, 403)
+        # human promotes -> project + board + plan card
+        st, prom = self.call("POST", f"/api/ideas/{idea['id']}/promote", {"target": "project", "project_fields": {"name": "Tetris", "description": "game", "test_command": "pytest"}, "request_plan": True}, token=op)
         self.assertEqual(st, 201)
         self.assertEqual(prom["idea"]["status"], "Promoted")
-        self.assertEqual(prom["task"]["status"], "Pending")
-        st, err = self.call("POST", f"/api/cards/{idea['id']}/promote", {"acceptance_criteria": "a", "verification_instructions": "v"}, token=op)
-        self.assertEqual(st, 409)
-        st, ideas = self.call("GET", f"/api/cards?project_id={proj['id']}&kind=idea", token=op)
-        self.assertEqual(len(ideas["cards"]), 1)
+        self.assertEqual(prom["project"]["name"], "Tetris")
+        self.assertEqual((prom["plan_card"]["kind"], prom["plan_card"]["status"]), ("plan", "Pending"))
+        pid, bid = prom["project"]["id"], prom["board"]["id"]
+        # project detail shows plan requested
+        st, pdetail = self.call("GET", f"/api/projects/{pid}", token=op)
+        self.assertEqual((st, pdetail["plan_status"]), (200, "requested"))
+        # plan endpoint idempotent while active plan exists
+        st, again = self.call("POST", f"/api/projects/{pid}/plan", {}, token=op)
+        self.assertEqual((st, again["created"]), (200, False))
+        # task idea + comments + promote by planner actor
+        st, created_planner = self.call("POST", "/api/actors", {"handle": "planner-9", "kind": "agent", "role": "planner"}, token=op)
+        self.assertEqual((st, created_planner["role"]), (201, "planner"))
+        ptok = created_planner["token"]
+        st, tidea = self.call("POST", "/api/ideas", {"title": "Add red squares", "description": "red squares on tetrominoes", "scope": "task", "project_id": pid}, token=b1)
+        self.assertEqual(st, 201)
+        st, c1 = self.call("POST", f"/api/ideas/{tidea['id']}/comments", {"body": "good idea"}, token=b1)
+        self.assertEqual(st, 201)
+        st, c2 = self.call("POST", f"/api/ideas/{tidea['id']}/comments", {"body": "reply", "reply_to": c1["id"]}, token=op)
+        self.assertEqual((st, c2["reply_to"]), (201, c1["id"]))
+        st, detail = self.call("GET", f"/api/ideas/{tidea['id']}", token=op)
+        self.assertEqual((st, len(detail["comments"])), (200, 2))
+        st, promt = self.call("POST", f"/api/ideas/{tidea['id']}/promote", {"target": "task", "acceptance_criteria": "red squares visible", "verification_instructions": "check rendering test"}, token=ptok)
+        self.assertEqual(st, 201)
+        self.assertEqual(promt["task"]["status"], "Pending")
+        self.assertEqual(promt["task"]["kind"], "task")
+        st, board_cards = self.call("GET", f"/api/boards/{bid}/cards", token=op)
+        kinds = [c["kind"] for c in board_cards["cards"]]
+        self.assertIn("plan", kinds)
+        self.assertIn("task", kinds)
+        # planner can create epic + Pending task; builder cannot
+        st, epic = self.call("POST", f"/api/boards/{bid}/cards", {"title": "Gameplay epic", "kind": "epic"}, token=ptok)
+        self.assertEqual(st, 201)
+        st, err = self.call("POST", f"/api/boards/{bid}/cards", {"title": "Nope", "kind": "epic"}, token=b1)
+        self.assertEqual(st, 403)
+        # list ideas filters + dismiss
+        st, ideas = self.call("GET", f"/api/ideas?project_id={pid}&status=Open", token=op)
+        self.assertEqual(len(ideas["ideas"]), 0)
+        st, newp = self.call("GET", f"/api/ideas?include_new_projects=1&project_id={pid}&scope=project", token=op)
+        self.assertEqual(len(newp["ideas"]), 1)
+        st, idea2 = self.call("POST", "/api/ideas", {"title": "temp idea", "scope": "task", "project_id": pid}, token=b1)
+        st, dis = self.call("POST", f"/api/ideas/{idea2['id']}/dismiss", {"reason": "no"}, token=b1)
+        self.assertEqual((st, dis["status"]), (200, "Dismissed"))
+        # project plan endpoint requires human/planner
+        st, err = self.call("POST", f"/api/projects/{pid}/plan", {}, token=b1)
+        self.assertEqual(st, 403)
 
     def test_demo_data_endpoint_and_invalid_inputs(self):
         st, out = self.call("POST", "/api/demo", {}, token=self.op["token"])

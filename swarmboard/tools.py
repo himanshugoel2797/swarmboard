@@ -56,17 +56,57 @@ class BoardTools:
     def link_cards(self, card_id: int, to_card_id: int, kind: str) -> dict[str, Any]:
         return service.add_link(self.conn, self.actor, int(card_id), int(to_card_id), kind)
 
-    def propose_idea(self, board_id: int, title: str, description: str = "", parent_card_id: int | None = None) -> dict[str, Any]:
-        return service.create_card(
+    def create_idea(self, title: str, description: str = "", *, scope: str = "task", project_id: int | None = None, board_id: int | None = None, parent_card_id: int | None = None, labels: list[str] | None = None, priority: int = 0) -> dict[str, Any]:
+        return service.create_idea(self.conn, self.actor, title, description, scope=scope, project_id=project_id, board_id=board_id, parent_card_id=parent_card_id, labels=labels, priority=priority)
+
+    def _resolve_board(self, board_id: int | None = None, project_id: int | None = None) -> int:
+        if board_id is not None:
+            service._get_board_row(self.conn, int(board_id))
+            return int(board_id)
+        if project_id is not None:
+            boards = service.list_boards(self.conn, int(project_id))
+            if not boards:
+                raise service.ApiError(409, "no_board", "project has no board")
+            return int(boards[0]["id"])
+        raise service.ApiError(400, "missing_board", "board_id or project_id is required")
+
+    def create_epic(self, title: str, description: str = "", *, board_id: int | None = None, project_id: int | None = None, priority: int = 0, labels: list[str] | None = None) -> dict[str, Any]:
+        bid = self._resolve_board(board_id, project_id)
+        return service.create_card(self.conn, self.actor, bid, title, kind="epic", description=description, priority=priority, labels=labels, status="Backlog")
+
+    def create_task(
+        self,
+        title: str,
+        description: str = "",
+        *,
+        board_id: int | None = None,
+        project_id: int | None = None,
+        acceptance_criteria: str = "",
+        verification_instructions: str = "",
+        parent_card_id: int | None = None,
+        status: str = "Pending",
+        priority: int = 0,
+        labels: list[str] | None = None,
+        depends_on: list[int] | None = None,
+    ) -> dict[str, Any]:
+        bid = self._resolve_board(board_id, project_id)
+        card = service.create_card(
             self.conn,
             self.actor,
-            int(board_id),
+            bid,
             title,
-            kind="idea",
-            description=description,
-            status="Backlog",
+            kind="task",
             parent_card_id=parent_card_id,
+            description=description,
+            acceptance_criteria=acceptance_criteria,
+            verification_instructions=verification_instructions,
+            status=status,
+            priority=priority,
+            labels=labels,
         )
+        for dep in depends_on or []:
+            service.add_link(self.conn, self.actor, int(card["id"]), int(dep), "needs")
+        return card
 
     def create_child_card(
         self,
@@ -237,7 +277,7 @@ class ToolRegistry:
             _schema("board_list_cards", "List cards on the board (optional status/ready filter).", {"board_id": {"type": "integer"}, "status": {"type": "string"}, "ready_only": {"type": "boolean"}, "limit": {"type": "integer"}}),
             _schema("board_comment", "Add a comment to a card (for discussion/notes).", {"card_id": {"type": "integer"}, "body": {"type": "string"}}, ["card_id", "body"]),
             _schema("board_link_cards", "Add a link edge between cards (needs/blocks/related/derived_from).", {"card_id": {"type": "integer"}, "to_card_id": {"type": "integer"}, "kind": {"type": "string"}}, ["card_id", "to_card_id", "kind"]),
-            _schema("board_propose_idea", "Propose a speculative idea card on a board (Backlog, provenance auto-linked).", {"board_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "parent_card_id": {"type": "integer"}}, ["board_id", "title"]),
+            _schema("board_create_idea", "Capture an idea seed (scope='project' for a new/existing project idea, or scope='task' for a task idea in a project; optional board_id/parent_card_id). Ideas feed project/task promotion.", {"title": {"type": "string"}, "description": {"type": "string"}, "scope": {"type": "string", "enum": ["project", "task"]}, "project_id": {"type": "integer"}, "board_id": {"type": "integer"}, "parent_card_id": {"type": "integer"}, "priority": {"type": "integer"}}, ["title"]),
             _schema("board_create_child_card", "Create a Backlog child task under a parent card (requires acceptance criteria/verification for future Ready promotion).", {"parent_card_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "verification_instructions": {"type": "string"}, "priority": {"type": "integer"}}, ["parent_card_id", "title"]),
             _schema("board_search", "Search the board (cards/comments/attempts/artifacts).", {"query": {"type": "string"}, "kind": {"type": "string"}, "limit": {"type": "integer"}}, ["query"]),
             _schema("board_graph_neighborhood", "Read the interaction graph neighborhood around a card.", {"card_id": {"type": "integer"}, "depth": {"type": "integer"}, "limit": {"type": "integer"}}, ["card_id"]),
@@ -248,6 +288,12 @@ class ToolRegistry:
             _schema("search_files", "Regex search files in the attempt workspace.", {"pattern": {"type": "string"}, "path": {"type": "string"}, "max_results": {"type": "integer"}}, ["pattern"]),
             _schema("run_shell", "Run a shell command in the sandboxed attempt workspace (tests/lint/git/build).", {"command": {"type": "string"}, "timeout": {"type": "number"}}, ["command"]),
         ]
+        is_planner = self.role == "planner" or (self.actor is not None and "role" in self.actor.keys() and self.actor["role"] == "planner")
+        if is_planner:
+            tools.append(_schema("board_list_projects", "List projects (id, name, description, repo, test command, protected paths, plan status).", {}))
+            tools.append(_schema("board_list_boards", "List boards for a project.", {"project_id": {"type": "integer"}}, ["project_id"]))
+            tools.append(_schema("board_create_epic", "Create an epic container (non-claimable, rolls up children) on the project board for planning.", {"project_id": {"type": "integer"}, "board_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "integer"}, "labels": {"type": "array", "items": {"type": "string"}}}, ["title"]))
+            tools.append(_schema("board_create_task", "Create a planned leaf task (Pending by default, or Backlog) with required acceptance criteria and verification instructions; optional epic parent and dependencies.", {"project_id": {"type": "integer"}, "board_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "verification_instructions": {"type": "string"}, "parent_card_id": {"type": "integer"}, "status": {"type": "string", "enum": ["Pending", "Backlog"]}, "priority": {"type": "integer"}, "labels": {"type": "array", "items": {"type": "string"}}, "depends_on": {"type": "array", "items": {"type": "integer"}}}, ["title", "acceptance_criteria", "verification_instructions"]))
         if self.browser_allowlist:
             from . import browser as browser_mod
             tools.append(browser_mod.tool_schema())
@@ -307,8 +353,45 @@ class ToolRegistry:
     def _tool_board_link_cards(self, a: dict[str, Any]) -> Any:
         return self.board.link_cards(int(a["card_id"]), int(a["to_card_id"]), str(a["kind"]))
 
+    def _tool_board_create_idea(self, a: dict[str, Any]) -> Any:
+        return self.board.create_idea(
+            str(a["title"]),
+            str(a.get("description") or ""),
+            scope=str(a.get("scope") or ("project" if a.get("project_id") is None and a.get("board_id") is None else "task")),
+            project_id=a.get("project_id"),
+            board_id=a.get("board_id"),
+            parent_card_id=a.get("parent_card_id"),
+            labels=a.get("labels"),
+            priority=int(a.get("priority") or 0),
+        )
+
     def _tool_board_propose_idea(self, a: dict[str, Any]) -> Any:
-        return self.board.propose_idea(int(a["board_id"]), str(a["title"]), str(a.get("description") or ""), a.get("parent_card_id"))
+        board = service._get_board_row(self.conn, int(a["board_id"]))
+        return self.board.create_idea(str(a["title"]), str(a.get("description") or ""), scope="task", project_id=int(board["project_id"]), board_id=int(a["board_id"]), parent_card_id=a.get("parent_card_id"))
+
+    def _tool_board_list_projects(self, a: dict[str, Any]) -> Any:
+        return self.board.list_projects()
+
+    def _tool_board_list_boards(self, a: dict[str, Any]) -> Any:
+        return self.board.list_boards(project_id=int(a["project_id"]))
+
+    def _tool_board_create_epic(self, a: dict[str, Any]) -> Any:
+        return self.board.create_epic(str(a["title"]), str(a.get("description") or ""), board_id=a.get("board_id"), project_id=a.get("project_id"), priority=int(a.get("priority") or 0), labels=a.get("labels"))
+
+    def _tool_board_create_task(self, a: dict[str, Any]) -> Any:
+        return self.board.create_task(
+            str(a["title"]),
+            str(a.get("description") or ""),
+            board_id=a.get("board_id"),
+            project_id=a.get("project_id"),
+            acceptance_criteria=str(a.get("acceptance_criteria") or ""),
+            verification_instructions=str(a.get("verification_instructions") or ""),
+            parent_card_id=a.get("parent_card_id"),
+            status=str(a.get("status") or "Pending"),
+            priority=int(a.get("priority") or 0),
+            labels=a.get("labels"),
+            depends_on=a.get("depends_on"),
+        )
 
     def _tool_board_create_child_card(self, a: dict[str, Any]) -> Any:
         return self.board.create_child_card(

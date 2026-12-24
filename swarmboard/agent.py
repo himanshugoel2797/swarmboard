@@ -69,10 +69,33 @@ class AgentRuntime:
     # -- claims -----------------------------------------------------------
     def _claim(self) -> dict[str, Any] | None:
         role = self.cfg.role
+        if role == "planner":
+            # planners only claim plan cards (Needs Improvement resume first, then fresh Pending plan cards)
+            try:
+                for c in service.list_cards(self.conn, status="Needs Improvement", kind="plan", limit=100):
+                    if c.get("builder_actor_id") not in (None, self.actor["id"]):
+                        continue
+                    try:
+                        return {"mode": "improvement", **service.claim_improvement(self.conn, self.actor, int(c["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)}
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            try:
+                for c in service.list_cards(self.conn, status="Pending", kind="plan", limit=100):
+                    try:
+                        return {"mode": "work", **service.claim_card(self.conn, self.actor, int(c["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)}
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            return None
         # Needs Improvement resumes the original builder identity first
         if role in ("builder", "both"):
             try:
                 for c in service.list_cards(self.conn, status="Needs Improvement", limit=100):
+                    if c.get("kind") == "plan":
+                        continue
                     if c.get("builder_actor_id") not in (None, self.actor["id"]):
                         continue
                     try:
@@ -163,7 +186,20 @@ class AgentRuntime:
                     continue
         return uploaded
 
-    def _system_prompt(self, mode: str) -> str:
+    def _system_prompt(self, mode: str, card_kind: str | None = None) -> str:
+        if mode != "review" and (card_kind == "plan" or self.cfg.role == "planner"):
+            planner = (
+                "You are a planner agent. Your job is to turn the project description, repository/workspace and existing cards into a concrete, "
+                "actionable plan of work. Inspect the project/repo with read-only tools (board_list_projects, board_list_boards, board_list_cards, "
+                "board_get_card, list_files, read_file, search_files) and then create optional epics (board_create_epic) and leaf tasks "
+                "(board_create_task) with clear titles, descriptions, concrete acceptance_criteria and verification_instructions, priorities, "
+                "labels and dependencies (depends_on / board_link_cards). Rules: max 2 task levels (epic container -> leaf tasks); do not modify "
+                "existing tasks or write code; avoid duplicates; keep tasks small enough for one agent attempt; create tasks Pending (or Backlog "
+                "only if explicitly requested); when the plan is complete call finish_task with a concise summary of what you created (ids/titles)."
+            )
+            if mode == "improvement":
+                planner += " This is a resumed Needs Improvement attempt: read the reviewer feedback/comments and improve the plan accordingly."
+            return planner
         base = (
             "You are a swarmboard agent working on a task card. Use the provided tools to inspect the workspace/card, "
             "make concrete changes, and run tests/checks. Work only inside the workspace; never attempt to verify your own work, "
@@ -205,6 +241,19 @@ class AgentRuntime:
         if mode == "improvement":
             extra = "\nReview feedback / previous result:\n" + json.dumps(
                 {"result_summary": card_detail.get("result_summary"), "verification_note": card_detail.get("verification_note"), "comments": card_detail.get("comments")},
+                ensure_ascii=False,
+            )
+        if card_detail.get("kind") == "plan" or self.cfg.role == "planner":
+            project = card_detail.get("project") or {}
+            try:
+                boards = service.list_boards(self.conn, int(project.get("id"))) if project.get("id") else []
+                existing = service.list_cards(self.conn, project_id=int(project.get("id")), limit=200) if project.get("id") else []
+            except Exception:
+                boards, existing = [], []
+            extra += "\nProject JSON:\n" + json.dumps(project, ensure_ascii=False, default=str)
+            extra += "\nBoards:\n" + json.dumps([{"id": b.get("id"), "name": b.get("name"), "project_id": b.get("project_id")} for b in boards], ensure_ascii=False)
+            extra += "\nExisting cards (avoid duplicates; plan around them):\n" + json.dumps(
+                [{"id": c.get("id"), "title": c.get("title"), "kind": c.get("kind"), "status": c.get("status"), "parent_card_id": c.get("parent_card_id")} for c in existing],
                 ensure_ascii=False,
             )
         text = (
@@ -305,7 +354,12 @@ class AgentRuntime:
         attempt_id = int(claimed["attempt"]["id"])
         detail = service.get_card_detail(self.conn, card_id)
         workspace = self._make_workspace(detail, attempt_id)
-        role_for_tools = "reviewer" if mode == "review" else "builder"
+        if mode == "review":
+            role_for_tools = "reviewer"
+        elif detail.get("kind") == "plan" or self.cfg.role == "planner":
+            role_for_tools = "planner"
+        else:
+            role_for_tools = "builder"
         project_info = detail.get("project") or {}
         registry = tools.ToolRegistry(
             self.conn,
@@ -328,7 +382,7 @@ class AgentRuntime:
         raw_entries: list[dict[str, Any]] = []
         context_entries: list[dict[str, Any]] = []
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_prompt(mode)},
+            {"role": "system", "content": self._system_prompt(mode, detail.get("kind"))},
             {"role": "user", "content": self._user_prompt(detail, mode, workspace)},
         ]
         # canonical transcript context entries include the initial messages

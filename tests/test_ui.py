@@ -28,7 +28,9 @@ def _lifecycle_data(db_path: str, storage: str) -> dict:
         board = service.create_board(conn, opr, proj["id"], "Main Board")
         epic = service.create_card(conn, opr, board["id"], "UI Epic", kind="epic", description="Epic container")
         task = service.create_card(conn, opr, board["id"], "Verified UI task", parent_card_id=epic["id"], description="Build a mobile responsive thing.", acceptance_criteria="Works on desktop and mobile", verification_instructions="Playwright checks", status="Pending")
-        idea = service.create_card(conn, b1, board["id"], "Idea: dark mode toggle", kind="idea", description="A vague idea for discussion")
+        idea = service.create_idea(conn, b1, "Idea: dark mode toggle", "A vague idea for discussion", scope="task", project_id=proj["id"], board_id=board["id"])
+        service.add_idea_comment(conn, b1, idea["id"], "Would be nice for night driving")
+        project_idea = service.create_idea(conn, b1, "Project idea: multiplayer racing", "Race against friends", scope="project")
         # full lifecycle on task: builder-2 works, reviewer requests improvement, builder resumes, fresh reviewer verifies
         cl = service.claim_card(conn, b2r, task["id"], session_id="sess-b2")
         att = cl["attempt"]["id"]
@@ -110,7 +112,7 @@ class UiPlaywrightTest(unittest.TestCase):
         for col in ("Backlog", "Pending", "In Progress", "Pending Review", "Needs Improvement", "Done"):
             self.assertIn(col.lower(), snap_lower, f"missing column {col}")
         self.assertIn("UI Epic", snap["text"])
-        self.assertIn("in review", snap["text"].lower() + " ") if False else None
+        self.assertIn("Plan project", snap["text"])
         self.assertEqual(snap["page_errors"], [])
         # no horizontal page overflow on desktop
         self.assertLessEqual(snap["scroll_width"], snap["client_width"] + 2, "desktop page overflows horizontally")
@@ -167,10 +169,24 @@ class UiPlaywrightTest(unittest.TestCase):
         sess.wait_for(text="attempt_finished")
         sess.click('[data-action="close-card"]')
 
-        # ideas view
+        # ideas view (seeds for projects & tasks)
         sess.click('a[data-view="ideas"]')
         sess.wait_for(text="Idea: dark mode toggle")
+        sess.wait_for(text="Project idea: multiplayer racing")
+        snap = sess.snapshot()
+        low = snap["text"].lower()
+        self.assertIn("new project ideas", low)
+        self.assertIn("task ideas", low)
         sess.screenshot("desktop-ideas")
+        # open idea modal: comments + promote/dismiss actions for human
+        sess.click(text="Idea: dark mode toggle")
+        sess.wait_for(text="Promote → task")
+        snap = sess.snapshot()
+        self.assertIn("Would be nice for night driving", snap["text"])
+        self.assertIn("Promote → task", snap["text"])
+        self.assertIn("Dismiss", snap["text"])
+        sess.screenshot("desktop-idea-modal")
+        sess.click('[data-action="close-modal"]')
 
         # graph view
         sess.click('a[data-view="graph"]')

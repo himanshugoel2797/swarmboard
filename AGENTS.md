@@ -43,7 +43,7 @@ python -m swarmboard finish <card> --status verified --evidence "tests pass + tr
 - `swarmboard/db.py`, `service.py` — schema + enforced domain logic (lifecycle, claims, review, attempts, artifacts, transcripts, graph, search, stats)
 - `swarmboard/api.py`, `server.py` — REST API + static UI + proxy mount
 - `swarmboard/proxy.py`, `proxy_runtime.py` — built-in LLM proxy (discovery, concurrency, preemption, status)
-- `swarmboard/agent.py`, `tools.py`, `browser.py`, `sandbox.py`, `compaction.py` — built-in agent loop/runtime/tools/sandbox/browser/compaction
+- `swarmboard/agent.py`, `tools.py`, `browser.py`, `sandbox.py`, `compaction.py`, `dispatcher.py` — built-in agent loop/runtime/tools/sandbox/browser/compaction; planner role plans `kind=plan` cards into epics/tasks; ideas are seeds for projects/tasks (`ideas` table, `/api/ideas`)
 - `swarmboard/transcript.py`, `transcripts.py` — canonical JSONL transcript schema v1 validation/view
 - `swarmboard/static/` — responsive UI (vanilla JS)
 - `deploy/` — installer, systemd units, Docker

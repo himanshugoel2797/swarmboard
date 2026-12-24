@@ -80,6 +80,8 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     return
                 if actor["kind"] == "human":
                     return
+                if role == "planner" and (dict(actor).get("role") != "planner"):
+                    return
                 model = str(worker.get("model") or (cfg.get("proxy", {}).get("default_model") or "default"))
                 context_length = int(worker.get("context_length") or 100_000)
                 max_output = int(worker.get("max_output_tokens") or 4096)
@@ -118,7 +120,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     model=model,
                     token=token,
                     actor_handle=actor["handle"],
-                    role=role if role in ("builder", "reviewer", "both") else "both",
+                    role=role if role in ("builder", "reviewer", "both", "planner") else "both",
                     workspace_root=os.path.join(paths["workspace_root"], handle),
                     lease_seconds=float(worker.get("lease_seconds") or agents_cfg.get("lease_seconds", 1800)),
                     heartbeat_seconds=float(worker.get("heartbeat_seconds") or agents_cfg.get("heartbeat_seconds", 30)),

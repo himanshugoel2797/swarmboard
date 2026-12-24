@@ -12,6 +12,7 @@
 #   --upstream URL           OpenAI-compatible upstream (default http://llm.internal/v1)
 #   --workers N              create builder-1..N agent identities (default 0)
 #   --reviewers N            create reviewer-1..N agent identities (default 0)
+#   --planners N             create planner-1..N planner identities (default 1)
 #   --config FILE            install this config JSON instead of generating one
 #   --demo-data              load labelled sample project/board/cards
 #   --repo-url URL           git repo for fresh clones
@@ -34,6 +35,7 @@ AUTH="${SWARMBOARD_AUTH:-token}"
 UPSTREAM="${SWARMBOARD_UPSTREAM:-http://llm.internal/v1}"
 WORKERS=0
 REVIEWERS=0
+PLANNERS=1
 CONFIG_SRC=""
 DEMO_DATA=0
 
@@ -47,6 +49,7 @@ while [ $# -gt 0 ]; do
     --upstream) UPSTREAM="$2"; shift 2 ;;
     --workers) WORKERS="$2"; shift 2 ;;
     --reviewers) REVIEWERS="$2"; shift 2 ;;
+    --planners) PLANNERS="$2"; shift 2 ;;
     --config) CONFIG_SRC="$2"; shift 2 ;;
     --demo-data) DEMO_DATA=1; shift ;;
     --repo-url) REPO_URL="$2"; shift 2 ;;
@@ -134,7 +137,7 @@ echo "==> initializing database + tokens"
 DB_PATH="$DATA_DIR/swarmboard.db"
 OP_TOKEN="$ETC_DIR/operator.token"
 OP_TOKEN_TMP="$DATA_DIR/tokens/operator.token"
-INIT_ARGS=(init --config "$CONFIG" --operator-token-file "$OP_TOKEN_TMP" --create-workers "$WORKERS" --create-reviewers "$REVIEWERS")
+INIT_ARGS=(init --config "$CONFIG" --operator-token-file "$OP_TOKEN_TMP" --create-workers "$WORKERS" --create-reviewers "$REVIEWERS" --create-planners "$PLANNERS")
 [ "$DEMO_DATA" = "1" ] && INIT_ARGS+=(--demo-data)
 runuser -u "$SERVICE_USER" -- sh -c "cd '$INSTALL_DIR' && python3 -m swarmboard ${INIT_ARGS[*]}" >/dev/null
 if [ -f "$OP_TOKEN_TMP" ]; then
@@ -144,7 +147,7 @@ fi
 if [ -f "$OP_TOKEN" ]; then chown root:"$SERVICE_USER" "$OP_TOKEN"; chmod 640 "$OP_TOKEN"; fi
 # move worker/reviewer token files into $DATA_DIR/tokens
 if [ -d "$ETC_DIR" ]; then
-  for f in "$ETC_DIR"/builder-*.token "$ETC_DIR"/reviewer-*.token; do
+  for f in "$ETC_DIR"/builder-*.token "$ETC_DIR"/reviewer-*.token "$ETC_DIR"/planner-*.token; do
     [ -e "$f" ] || continue
     mv "$f" "$DATA_DIR/tokens/$(basename "$f")"
     chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR/tokens/$(basename "$f")"
@@ -166,6 +169,8 @@ if os.path.isdir(tokdir):
             workers.append({"handle": handle, "token_file": os.path.join(tokdir, name), "role": "builder"})
         elif handle.startswith("reviewer-"):
             workers.append({"handle": handle, "token_file": os.path.join(tokdir, name), "role": "reviewer"})
+        elif handle.startswith("planner-"):
+            workers.append({"handle": handle, "token_file": os.path.join(tokdir, name), "role": "planner"})
 cfg.setdefault("agents", {})["workers"] = workers
 json.dump(cfg, open(cfg_path, "w", encoding="utf-8"), indent=2, sort_keys=True)
 PY
@@ -214,7 +219,7 @@ swarmboard v7 is installed and healthy.
   Database:       $DB_PATH
   Proxy:          $URL_HOST/v1 -> $UPSTREAM
   Operator token: $OP_TOKEN (mode 640 root:$SERVICE_USER — deliver privately, then consider rotating)
-  Worker tokens:  $DATA_DIR/tokens/ (builder-*.token, reviewer-*.token)
+  Worker tokens:  $DATA_DIR/tokens/ (builder-*.token, reviewer-*.token, planner-*.token)
   Service:        systemctl status swarmboard.service
   Backups:        systemctl list-timers | grep swarmboard ; ls $BACKUP_DIR
 EOF

@@ -18,8 +18,10 @@ Worker tokens are written next to the operator token (`builder-N.token`, `review
 ```bash
 sudo ./deploy/install.sh --host 0.0.0.0 --port 8765 --auth token \
   --upstream http://llm.internal/v1 \
-  --workers 4 --reviewers 2
+  --workers 4 --reviewers 2 --planners 1
 ```
+
+`--planners N` (default 1) creates `planner-N` identities with `role='planner'` and registers them as planner workers; existing installs can add one with `python -m swarmboard actor create planner-1 --kind agent --role planner --token-file /var/lib/swarmboard/tokens/planner-1.token` (as the service user) and adding `{"handle": "planner-1", "role": "planner", "token_file": "..."}` to `agents.workers`.
 
 Defaults for the local deployment: proxy mounted at `/v1` on the main port, upstream `http://llm.internal/v1`, proxy auto-discovers all models, `total_concurrency 16`, `swarm_concurrency 14`, `human_idle_seconds 60`.
 
