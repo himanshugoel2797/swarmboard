@@ -9,12 +9,14 @@ finishes the attempt (work -> Pending Review/Pending; review -> Done/Needs Impro
 
 from __future__ import annotations
 
+import io
 import json
 import mimetypes
 import os
 import shutil
 import sqlite3
 import subprocess
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -207,11 +209,11 @@ class AgentRuntime:
             "You are a swarmboard agent working on a task card. Use the provided tools to inspect the workspace/card, "
             "make concrete changes, and run tests/checks. Work only inside the workspace; never attempt to verify your own work, "
             "access admin endpoints, or leak secrets. Keep the final summary concise and factual. "
-            "For code changes, prefer editing files and running tests with run_shell. When done, call finish_task with a summary."
+            "For code changes, prefer editing files and running tests with run_shell. Files in the workspace (outside artifacts/) are captured as workspace artifacts/diff for review automatically. When done, call finish_task with a summary."
         )
         if mode == "review":
             base_review = (
-                "You are an independent reviewer agent. You did not build this task. Inspect the card, artifacts, workspace files, "
+                "You are an independent reviewer agent. You did not build this task. The builder's workspace files are materialized in your workspace (and its diff is in artifacts/workspace.diff when applicable). Inspect the card, artifacts, workspace files, "
                 "and run the acceptance tests/checks using the tools. Verify the acceptance criteria and verification instructions "
                 "honestly. Do not rubber-stamp. When done, call submit_review with decision 'verified' or 'needs_improvement' and "
                 "concrete evidence (commands/tests/artifacts inspected). Never mark done without evidence. Be efficient: spot-check "
@@ -350,6 +352,91 @@ class AgentRuntime:
             msg = str((err or {}).get("message") or net_err or f"proxy HTTP {status}")
             raise AgentError(f"model call failed ({status}/{code}): {msg}")
 
+    def _workspace_artifacts(self, workspace: str) -> list[dict[str, Any]]:
+        """Capture workspace state as artifacts for reviewers/improvements: tar.gz of files (excluding .git/artifacts)
+        and, for git repos, a binary diff of all changes."""
+        out: list[dict[str, Any]] = []
+        ws = os.path.realpath(workspace)
+        buf = io.BytesIO()
+        file_count = 0
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for root, dirs, files in os.walk(ws):
+                dirs[:] = [d for d in dirs if d not in (".git", "artifacts", "__pycache__", "node_modules")]
+                for name in files:
+                    full = os.path.join(root, name)
+                    rel = os.path.relpath(full, ws).replace(os.sep, "/")
+                    try:
+                        if os.path.getsize(full) > 5 * 1024 * 1024:
+                            continue
+                        tar.add(full, arcname=rel)
+                        file_count += 1
+                    except OSError:
+                        continue
+        if file_count > 0 and buf.tell() <= 20 * 1024 * 1024:
+            out.append({"filename": "workspace-files.tar.gz", "data": buf.getvalue(), "content_type": "application/gzip", "kind": "workspace"})
+        if os.path.isdir(os.path.join(ws, ".git")):
+            try:
+                subprocess.run(["git", "-C", ws, "add", "-A", "--", ".", ":(exclude)artifacts"], capture_output=True, timeout=30)
+                diff = subprocess.run(["git", "-C", ws, "diff", "--cached", "--binary", "--", ".", ":(exclude)artifacts"], capture_output=True, timeout=30)
+                if diff.returncode == 0 and diff.stdout:
+                    out.append({"filename": "workspace.diff", "data": diff.stdout, "content_type": "text/x-diff", "kind": "diff"})
+            except Exception:
+                pass
+        return out
+
+    def _materialize_prior_workspace(self, detail: dict[str, Any], workspace: str) -> None:
+        """Extract the latest builder/improvement workspace snapshot artifact into the given workspace."""
+        prior_ids = [int(a["id"]) for a in detail.get("attempts") or [] if a.get("kind") in ("work", "improvement")]
+        if not prior_ids:
+            return
+        try:
+            row = self.conn.execute(
+                """SELECT id FROM artifacts WHERE kind='workspace' AND filename='workspace-files.tar.gz' AND attempt_id IN (%s)
+                   ORDER BY id DESC LIMIT 1""" % ",".join("?" for _ in prior_ids),
+                prior_ids,
+            ).fetchone()
+        except Exception:
+            return
+        if row is None:
+            return
+        try:
+            meta, full = service.artifact_file(self.conn, int(row["id"]), self.storage_dir)
+            ws = os.path.realpath(workspace)
+            with tarfile.open(full, "r:gz") as tar:
+                for member in tar.getmembers():
+                    if not member.isfile():
+                        continue
+                    target = os.path.realpath(os.path.join(ws, member.name))
+                    if os.path.commonpath([ws, target]) != ws:
+                        continue
+                    if member.name.startswith("artifacts/"):
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    src = tar.extractfile(member)
+                    if src is not None:
+                        with open(target, "wb") as fh:
+                            fh.write(src.read())
+        except Exception:
+            pass
+
+    def _previous_workspace(self, card_id: int) -> str | None:
+        try:
+            row = self.conn.execute(
+                "SELECT workspace_ref FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND workspace_ref IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (card_id,),
+            ).fetchone()
+            if row is not None and row["workspace_ref"] and os.path.isdir(str(row["workspace_ref"])):
+                return str(row["workspace_ref"])
+        except Exception:
+            pass
+        return None
+
+    def _record_workspace_ref(self, attempt_id: int, workspace: str) -> None:
+        try:
+            self.conn.execute("UPDATE attempts SET workspace_ref=? WHERE id=?", (workspace, attempt_id))
+        except Exception:
+            pass
+
     # -- attempt execution ------------------------------------------------
     def _maybe_heartbeat(self, claim_token: str, card_id: int, ctx: dict[str, Any]) -> None:
         now = time.monotonic()
@@ -366,7 +453,16 @@ class AgentRuntime:
         claim_token = str(claimed["claim_token"])
         attempt_id = int(claimed["attempt"]["id"])
         detail = service.get_card_detail(self.conn, card_id)
-        workspace = self._make_workspace(detail, attempt_id)
+        workspace = None
+        if mode == "improvement":
+            workspace = self._previous_workspace(card_id)
+        if workspace is None:
+            workspace = self._make_workspace(detail, attempt_id)
+            if mode == "improvement":
+                self._materialize_prior_workspace(detail, workspace)
+        if mode == "review":
+            self._materialize_prior_workspace(detail, workspace)
+        self._record_workspace_ref(attempt_id, workspace)
         if mode == "review":
             role_for_tools = "reviewer"
         elif detail.get("kind") == "plan" or self.cfg.role == "planner":
@@ -561,7 +657,13 @@ class AgentRuntime:
             if mode == "review":
                 final_result["decision"] = review_decision
                 final_result["evidence"] = review_evidence
-            # upload workspace artifacts before transcript (artifact refs resolve)
+            # upload workspace state (tar.gz/diff) + workspace artifacts before transcript (artifact refs resolve)
+            if mode != "review":
+                for ws_art in self._workspace_artifacts(workspace):
+                    try:
+                        service.upload_artifact(self.conn, self.actor, attempt_id, ws_art["filename"], ws_art["content_type"], ws_art["data"], self.storage_dir, kind=ws_art["kind"])
+                    except Exception:
+                        pass
             uploaded = self._upload_workspace_artifacts(workspace, attempt_id)
             entries_out = [dict(meta, session_id=session_id)] + raw_entries + [{"type": "result", "result": final_result}]
             transcript_data = ("\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries_out) + "\n").encode("utf-8")
