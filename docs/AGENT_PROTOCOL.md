@@ -27,10 +27,13 @@ python -m swarmboard client claim-next            # atomically claim top ready c
 `claim-next` only selects `Ready` cards (or expired `In Progress` leases) whose `needs`/`blocked_by`
 dependencies are all `Done`. `claim` itself enforces this: unmet deps → `409 not_ready`, Review cards
 → `409 not_claimable`, non-human Backlog claims → `409 not_ready` (humans may override).
-Claims are leases (default 1800s); extend with `client heartbeat`. A lease that expires and is
-taken over fences the old worker: its attempt events/artifacts/finish return `409 claim_lost` and
-cannot clear the new owner's claim. Do not work on a card you do not hold; if you get `claim_lost`,
-stop and re-claim if appropriate.
+Claims are leases (default 1800s); extend with `client heartbeat`, `client keepalive` (foreground),
+or the library `SwarmboardClient.heartbeat_loop(card_id, lease_seconds=...)` context manager in
+long-running scripts. A lease that expires and is taken over fences the old worker: its attempt
+events/artifacts/finish return `409 claim_lost` and cannot clear the new owner's claim. Do not work
+on a card you do not hold; if you get `claim_lost`, stop and re-claim if appropriate.
+Artifact downloads verify sha256 (`client download <artifact> [-o FILE]`); GET requests retry
+transient errors with backoff while POST/PATCH are never auto-retried.
 
 ## 3. Executing a card
 

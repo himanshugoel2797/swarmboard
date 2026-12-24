@@ -10,8 +10,11 @@ Configuration:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +46,8 @@ class SwarmboardClient:
         claims_file: str | None = None,
         actor: str | None = None,
         timeout: float = 30.0,
+        retries: int = 2,
+        backoff: float = 0.25,
     ):
         self.url = (url or os.environ.get("SWARMBOARD_URL") or DEFAULT_URL).rstrip("/")
         self.token_file = os.path.expanduser(
@@ -54,6 +59,20 @@ class SwarmboardClient:
             claims_file or os.environ.get("SWARMBOARD_CLAIMS_FILE") or DEFAULT_CLAIMS_FILE
         )
         self.timeout = timeout
+        self.retries = max(0, int(retries))
+        self.backoff = max(0.0, float(backoff))
+
+    def token_file_warning(self) -> str | None:
+        """Warn if a POSIX token file is readable by group/others."""
+        if os.name != "posix" or not self.token_file or not os.path.isfile(self.token_file):
+            return None
+        try:
+            mode = os.stat(self.token_file).st_mode & 0o777
+        except OSError:
+            return None
+        if mode & 0o077:
+            return f"warning: token file {self.token_file} has mode {oct(mode)}; chmod 600 it to protect the token"
+        return None
 
     # -- low-level --------------------------------------------------------
     def _read_token_file(self) -> str | None:
@@ -88,32 +107,48 @@ class SwarmboardClient:
         if json_body is not None:
             body = json.dumps(json_body).encode("utf-8")
             hdrs["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
-                ctype = resp.headers.get("Content-Type", "")
+        # Retry only safe/idempotent methods on transient failures (never POST/PATCH).
+        retryable_method = method.upper() in ("GET", "HEAD", "OPTIONS")
+        attempts = (self.retries + 1) if retryable_method else 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read()
+                    ctype = resp.headers.get("Content-Type", "")
+                    if "application/json" in ctype:
+                        return json.loads(raw.decode("utf-8"))
+                    return raw
+            except urllib.error.HTTPError as exc:
+                raw = exc.read()
+                ctype = exc.headers.get("Content-Type", "")
+                payload: Any = None
                 if "application/json" in ctype:
-                    return json.loads(raw.decode("utf-8"))
-                return raw
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
-            ctype = exc.headers.get("Content-Type", "")
-            payload: Any = None
-            if "application/json" in ctype:
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                except ValueError:
-                    payload = None
-            err = payload.get("error", {}) if isinstance(payload, dict) else {}
-            raise ClientError(
-                exc.code,
-                str(err.get("code") or "http_error"),
-                str(err.get("message") or exc.reason or f"HTTP {exc.code}"),
-                payload,
-            )
-        except urllib.error.URLError as exc:
-            raise ClientError(0, "connection_error", f"cannot reach {self.url}: {exc.reason}")
+                    try:
+                        payload = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        payload = None
+                err = payload.get("error", {}) if isinstance(payload, dict) else {}
+                client_exc = ClientError(
+                    exc.code,
+                    str(err.get("code") or "http_error"),
+                    str(err.get("message") or exc.reason or f"HTTP {exc.code}"),
+                    payload,
+                )
+                if retryable_method and exc.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                    last_exc = client_exc
+                    time.sleep(self.backoff * (2 ** attempt))
+                    continue
+                raise client_exc
+            except urllib.error.URLError as exc:
+                last_exc = ClientError(0, "connection_error", f"cannot reach {self.url}: {exc.reason}")
+                if retryable_method and attempt < attempts - 1:
+                    time.sleep(self.backoff * (2 ** attempt))
+                    continue
+                raise last_exc
+        assert last_exc is not None
+        raise last_exc
 
     # -- claims store -----------------------------------------------------
     def _claims_key(self, card_id: int) -> str:
@@ -170,6 +205,29 @@ class SwarmboardClient:
     def board(self, board_id: int) -> dict[str, Any]:
         return self.request("GET", f"/api/boards/{int(board_id)}")
 
+    def create_board(self, name: str, **fields: Any) -> dict[str, Any]:
+        body = {"name": name}
+        body.update(fields)
+        return self.request("POST", "/api/boards", json_body=body)
+
+    def update_board(self, board_id: int, **fields: Any) -> dict[str, Any]:
+        return self.request("PATCH", f"/api/boards/{int(board_id)}", json_body=fields)
+
+    def actors(self) -> list[dict[str, Any]]:
+        return self.request("GET", "/api/actors").get("actors", [])
+
+    def create_actor(self, handle: str, kind: str = "agent", display_name: str | None = None) -> dict[str, Any]:
+        body: dict[str, Any] = {"handle": handle, "kind": kind}
+        if display_name is not None:
+            body["display_name"] = display_name
+        return self.request("POST", "/api/actors", json_body=body)
+
+    def rotate_actor(self, actor_id: int) -> dict[str, Any]:
+        return self.request("POST", f"/api/actors/{int(actor_id)}/rotate", json_body={})
+
+    def disable_actor(self, actor_id: int) -> dict[str, Any]:
+        return self.request("POST", f"/api/actors/{int(actor_id)}/disable", json_body={})
+
     def cards(
         self,
         *,
@@ -195,6 +253,9 @@ class SwarmboardClient:
 
     def card(self, card_id: int, *, event_limit: int = 200) -> dict[str, Any]:
         return self.request("GET", f"/api/cards/{int(card_id)}", query={"event_limit": event_limit})
+
+    def card_events(self, card_id: int, *, limit: int = 200) -> list[dict[str, Any]]:
+        return self.request("GET", f"/api/cards/{int(card_id)}/events", query={"limit": limit}).get("events", [])
 
     def review(
         self, *, board_id: int | None = None, label: str | None = None, limit: int = 100, offset: int = 0
@@ -263,6 +324,17 @@ class SwarmboardClient:
         )
         self.clear_claim(card_id)
         return result
+
+    def heartbeat_loop(
+        self,
+        card_id: int,
+        *,
+        lease_seconds: float = 1800,
+        interval: float | None = None,
+        claim_token: str | None = None,
+    ) -> "HeartbeatLoop":
+        """Context manager that renews a card lease in a background thread until stopped."""
+        return HeartbeatLoop(self, card_id, lease_seconds=lease_seconds, interval=interval, claim_token=claim_token)
 
     def comment(self, card_id: int, body: str, reply_to: int | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"body": body}
@@ -361,3 +433,94 @@ class SwarmboardClient:
 
     def stats(self) -> dict[str, Any]:
         return self.request("GET", "/api/stats")
+
+    def artifact(self, artifact_id: int) -> dict[str, Any]:
+        return self.request("GET", f"/api/artifacts/{int(artifact_id)}")
+
+    def download_artifact(
+        self,
+        artifact_id: int,
+        dest_path: str | None = None,
+        *,
+        verify: bool = True,
+    ) -> dict[str, Any]:
+        """Download an artifact, optionally save it, and verify its sha256 against metadata."""
+        meta = self.artifact(artifact_id)
+        raw = self.request("GET", f"/api/artifacts/{int(artifact_id)}/download")
+        if not isinstance(raw, (bytes, bytearray)):
+            raise ClientError(0, "unexpected_response", "artifact download did not return bytes")
+        data = bytes(raw)
+        digest = hashlib.sha256(data).hexdigest()
+        expected = meta.get("sha256")
+        verified = bool(expected and digest == expected)
+        if verify and expected and not verified:
+            raise ClientError(0, "checksum_mismatch", f"artifact #{artifact_id} sha256 mismatch: expected {expected}, got {digest}")
+        saved = None
+        if dest_path:
+            dest_path = os.path.expanduser(dest_path)
+            parent = os.path.dirname(os.path.abspath(dest_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = dest_path + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, dest_path)
+            saved = dest_path
+        return {
+            "artifact_id": int(artifact_id),
+            "filename": meta.get("filename"),
+            "size_bytes": len(data),
+            "sha256": digest,
+            "expected_sha256": expected,
+            "verified": verified,
+            "path": saved,
+        }
+
+
+class HeartbeatLoop:
+    """Background lease renewal helper; use as a context manager or call start()/stop()."""
+
+    def __init__(
+        self,
+        client: SwarmboardClient,
+        card_id: int,
+        *,
+        lease_seconds: float = 1800,
+        interval: float | None = None,
+        claim_token: str | None = None,
+    ):
+        self.client = client
+        self.card_id = int(card_id)
+        self.lease_seconds = float(lease_seconds)
+        self.interval = float(interval) if interval is not None else max(1.0, min(60.0, self.lease_seconds / 3.0))
+        self.claim_token = claim_token
+        self.error: Exception | None = None
+        self.beats = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                self.client.heartbeat(self.card_id, self.claim_token, lease_seconds=self.lease_seconds)
+                self.beats += 1
+            except Exception as exc:
+                self.error = exc
+                return
+
+    def start(self) -> "HeartbeatLoop":
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name=f"swarmboard-heartbeat-{self.card_id}", daemon=True)
+            self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> "HeartbeatLoop":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()

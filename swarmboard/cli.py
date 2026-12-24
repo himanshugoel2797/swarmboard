@@ -291,7 +291,15 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _make_client(args: argparse.Namespace) -> SwarmboardClient:
-    return SwarmboardClient(url=args.url, token=args.token, token_file=args.token_file, actor=getattr(args, "actor", None))
+    c = SwarmboardClient(url=args.url, token=args.token, token_file=args.token_file, actor=getattr(args, "actor", None))
+    warning = c.token_file_warning()
+    if warning and not getattr(args, "_token_warning_shown", False):
+        print(warning, file=sys.stderr)
+        try:
+            args._token_warning_shown = True
+        except Exception:
+            pass
+    return c
 
 
 def _emit_json(data: Any) -> None:
@@ -352,6 +360,56 @@ def _client_review(args: argparse.Namespace) -> int:
             f"    artifacts={len(artifacts)} transcripts={len(transcripts)}"
             + (f"  summary: {c.get('result_summary', '')[:160]}" if c.get("result_summary") else "")
         )
+    return 0
+
+
+def _client_actors(args: argparse.Namespace) -> int:
+    actors = _make_client(args).actors()
+    if args.json_output:
+        _emit_json(actors)
+    else:
+        for a in actors:
+            print(f"{a['id']:>4}  {a['kind']:<6}  {a['handle']:<32}  {a.get('display_name') or ''}")
+    return 0
+
+
+def _client_download(args: argparse.Namespace) -> int:
+    c = _make_client(args)
+    dest = args.output
+    if not dest:
+        meta = c.artifact(args.artifact_id)
+        dest = meta.get("filename") or f"artifact-{args.artifact_id}"
+    result = c.download_artifact(args.artifact_id, dest, verify=not args.no_verify)
+    if args.json_output:
+        _emit_json(result)
+    else:
+        print(
+            f"Downloaded artifact #{result['artifact_id']} -> {result['path']} "
+            f"({result['size_bytes']} bytes, sha256={result['sha256']}, verified={result['verified']})"
+        )
+    return 0
+
+
+def _client_keepalive(args: argparse.Namespace) -> int:
+    c = _make_client(args)
+    hb = c.heartbeat_loop(args.card_id, lease_seconds=args.lease, interval=args.interval)
+    hb.start()
+    print(f"Renewing lease for card #{args.card_id} every {hb.interval:.1f}s (Ctrl+C to stop)", flush=True)
+    try:
+        while True:
+            time.sleep(0.5)
+            if hb.error is not None:
+                raise hb.error
+    except KeyboardInterrupt:
+        pass
+    finally:
+        hb.stop()
+    if hb.error is not None:
+        raise hb.error
+    if args.json_output:
+        _emit_json({"card_id": args.card_id, "heartbeats": hb.beats})
+    else:
+        print(f"Stopped after {hb.beats} heartbeat(s)")
     return 0
 
 
@@ -857,6 +915,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_client("whoami", "show the actor for the current credentials", _client_whoami)
     add_client("boards", "list boards", _client_boards)
+    add_client("actors", "list actors (human tokens only)", _client_actors)
 
     sp = add_client("ready", "list ready cards", _client_ready)
     sp.add_argument("--board", type=int, default=None)
@@ -889,6 +948,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add_client("release", "release a claimed card", _client_release)
     sp.add_argument("card_id", type=int)
+
+    sp = add_client("keepalive", "renew a card lease in the foreground until interrupted", _client_keepalive)
+    sp.add_argument("card_id", type=int)
+    sp.add_argument("--lease", type=float, default=1800)
+    sp.add_argument("--interval", type=float, default=None)
+
+    sp = add_client("download", "download an artifact and verify its sha256", _client_download)
+    sp.add_argument("artifact_id", type=int)
+    sp.add_argument("-o", "--output", default=None, help="destination file (default: artifact filename in cwd)")
+    sp.add_argument("--no-verify", action="store_true", help="skip sha256 verification")
 
     sp = add_client("comment", "comment on a card (message arg or stdin)", _client_comment)
     sp.add_argument("card_id", type=int)
