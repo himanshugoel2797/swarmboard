@@ -213,13 +213,17 @@ class CoreTest(unittest.TestCase):
         with self.assertRaises(service.ApiError) as ctx:
             service.finish_attempt(self.conn, self.r1, cl["attempt"]["id"], "succeeded", summary="x")
         self.assertEqual(ctx.exception.status, 403)
-        # failed attempt -> Pending + logged, next claim must be fresh builder (b2 has attempt -> blocked; b1 creator -> blocked)
+        # failed attempt -> Pending + logged; creator still blocked; a builder with only failed attempts may retry
         service.finish_attempt(self.conn, self.b2, cl["attempt"]["id"], "failed", summary="broke", error="boom")
         self.assertEqual(service._get_card_row(self.conn, t2["id"])["status"], "Pending")
-        with self.assertRaises(service.ApiError):
-            service.claim_card(self.conn, self.b2, t2["id"])
-        with self.assertRaises(service.ApiError):
+        with self.assertRaises(service.ApiError) as ctx:
             service.claim_card(self.conn, self.b1, t2["id"])
+        self.assertEqual(ctx.exception.code, "not_fresh_builder")
+        retry = service.claim_card(self.conn, self.b2, t2["id"])
+        self.assertEqual(retry["card"]["status"], "In Progress")
+        self.assertNotEqual(retry["attempt"]["id"], cl["attempt"]["id"])
+        # a fresh builder can also take it after release
+        service.release(self.conn, self.b2, t2["id"], retry["claim_token"])
         b3 = service._get_actor_row(self.conn, service.create_actor(self.conn, "builder-3", "agent")["id"])
         cl3 = service.claim_card(self.conn, b3, t2["id"])
         self.assertEqual(cl3["card"]["status"], "In Progress")

@@ -1461,11 +1461,13 @@ def claim_card(
             if row["kind"] != "plan":
                 if actor["id"] == row["created_by"]:
                     raise ApiError(403, "not_fresh_builder", "builder must be a fresh agent (not the creator)")
-                prior = conn.execute(
-                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement','review')", (card_id, actor["id"])
+                # A card in Pending only has failed/released prior attempts. Fresh builders are preferred,
+                # but a builder with only failed attempts may retry (prevents deadlock with a bounded pool).
+                prior_succeeded = conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement') AND status='succeeded'", (card_id, actor["id"])
                 ).fetchone()[0]
-                if int(prior) > 0:
-                    raise ApiError(403, "not_fresh_builder", "builder must be fresh for this task (no prior attempts/reviews)")
+                if int(prior_succeeded) > 0:
+                    raise ApiError(403, "not_fresh_builder", "builder already completed a work attempt on this card")
         board = _get_board_row(conn, row["board_id"])
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
         _expire_running_attempts(conn, card_id, ("work",), now)
