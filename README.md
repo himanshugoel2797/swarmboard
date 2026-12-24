@@ -190,6 +190,9 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 | `client reindex` | rebuild the derived FTS index (human actor) |
 | `client metrics [--board ID]` | attempt metrics: tokens/cost/latency totals + by runner/model |
 | `client transcript <attempt-id> [--limit N]` | preview an attempt's JSONL transcript + summary |
+| `client context <card> [--budget-tokens N] [--q Q] [--no-links]` | budgeted, cited context pack for a card (structured or hybrid-search focused) |
+| `client retrieval-rebuild [--backend B]` / `retrieval-status` | rebuild / inspect the derived retrieval index (rebuild is human-only) |
+| `client retrieval-search <q> [--limit N] [--card ID] [--board ID] [--mode hybrid\|fts\|vector]` | hybrid (FTS5 + vector) retrieval over indexed chunks |
 
 Client hardening: GET requests retry transient 429/5xx/connection errors with backoff (POST/PATCH are
 never auto-retried), artifact downloads verify sha256 against metadata, `SwarmboardClient.heartbeat_loop`
@@ -202,7 +205,9 @@ with stable `--json` output across commands.
 `init [--demo]`, `bootstrap --seed FILE`, `actor create/rotate/disable/list`, `seed import`,
 `reindex --db PATH` (rebuild derived FTS from source tables), `serve [--auth none|token] [--host]
 [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `runner` / `worker`,
-`demo`, `backup`, `restore`, `cleanup --db ... --older-than-days N [--dry-run] [--json]` (artifact/transcript retention).
+`demo`, `backup`, `restore`, `cleanup --db ... --older-than-days N [--dry-run] [--json]` (artifact/transcript retention),
+`retrieval rebuild|status|eval --db ...` (derived retrieval index + context packs),
+`dispatch --workers-file FILE [--max-slots 16 --human-reserve 2 --max-attempts 3 --backoff-seconds 30 --planner-threshold 3 --planner-cmd CMD --pause-file PATH --once]` (dispatcher/scheduler).
 
 ## REST API (base)
 
@@ -236,6 +241,10 @@ Auth depends on mode: `--auth none` uses `X-Swarmboard-Actor` (default operator)
 | GET | `/api/review` | review queue (`board`, `label`, `limit`, `offset`): Review cards with creator/attempt authors, artifacts/transcripts, reviewer assignment, time in review, eligible reviewers |
 | GET | `/api/search` | FTS5 search: `q` (phrases supported, AND→OR fallback), `kind`, `board`, `status`, `label`, `card`, `limit`, `offset`; returns mode/total/hits with snippets+links |
 | POST | `/api/reindex` | rebuild derived FTS index from source tables (human-only) |
+| GET | `/api/cards/{id}/context` | budgeted cited context pack (`budget_tokens`, `q`, `include_links`, `backend`) |
+| POST | `/api/retrieval/rebuild` | rebuild derived retrieval chunks/FTS/vectors from source tables (human-only; `backend`) |
+| GET | `/api/retrieval/status` | retrieval index status (built, chunks, vectors, sources, meta) |
+| GET | `/api/retrieval/search` | hybrid retrieval search (`q`, `limit`, `card`, `board`, `mode=hybrid\|fts\|vector`) |
 | GET | `/api/stats` | derived ledger metrics (incl. `verification`: verified/disputed/pass_rate/dispute_rate/in_review/avg_time_in_review_seconds) |
 
 ## Review workflow
@@ -324,6 +333,45 @@ busy without doing any model work:
   events (`launch`, `worker_exit`, `retry_skip`, `stale_lease`, `planner_trigger`, `conflict`, ...).
   `tests/test_dispatcher.py` covers budget/no-double-claims, conflicts, retry/backoff/max attempts,
   planner threshold/cooldown, pause file, stale leases and label/worker matching with a fake runner.
+
+## Retrieval & context packs (derived, v2)
+
+`swarmboard/retrieval.py` adds a derived, fully rebuildable retrieval index and budgeted context packs on
+top of the ledger. It is not required for the base worker and never modifies the substrate tables.
+
+- **Chunking:** deterministic ~700-char chunks (100-char overlap) over card text (title/description/result/
+  verification), comments, attempt summaries + transcript summaries, and artifact *metadata* (filename/kind/
+  content_type/sha256/size). Raw artifact files are never read or embedded. Stored in `retrieval_chunks`
+  with sha256 and token estimate.
+- **Hybrid retrieval:** SQLite FTS5 (`retrieval_fts`, BM25 + snippets, phrase parsing / AND→OR fallback /
+  400 on invalid queries, reused from search) + local vector cosine, fused with reciprocal-rank fusion.
+  Filters: `card`, `board`; modes `hybrid`/`fts`/`vector`.
+- **Embedding model:** dependency-free local hashed bag-of-words embedding (256 dims, signed blake2b
+  hashing, sublinear tf, L2-normalized, stopword-filtered). Deterministic across processes/machines, no
+  model download or network calls. Quality is lexical-ish; swap in a real embedding model later behind
+  the same interface.
+- **Vector store interface:** `VectorStore` with `LocalVectorStore` (SQLite `retrieval_vectors` table)
+  as default. External adapters (`sqlite-vec`, `qdrant`, `meilisearch`) are recognized names only and are
+  gated behind `SWARMBOARD_ENABLE_EXTERNAL_VECTOR=1` + `--backend`/`SWARMBOARD_VECTOR_BACKEND`; without
+  the flag they return a clear `vector_backend_disabled` error. No external service is bundled or required.
+- **Context packs:** `GET /api/cards/{id}/context?budget_tokens=&q=` (or `swarmboard client context`)
+  returns a budgeted bundle: card core first, then (with `q`) hybrid-retrieved chunks scoped to the card
+  (falling back to the board), or (without `q`) comments, attempts, artifact metadata and linked cards,
+  greedily packed under the token budget (~4 chars/token estimate). Every item has a citation
+  (`[chunk:<id>]` or `[card:<id>]` etc.) plus kind/ref_id/card_id/sha256; response includes `items`,
+  `citations`, `text`, `used_tokens`, `remaining_tokens`.
+- **Rebuild & evaluation:** `swarmboard retrieval rebuild --db ...` (or `POST /api/retrieval/rebuild`,
+  human-only) drops and rebuilds chunks/FTS/vectors/meta from source tables; chunk ids/text/sha256 are
+  deterministic, so drop+rebuild reproduces the index without affecting substrate rows. `swarmboard
+  retrieval status` shows counts/meta. `swarmboard retrieval eval --db ... [--k 5]` evaluates
+  hybrid/fts/vector hit-rate + MRR over seeded card-title queries (or explicit cases via the library
+  API). `tests/test_retrieval.py` covers chunking/embeddings determinism, backend flag, rebuild without
+  substrate changes, hybrid modes/filters/invalid queries, context-pack budget/citations/links/query,
+  evaluation, API auth/rebuild permissions and CLI commands.
+- **Privacy:** the index contains only ledger text and artifact metadata, stored in the same SQLite DB;
+  raw artifact/transcript contents are not copied into chunks. Context packs are returned only through
+  authenticated API calls. Dropping `retrieval_chunks`/`retrieval_fts`/`retrieval_vectors`/`retrieval_meta`
+  removes the derived index without data loss.
 
 ## Seed queue (14 tasks)
 

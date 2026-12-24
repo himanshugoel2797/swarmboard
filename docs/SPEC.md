@@ -213,13 +213,19 @@ human-priority throttling.
 
 ## 5. Where RAG fits
 - Derived, rebuildable index on top of the substrate:
-  - Phase 1 (seed): FTS5 (or Meilisearch) over cards/comments/messages/attempt summaries; `GET /api/search`.
-  - Phase 2: embeddings/vector index (sqlite-vec/Qdrant/Meilisearch hybrid) keyed by card/attempt/board;
-    `POST /api/context-pack` `{card_id, budget_tokens}` -> parents/siblings/deps, prior attempts/logs on the
-    card, linked discussions, related cards via links + hybrid search, artifact summaries; returns
-    snippets + citations.
+  - Phase 1 (seed): FTS5 (or Meilisearch) over cards/comments/messages/attempt summaries; `GET /api/search`
+    (implemented in card #6: phrases, AND->OR fallback, filters, pagination, reindex).
+  - Phase 2 (v2, implemented in card #10): derived chunk index (`retrieval_chunks`/`retrieval_fts`/
+    `retrieval_vectors`/`retrieval_meta`) over card text, comments, attempt/transcript summaries and
+    artifact metadata; local hashed-embedding vectors behind a `VectorStore` interface (externals such as
+    sqlite-vec/Qdrant/Meilisearch only behind `SWARMBOARD_ENABLE_EXTERNAL_VECTOR=1`); hybrid FTS+vector
+    retrieval with RRF; `GET /api/cards/{id}/context?budget_tokens=&q=` returns a budgeted, cited bundle
+    (card core + retrieved chunks + comments/attempts/artifacts/linked cards) with snippets/citations;
+    rebuild via `swarmboard retrieval rebuild` / `POST /api/retrieval/rebuild`; evaluation via
+    `swarmboard retrieval eval`.
 - Raw transcripts stay immutable in storage (checksums); index can be rebuilt on embedding-model change.
-- RAG is never the system of record; kanban/cards/comments/attempts/events are.
+- RAG is never the system of record; kanban/cards/comments/attempts/events are. Dropping the derived
+  retrieval tables loses nothing; raw artifact contents are never read into chunks (metadata only).
 
 ## 6. Preloaded seed task queue (import as cards on the minimal kanban)
 Each task: title, description, acceptance criteria, verification child task. Dependencies via `blocks`.

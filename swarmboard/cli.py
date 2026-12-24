@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
+from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
 from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_duration, fmt_time
 from .service import ApiError
@@ -262,6 +262,69 @@ def cmd_reindex(args: argparse.Namespace) -> int:
         return 1
     finally:
         conn.close()
+    return 0
+
+
+def cmd_retrieval_rebuild(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    try:
+        db.migrate(conn)
+        result = retrieval_mod.reindex_retrieval(conn, backend=args.backend)
+    except (ApiError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    if getattr(args, "json_output", False):
+        _emit_json(result)
+    else:
+        src = " ".join(f"{k}={v}" for k, v in sorted((result.get("sources") or {}).items()))
+        print(
+            f"rebuilt retrieval index: chunks={result['chunks']} vectors={result['vectors']} "
+            f"backend={result['backend']} dim={result['embed_dim']} sources=[{src}]"
+        )
+    return 0
+
+
+def cmd_retrieval_status(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    try:
+        db.migrate(conn)
+        result = retrieval_mod.retrieval_status(conn)
+    except (ApiError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    if getattr(args, "json_output", False):
+        _emit_json(result)
+    else:
+        src = " ".join(f"{k}={v}" for k, v in sorted((result.get("sources") or {}).items()))
+        print(
+            f"retrieval index: built={result['built']} chunks={result['chunks']} vectors={result['vectors']} "
+            f"sources=[{src}] meta={result.get('meta')}"
+        )
+    return 0
+
+
+def cmd_retrieval_eval(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    try:
+        db.migrate(conn)
+        result = retrieval_mod.evaluate_retrieval(conn, k=args.k, backend=args.backend)
+    except (ApiError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    if getattr(args, "json_output", False):
+        _emit_json(result)
+    else:
+        print(f"retrieval evaluation (k={result['k']}, cases={len(result['cases'])})")
+        for mode, r in result["results"].items():
+            hr = "-" if r["hit_rate"] is None else f"{100 * r['hit_rate']:.1f}%"
+            mrr = "-" if r["mrr"] is None else f"{r['mrr']:.3f}"
+            print(f"  {mode:<8} hit_rate={hr} mrr={mrr} hits={r['hits']}/{r['cases']}")
     return 0
 
 
@@ -578,6 +641,70 @@ def _client_reindex(args: argparse.Namespace) -> int:
     else:
         counts = result.get("reindexed", {})
         print("reindexed FTS: " + " ".join(f"{k}={v}" for k, v in counts.items()))
+    return 0
+
+
+def _client_context(args: argparse.Namespace) -> int:
+    data = _make_client(args).context_pack(
+        args.card_id,
+        budget_tokens=args.budget_tokens,
+        q=args.q,
+        include_links=not args.no_links,
+        backend=args.backend,
+    )
+    if args.json_output:
+        _emit_json(data)
+    else:
+        print(
+            f"Context pack for card #{data['card_id']} (budget={data['budget_tokens']} used={data['used_tokens']} "
+            f"remaining={data['remaining_tokens']}, items={len(data['items'])})"
+        )
+        if data.get("query"):
+            print(f"Query: {data['query']}")
+        print(data.get("text") or "")
+    return 0
+
+
+def _client_retrieval_rebuild(args: argparse.Namespace) -> int:
+    result = _make_client(args).retrieval_rebuild(backend=args.backend)
+    if args.json_output:
+        _emit_json(result)
+    else:
+        r = result.get("rebuilt", {})
+        src = " ".join(f"{k}={v}" for k, v in sorted((r.get("sources") or {}).items()))
+        print(f"rebuilt retrieval index: chunks={r.get('chunks')} vectors={r.get('vectors')} backend={r.get('backend')} sources=[{src}]")
+    return 0
+
+
+def _client_retrieval_status(args: argparse.Namespace) -> int:
+    data = _make_client(args).retrieval_status()
+    if args.json_output:
+        _emit_json(data)
+    else:
+        src = " ".join(f"{k}={v}" for k, v in sorted((data.get("sources") or {}).items()))
+        print(f"retrieval index: built={data.get('built')} chunks={data.get('chunks')} vectors={data.get('vectors')} sources=[{src}]")
+    return 0
+
+
+def _client_retrieval_search(args: argparse.Namespace) -> int:
+    data = _make_client(args).retrieval_search(
+        args.query,
+        limit=args.limit,
+        card_id=args.card,
+        board_id=args.board,
+        mode=args.mode,
+        backend=args.backend,
+    )
+    hits = data.get("hits", [])
+    if args.json_output:
+        _emit_json(hits)
+    elif not hits:
+        print("no results")
+    else:
+        print(f"{len(hits)} hit(s) (mode={data.get('mode')})")
+        for h in hits:
+            print(f"{h['citation']} [{h['kind']} #{h['ref_id']}] card #{h.get('card_id')} score={h['score']:.4f} fts={h['fts_score']:.3f} vec={h['vector_score']:.3f}")
+            print(f"    {h.get('snippet', '')}")
     return 0
 
 
@@ -1062,6 +1189,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_reindex.add_argument("--db", required=True)
     p_reindex.set_defaults(func=cmd_reindex)
 
+    p_ret = sub.add_parser("retrieval", help="derived retrieval index + context packs (rebuild/status/eval)")
+    ret_sub = p_ret.add_subparsers(dest="retrieval_command", required=True)
+    p_rr = ret_sub.add_parser("rebuild", help="rebuild the derived retrieval chunks/vectors/FTS index")
+    p_rr.add_argument("--db", required=True)
+    p_rr.add_argument("--backend", default=None, help="vector backend (default: local; externals behind SWARMBOARD_ENABLE_EXTERNAL_VECTOR=1)")
+    p_rr.add_argument("--json", dest="json_output", action="store_true")
+    p_rr.set_defaults(func=cmd_retrieval_rebuild)
+    p_rs = ret_sub.add_parser("status", help="show retrieval index status")
+    p_rs.add_argument("--db", required=True)
+    p_rs.add_argument("--json", dest="json_output", action="store_true")
+    p_rs.set_defaults(func=cmd_retrieval_status)
+    p_re = ret_sub.add_parser("eval", help="evaluate hybrid/fts/vector retrieval on seeded card queries")
+    p_re.add_argument("--db", required=True)
+    p_re.add_argument("--k", type=int, default=5)
+    p_re.add_argument("--backend", default=None)
+    p_re.add_argument("--json", dest="json_output", action="store_true")
+    p_re.set_defaults(func=cmd_retrieval_eval)
+
     p_serve = sub.add_parser("serve", help="run the HTTP API + UI server")
     p_serve.add_argument("--db", required=True)
     p_serve.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1; use 0.0.0.0 for LAN with --auth token)")
@@ -1232,6 +1377,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_client("reindex", "rebuild the derived FTS index (human actor)", _client_reindex)
     add_client("stats", "show ledger stats", _client_stats)
+
+    sp = add_client("context", "get a budgeted, cited context pack for a card", _client_context)
+    sp.add_argument("card_id", type=int)
+    sp.add_argument("--budget-tokens", type=int, default=1500)
+    sp.add_argument("--q", default=None, help="optional query to focus retrieval (hybrid search)")
+    sp.add_argument("--no-links", action="store_true", help="do not include linked cards")
+    sp.add_argument("--backend", default=None)
+
+    sp = add_client("retrieval-rebuild", "rebuild the derived retrieval index (human actor)", _client_retrieval_rebuild)
+    sp.add_argument("--backend", default=None)
+    add_client("retrieval-status", "show retrieval index status", _client_retrieval_status)
+
+    sp = add_client("retrieval-search", "hybrid (FTS + vector) retrieval over indexed chunks", _client_retrieval_search)
+    sp.add_argument("query")
+    sp.add_argument("--limit", type=int, default=10)
+    sp.add_argument("--card", type=int, default=None)
+    sp.add_argument("--board", type=int, default=None)
+    sp.add_argument("--mode", choices=["hybrid", "fts", "vector"], default="hybrid")
+    sp.add_argument("--backend", default=None)
 
     sp = add_client("metrics", "show attempt metrics (tokens/cost/latency by runner/model)", _client_metrics)
     sp.add_argument("--board", type=int, default=None)

@@ -189,6 +189,71 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   body,
   tokenize='unicode61'
 );
+
+-- Derived retrieval / context-pack index (rebuildable; never the source of record).
+CREATE TABLE IF NOT EXISTS retrieval_chunks (
+  id INTEGER PRIMARY KEY,
+  board_id INTEGER,
+  card_id INTEGER,
+  kind TEXT NOT NULL,
+  ref_id INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  token_count INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_card ON retrieval_chunks(card_id);
+CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_ref ON retrieval_chunks(kind, ref_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(
+  chunk_id UNINDEXED,
+  body,
+  tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS retrieval_vectors (
+  chunk_id INTEGER PRIMARY KEY,
+  dim INTEGER NOT NULL,
+  vector TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS retrieval_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+"""
+
+RETRIEVAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS retrieval_chunks (
+  id INTEGER PRIMARY KEY,
+  board_id INTEGER,
+  card_id INTEGER,
+  kind TEXT NOT NULL,
+  ref_id INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL DEFAULT 0,
+  text TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  token_count INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_card ON retrieval_chunks(card_id);
+CREATE INDEX IF NOT EXISTS idx_retrieval_chunks_ref ON retrieval_chunks(kind, ref_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(
+  chunk_id UNINDEXED,
+  body,
+  tokenize='unicode61'
+);
+CREATE TABLE IF NOT EXISTS retrieval_vectors (
+  chunk_id INTEGER PRIMARY KEY,
+  dim INTEGER NOT NULL,
+  vector TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS retrieval_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 """
 
 
@@ -225,6 +290,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "attempts", "budget_seconds", "REAL")
     _ensure_column(conn, "attempts", "max_steps", "INTEGER")
     _ensure_column(conn, "attempts", "steps", "INTEGER")
+    # derived retrieval index tables (additive; safe on older DBs)
+    conn.executescript(RETRIEVAL_SCHEMA)
 
 
 def init_db(db_path: str) -> None:

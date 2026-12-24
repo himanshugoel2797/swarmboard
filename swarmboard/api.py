@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from . import __version__, db, service
+from . import __version__, db, retrieval, service
 from .service import ApiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -367,6 +367,22 @@ class Handler(BaseHTTPRequestHandler):
             self._auth()
             return self._send_json(200, service.get_card_metrics(conn, int(m.group(1))))
 
+        m = re.match(r"^/api/cards/(\d+)/context$", path)
+        if m and method == "GET":
+            self._auth()
+            include_links = (_q_str(q, "include_links", "1") or "1").lower() not in ("0", "false", "no")
+            return self._send_json(
+                200,
+                retrieval.build_context_pack(
+                    conn,
+                    int(m.group(1)),
+                    budget_tokens=_q_int(q, "budget_tokens", retrieval.DEFAULT_BUDGET_TOKENS) or retrieval.DEFAULT_BUDGET_TOKENS,
+                    q=_q_str(q, "q") or None,
+                    include_links=include_links,
+                    backend=_q_str(q, "backend"),
+                ),
+            )
+
         m = re.match(r"^/api/cards/(\d+)/verify$", path)
         if m and method == "POST":
             actor = self._auth()
@@ -502,6 +518,35 @@ class Handler(BaseHTTPRequestHandler):
             if actor["kind"] != "human":
                 raise ApiError(403, "forbidden", "only human actors can trigger reindex via the API")
             return self._send_json(200, {"reindexed": service.reindex_fts(conn)})
+
+        if path == "/api/retrieval/rebuild" and method == "POST":
+            actor = self._auth()
+            if actor["kind"] != "human":
+                raise ApiError(403, "forbidden", "only human actors can trigger retrieval rebuild via the API")
+            return self._send_json(200, {"rebuilt": retrieval.reindex_retrieval(conn, backend=_q_str(q, "backend"))})
+
+        if path == "/api/retrieval/status" and method == "GET":
+            self._auth()
+            return self._send_json(200, retrieval.retrieval_status(conn))
+
+        if path == "/api/retrieval/search" and method == "GET":
+            self._auth()
+            return self._send_json(
+                200,
+                {
+                    "query": _q_str(q, "q", "") or "",
+                    "mode": _q_str(q, "mode", "hybrid") or "hybrid",
+                    "hits": retrieval.hybrid_search(
+                        conn,
+                        _q_str(q, "q", "") or "",
+                        limit=_q_int(q, "limit", 10) or 10,
+                        card_id=_q_int(q, "card"),
+                        board_id=_q_int(q, "board"),
+                        mode=_q_str(q, "mode", "hybrid") or "hybrid",
+                        backend=_q_str(q, "backend"),
+                    ),
+                },
+            )
 
         if path == "/api/stats" and method == "GET":
             self._auth()
