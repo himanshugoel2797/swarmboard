@@ -99,10 +99,15 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
     comp_cfg = agents_cfg.get("compaction") or {}
     sb_cfg_dict = cfg.get("sandbox") or {}
 
-    # initial lease cleanup on startup
+    # initial cleanup on startup: this process owns the workers, so any attempt still marked running is orphaned
     try:
         c = db.connect(paths["db_path"])
         try:
+            now = db.now()
+            with db.transaction(c):
+                c.execute("UPDATE attempts SET status='failed', ended_at=?, summary=COALESCE(summary,'worker process restarted'), error='process_restart' WHERE status='running'", (now,))
+                c.execute("UPDATE cards SET status='Pending', owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, updated_at=? WHERE status='In Progress'", (now,))
+                c.execute("UPDATE cards SET review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=? WHERE status='Pending Review'", (now,))
             service.reap_expired_claims(c)
         finally:
             c.close()
