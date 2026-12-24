@@ -1450,13 +1450,14 @@ def claim_card(
         if row["owner_id"] is not None and row["lease_expires_at"] and row["lease_expires_at"] > now:
             raise ApiError(409, "card_claimed", "card is actively claimed", {"owner_id": row["owner_id"], "lease_expires_at": row["lease_expires_at"]})
         if actor["kind"] != "human":
-            if actor["id"] == row["created_by"] and row["kind"] != "plan":
-                raise ApiError(403, "not_fresh_builder", "builder must be a fresh agent (not the creator)")
-            prior = conn.execute(
-                "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement','review')", (card_id, actor["id"])
-            ).fetchone()[0]
-            if int(prior) > 0:
-                raise ApiError(403, "not_fresh_builder", "builder must be fresh for this task (no prior attempts/reviews)")
+            if row["kind"] != "plan":
+                if actor["id"] == row["created_by"]:
+                    raise ApiError(403, "not_fresh_builder", "builder must be a fresh agent (not the creator)")
+                prior = conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement','review')", (card_id, actor["id"])
+                ).fetchone()[0]
+                if int(prior) > 0:
+                    raise ApiError(403, "not_fresh_builder", "builder must be fresh for this task (no prior attempts/reviews)")
         board = _get_board_row(conn, row["board_id"])
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
         token = _new_token("sbclaim_")

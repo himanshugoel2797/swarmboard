@@ -70,8 +70,30 @@ class BoardTools:
             return int(boards[0]["id"])
         raise service.ApiError(400, "missing_board", "board_id or project_id is required")
 
+    def _find_duplicate(self, board_id: int, kind: str, title: str) -> dict[str, Any] | None:
+        board = service._get_board_row(self.conn, int(board_id))
+        norm = " ".join((title or "").strip().lower().split())
+        if not norm:
+            return None
+        rows = self.conn.execute(
+            """SELECT c.id FROM cards c JOIN boards b ON b.id=c.board_id
+               WHERE b.project_id=? AND c.kind=? AND c.status NOT IN ('Cancelled') ORDER BY c.id""",
+            (int(board["project_id"]), kind),
+        ).fetchall()
+        for r in rows:
+            row = service._get_card_row(self.conn, int(r["id"]))
+            if " ".join((row["title"] or "").strip().lower().split()) == norm:
+                out = service._card_public(self.conn, row)
+                out["existing"] = True
+                out["note"] = f"existing {kind} with the same title returned instead of creating a duplicate"
+                return out
+        return None
+
     def create_epic(self, title: str, description: str = "", *, board_id: int | None = None, project_id: int | None = None, priority: int = 0, labels: list[str] | None = None) -> dict[str, Any]:
         bid = self._resolve_board(board_id, project_id)
+        dup = self._find_duplicate(bid, "epic", title)
+        if dup is not None:
+            return dup
         return service.create_card(self.conn, self.actor, bid, title, kind="epic", description=description, priority=priority, labels=labels, status="Backlog")
 
     def create_task(
@@ -90,6 +112,9 @@ class BoardTools:
         depends_on: list[int] | None = None,
     ) -> dict[str, Any]:
         bid = self._resolve_board(board_id, project_id)
+        dup = self._find_duplicate(bid, "task", title)
+        if dup is not None:
+            return dup
         card = service.create_card(
             self.conn,
             self.actor,

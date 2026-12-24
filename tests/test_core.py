@@ -152,9 +152,31 @@ class CoreTest(unittest.TestCase):
         # graph neighborhood for idea includes project/task edges
         g = service.graph_neighborhood(self.conn, "idea", tidea["id"], depth=1)
         self.assertGreaterEqual(g["count"], 2)
+        # planner can retry a failed plan attempt (plan cards are retryable by planner identity, each attempt logged)
+        claim1 = service.claim_card(self.conn, planner, plan_card["id"], session_id="plan-1")
+        service.finish_attempt(self.conn, planner, claim1["attempt"]["id"], "failed", summary="budget", error="attempt token budget exceeded")
+        self.assertEqual(service._get_card_row(self.conn, plan_card["id"])["status"], "Pending")
+        claim2 = service.claim_card(self.conn, planner, plan_card["id"], session_id="plan-2")
+        self.assertEqual(claim2["card"]["status"], "In Progress")
+        self.assertNotEqual(claim1["attempt"]["id"], claim2["attempt"]["id"])
+        service.finish_attempt(self.conn, planner, claim2["attempt"]["id"], "succeeded", summary="planned")
+        self.assertEqual(service._get_card_row(self.conn, plan_card["id"])["status"], "Pending Review")
+        # planner tool duplicate guard: same title returns existing card instead of duplicate
+        from swarmboard import tools as tools_mod
+        reg = tools_mod.ToolRegistry(self.conn, planner, self.tmp.name if hasattr(self, "tmp") else ".", role="planner", protected_paths=[])
+        ok1, out1 = reg.execute("board_create_task", {"project_id": promoted["project"]["id"], "title": "Unique planned task", "description": "d", "acceptance_criteria": "a", "verification_instructions": "v"})
+        ok2, out2 = reg.execute("board_create_task", {"project_id": promoted["project"]["id"], "title": "unique  planned task", "description": "d2", "acceptance_criteria": "a", "verification_instructions": "v"})
+        self.assertTrue(ok1 and ok2, (out1, out2))
+        self.assertIn("existing", out2)
+        same_titles = [c for c in service.list_cards(self.conn, project_id=promoted["project"]["id"], kind="task", limit=200) if c["title"].lower() == "unique planned task"]
+        self.assertEqual(len(same_titles), 1)
+        ok3, out3 = reg.execute("board_create_epic", {"project_id": promoted["project"]["id"], "title": "Unique epic"})
+        ok4, out4 = reg.execute("board_create_epic", {"project_id": promoted["project"]["id"], "title": "unique epic"})
+        self.assertTrue(ok3 and ok4, (out3, out4))
+        self.assertIn("existing", out4)
         # project detail exposes plan status
         pd = service.get_project(self.conn, promoted["project"]["id"])
-        self.assertEqual(pd["plan_status"], "requested")
+        self.assertEqual(pd["plan_status"], "in_review")
         self.assertEqual(pd["plan_cards"][0]["id"], plan_card["id"])
         self.assertGreaterEqual(pd["open_ideas"], 0)
 

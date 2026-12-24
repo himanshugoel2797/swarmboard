@@ -194,8 +194,9 @@ class AgentRuntime:
                 "board_get_card, list_files, read_file, search_files) and then create optional epics (board_create_epic) and leaf tasks "
                 "(board_create_task) with clear titles, descriptions, concrete acceptance_criteria and verification_instructions, priorities, "
                 "labels and dependencies (depends_on / board_link_cards). Rules: max 2 task levels (epic container -> leaf tasks); do not modify "
-                "existing tasks or write code; avoid duplicates; keep tasks small enough for one agent attempt; create tasks Pending (or Backlog "
-                "only if explicitly requested); when the plan is complete call finish_task with a concise summary of what you created (ids/titles)."
+                "existing tasks or write code; avoid duplicates (existing tasks with the same title are returned instead of recreated); keep tasks small enough for one agent attempt; "
+                "typical plans are 4-12 leaf tasks; create tasks Pending (or Backlog only if explicitly requested); as soon as the plan is complete call finish_task "
+                "with a concise summary of what you created (ids/titles) — do not keep polishing indefinitely."
             )
             if mode == "improvement":
                 planner += " This is a resumed Needs Improvement attempt: read the reviewer feedback/comments and improve the plan accordingly."

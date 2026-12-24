@@ -41,7 +41,7 @@
       "max_tool_output_inline": 65536
     },
     "workers": [
-      {"handle": "planner-1", "token_file": "data/tokens/planner-1.token", "role": "planner", "model": "default", "max_concurrency": 1},
+      {"handle": "planner-1", "token_file": "data/tokens/planner-1.token", "role": "planner", "model": "default", "max_steps": 40, "max_tokens": 2000000, "max_concurrency": 1},
       {"handle": "builder-1", "token_file": "data/tokens/builder-1.token", "role": "builder", "model": "default", "max_concurrency": 1},
       {"handle": "reviewer-1", "token_file": "data/tokens/reviewer-1.token", "role": "reviewer", "model": "default", "max_concurrency": 1}
     ]
