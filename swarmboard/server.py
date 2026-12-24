@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
+import json
 import os
+import urllib.request
 from http.server import ThreadingHTTPServer
 
 from .api import Handler
+
+
+def _make_notifier(url: str | None):
+    if not url:
+        return None
+
+    def notify(payload: dict) -> None:
+        try:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=data,
+                method="POST",
+                headers={"Content-Type": "application/json", "User-Agent": "swarmboard"},
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                resp.read()
+        except Exception:
+            # Best-effort notification; the review_requested event is the durable record.
+            pass
+
+    return notify
 
 
 class SwarmboardServer(ThreadingHTTPServer):
@@ -21,6 +45,7 @@ class SwarmboardServer(ThreadingHTTPServer):
         auth_mode: str = "none",
         default_actor: str = "operator",
         cors_origin: str | None = None,
+        notify_webhook: str | None = None,
     ):
         super().__init__(addr, Handler)
         self.db_path = db_path
@@ -29,6 +54,8 @@ class SwarmboardServer(ThreadingHTTPServer):
         self.auth_mode = auth_mode
         self.default_actor = default_actor
         self.cors_origin = cors_origin
+        self.notify_webhook_url = notify_webhook
+        self.notify_webhook = _make_notifier(notify_webhook)
 
 
 def create_server(
@@ -40,6 +67,7 @@ def create_server(
     auth_mode: str = "none",
     default_actor: str = "operator",
     cors_origin: str | None = None,
+    notify_webhook: str | None = None,
 ) -> SwarmboardServer:
     os.makedirs(storage_dir, exist_ok=True)
     return SwarmboardServer(
@@ -50,6 +78,7 @@ def create_server(
         auth_mode=auth_mode,
         default_actor=default_actor,
         cors_origin=cors_origin,
+        notify_webhook=notify_webhook,
     )
 
 
@@ -62,6 +91,7 @@ def run_server(
     auth_mode: str = "none",
     default_actor: str = "operator",
     cors_origin: str | None = None,
+    notify_webhook: str | None = None,
 ) -> None:
     server = create_server(
         host,
@@ -72,6 +102,7 @@ def run_server(
         auth_mode=auth_mode,
         default_actor=default_actor,
         cors_origin=cors_origin,
+        notify_webhook=notify_webhook,
     )
     actual_host, actual_port = server.server_address[0], server.server_address[1]
     print(

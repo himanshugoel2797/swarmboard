@@ -26,8 +26,17 @@
   }
 
   function fmtTime(ts) {
-    if (!ts) return '—';
+    if (!ts) return '-';
     try { return new Date(ts * 1000).toLocaleString(); } catch (e) { return String(ts); }
+  }
+
+  function fmtDuration(seconds) {
+    if (seconds == null) return '-';
+    var s = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm';
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return m ? h + 'h' + String(m).padStart(2, '0') + 'm' : h + 'h';
   }
 
   function fmtBytes(n) {
@@ -216,6 +225,10 @@
     if (c.child_count) badges.push('<span class="badge">' + c.child_count + ' child' + (c.child_count === 1 ? '' : 'ren') + '</span>');
     const vr = c.verification && c.verification.result;
     if (vr) badges.push('<span class="badge ' + (vr === 'verified' ? 'verified' : 'blocked') + '">' + esc(vr) + '</span>');
+    if (c.status === 'Review') {
+      const ar = c.assigned_reviewer && c.assigned_reviewer.handle;
+      badges.push('<span class="badge">in review' + (ar ? ' -> ' + esc(ar) : '') + '</span>');
+    }
     return '<div class="card" draggable="true" data-card-id="' + c.id + '">' +
       '<div class="card-title">' + esc(c.title) + '</div>' +
       (labels.length ? '<div class="card-meta">' + labels.map((l) => '<span class="badge">' + esc(l) + '</span>').join('') + '</div>' : '') +
@@ -418,11 +431,24 @@
               : '') +
           '</div>' +
           (card.status === 'Review'
-            ? '<div class="panel" id="verify-panel"><h2>Independent verification</h2>' +
-              '<p class="small muted">A different actor (not the creator or any attempt author) must verify. Evidence is recorded on the card; verified -&gt; Done, disputed -&gt; Ready.</p>' +
-              '<textarea id="verify-evidence" rows="3" placeholder="Evidence: commands run, artifacts/checksums inspected, test output..."></textarea>' +
-              '<div class="modal-actions" style="justify-content:flex-start"><button class="primary" id="verify-yes">VERIFIED (Done)</button><button id="verify-no" class="danger">DISPUTED (Ready)</button></div>' +
-              '</div>'
+            ? (function () {
+                const actor = state.actor;
+                const isAuthor = actor && ((card.creator && card.creator.id === actor.id) || (card.attempt_authors || []).some((a) => a.id === actor.id));
+                const assigned = card.assigned_reviewer;
+                const eligible = card.eligible_reviewers || [];
+                const canVerify = actor && !isAuthor && (!assigned || actor.kind === 'human' || assigned.id === actor.id);
+                const reviewerLine = assigned
+                  ? 'Assigned reviewer: <b>@' + esc(assigned.handle) + '</b>'
+                  : 'Unassigned. Eligible reviewers: ' + (eligible.length ? eligible.map((a) => '@' + esc(a.handle)).join(', ') : 'none');
+                const timeLine = card.time_in_review_seconds != null ? ' &middot; in review ' + esc(fmtDuration(card.time_in_review_seconds)) : '';
+                const disabled = canVerify ? '' : ' disabled';
+                return '<div class="panel" id="verify-panel"><h2>Independent verification</h2>' +
+                  '<p class="small muted">' + reviewerLine + timeLine + '. A different actor (not the creator or any attempt author) must verify. Evidence is recorded on the card; verified -&gt; Done, disputed -&gt; Ready (with a DISPUTED rework note).</p>' +
+                  (canVerify ? '' : '<p class="small"><b>You are not an eligible reviewer for this card.</b></p>') +
+                  '<textarea id="verify-evidence" rows="3" placeholder="Evidence: commands run, artifacts/checksums inspected, test output..."></textarea>' +
+                  '<div class="modal-actions" style="justify-content:flex-start"><button class="primary" id="verify-yes"' + disabled + '>VERIFIED (Done)</button><button id="verify-no" class="danger"' + disabled + '>DISPUTED (Ready)</button></div>' +
+                  '</div>';
+              })()
             : '') +
           '<div class="panel">' +
             '<h2>Comments (' + card.comments.length + ')</h2>' +
@@ -595,6 +621,45 @@
     }
   }
 
+  async function openReview() {
+    state.view = { type: 'review' };
+    renderBoardList();
+    const content = $('#content');
+    content.innerHTML = '<div class="muted">Loading review queue.</div>';
+    try {
+      const data = await api('/api/review?limit=200');
+      const cards = data.cards || [];
+      content.innerHTML =
+        '<div class="view-header"><div><h1>Review queue</h1><div class="sub">Cards awaiting independent verification, oldest first. Shows creator/attempt authors, artifacts/transcripts, reviewer assignment and time in review.</div></div></div>' +
+        (cards.length
+          ? '<div class="list">' + cards.map((c) => {
+              const b = state.boards.find((x) => x.id === c.board_id);
+              const creator = (c.creator || {}).handle || '?';
+              const authors = (c.attempt_authors || []).map((a) => '@' + a.handle).join(', ') || 'none';
+              const assigned = (c.assigned_reviewer || {}).handle;
+              const eligible = (c.eligible_reviewers || []).map((a) => '@' + a.handle).join(', ') || 'none';
+              const artifacts = c.artifacts || [];
+              const links = artifacts.map((a) =>
+                '<a href="#" data-download-artifact="' + a.id + '" data-filename="' + esc(a.filename) + '">' + esc(a.filename) + '</a>'
+              ).join(', ');
+              return '<div class="list-row clickable" data-open-card="' + c.id + '">' +
+                '<div class="grow"><div><b>#' + c.id + '</b> ' + esc(c.title) + '</div>' +
+                '<div class="muted small">' + esc(b ? b.name : 'board ' + c.board_id) + ' &middot; in review ' + esc(fmtDuration(c.time_in_review_seconds)) +
+                ' &middot; creator @' + esc(creator) + ' &middot; attempts ' + esc(authors) +
+                ' &middot; reviewer ' + (assigned ? '@' + esc(assigned) : 'unassigned') + ' (eligible: ' + esc(eligible) + ')</div>' +
+                (c.result_summary ? '<div class="small" style="margin-top:4px">' + esc(c.result_summary.slice(0, 220)) + '</div>' : '') +
+                (links ? '<div class="small" style="margin-top:4px">artifacts: ' + links + '</div>' : '') +
+                '</div>' +
+                (c.priority ? '<span class="badge priority">P' + c.priority + '</span>' : '') +
+                '<span class="badge">review</span>' +
+                '</div>';
+            }).join('') + '</div>'
+          : '<div class="panel muted">Review queue is empty.</div>');
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+    }
+  }
+
   async function openStats() {
     state.view = { type: 'stats' };
     renderBoardList();
@@ -625,6 +690,14 @@
             '<dt>Comments</dt><dd>' + s.comments + '</dd>' +
             '<dt>Events</dt><dd>' + s.events + '</dd>' +
             '<dt>Artifacts</dt><dd>' + s.artifacts + '</dd>' +
+          '</dl></div>' +
+          '<div class="panel"><h2>Verification</h2><dl class="kv">' +
+            '<dt>In review</dt><dd>' + ((s.verification || {}).in_review || 0) + '</dd>' +
+            '<dt>Verified</dt><dd>' + ((s.verification || {}).verified || 0) + '</dd>' +
+            '<dt>Disputed</dt><dd>' + ((s.verification || {}).disputed || 0) + '</dd>' +
+            '<dt>Pass rate</dt><dd>' + ((s.verification || {}).pass_rate == null ? '-' : (100 * s.verification.pass_rate).toFixed(1) + '%') + '</dd>' +
+            '<dt>Dispute rate</dt><dd>' + ((s.verification || {}).dispute_rate == null ? '-' : (100 * s.verification.dispute_rate).toFixed(1) + '%') + '</dd>' +
+            '<dt>Avg current review age</dt><dd>' + esc(fmtDuration((s.verification || {}).avg_time_in_review_seconds)) + '</dd>' +
           '</dl></div>' +
         '</div></div>';
     } catch (err) {
@@ -691,6 +764,8 @@
       await openSearch(state.view.query);
     } else if (state.view.type === 'ready') {
       await openReady();
+    } else if (state.view.type === 'review') {
+      await openReview();
     } else if (state.view.type === 'stats') {
       await openStats();
     }
@@ -739,6 +814,7 @@
     $$('.nav-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (btn.dataset.view === 'ready') openReady();
+        else if (btn.dataset.view === 'review') openReview();
         else if (btn.dataset.view === 'stats') openStats();
       });
     });

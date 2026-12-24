@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS cards (
   verified_at REAL,
   verification_result TEXT,
   verification_note TEXT,
+  review_entered_at REAL,
+  assigned_reviewer_id INTEGER REFERENCES actors(id),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -210,6 +212,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     _ensure_column(conn, "cards", "verified_at", "REAL")
     _ensure_column(conn, "cards", "verification_result", "TEXT")
     _ensure_column(conn, "cards", "verification_note", "TEXT")
+    _ensure_column(conn, "cards", "review_entered_at", "REAL")
+    _ensure_column(conn, "cards", "assigned_reviewer_id", "INTEGER REFERENCES actors(id)")
     _ensure_column(conn, "attempts", "session_id", "TEXT")
 
 

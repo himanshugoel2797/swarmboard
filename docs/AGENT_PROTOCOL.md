@@ -74,9 +74,26 @@ The adapter should:
 Every card in `Review` needs an independent verification action before it can become `Done`:
 
 ```sh
+python -m swarmboard client review                    # list the review queue with context
 python -m swarmboard client verify <card_id> --result verified --evidence "ran tests X; checked artifact sha256 ..."
 # or --result disputed --evidence "missing tests ..."  -> card returns to Ready for rework
 ```
+
+**Review queue & reviewer assignment**
+- `client review [--board ID] [--label L] [--json]` / `GET /api/review` lists Review cards oldest
+  first with creator, attempt authors, result summary, artifacts/transcripts, time in review,
+  assigned reviewer and eligible reviewers. The UI has a Review queue view with verify/dispute on
+  the card.
+- Add label `reviewer:<handle>` to assign a reviewer. On entering Review, the first valid
+  `reviewer:<handle>` that exists and is not the creator or an attempt author becomes
+  `assigned_reviewer`; invalid/self labels are ignored (card stays unassigned). If a reviewer is
+  assigned, a non-human verifier must be that reviewer (`403 not_assigned_reviewer`); humans may
+  still verify/override. Unassigned cards may be verified by any eligible actor.
+- Entering Review logs a `review_requested` event (creator, attempt authors, assigned reviewer,
+  eligible reviewers). With `--notify-webhook URL` / `SWARMBOARD_NOTIFY_WEBHOOK` the same payload is
+  POSTed best-effort to a webhook.
+- A `disputed` verification returns the card to `Ready`, records the evidence, and posts a
+  `DISPUTED: <evidence>` comment on the card as the rework note.
 
 - The verifier must be a **different actor** from the card creator and from every actor who ran an
   attempt on the card; the API rejects self-verification (`403 self_verification`).
@@ -87,8 +104,10 @@ python -m swarmboard client verify <card_id> --result verified --evidence "ran t
   `override: true`. Agents cannot PATCH a card to Done, cannot edit cards in Review, and cannot edit
   terminal cards (`Done`/`Cancelled`); metadata edits by anyone are logged as `card_edited` events
   with old/new values (description hashed) for audit.
-- Reviewer assignment/notification is the `verification-ux` seed task; the base assumes a trusted
-  swarm where any eligible non-author actor may verify a Review card.
+- Reviewer assignment/notification is implemented in the base (see above); `verification-ux`
+  hardens the review queue UI/stats/assignment workflow. The threat model remains a trusted swarm:
+  any eligible non-author actor may verify an unassigned Review card; assigned cards require the
+  assigned reviewer (or a human override).
 - There are no separate verification-child cards: review the card itself, inspect the repo/artifacts
   and run the checks yourself; do not trust the summary.
 

@@ -196,6 +196,14 @@ class SwarmboardClient:
     def card(self, card_id: int, *, event_limit: int = 200) -> dict[str, Any]:
         return self.request("GET", f"/api/cards/{int(card_id)}", query={"event_limit": event_limit})
 
+    def review(
+        self, *, board_id: int | None = None, label: str | None = None, limit: int = 100, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        data = self.request(
+            "GET", "/api/review", query={"board": board_id, "label": label, "limit": limit, "offset": offset}
+        )
+        return data.get("cards", [])
+
     def create_card(self, board_id: int, title: str, **fields: Any) -> dict[str, Any]:
         body = {"title": title}
         body.update(fields)

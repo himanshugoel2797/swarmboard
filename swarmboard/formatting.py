@@ -15,6 +15,21 @@ def fmt_time(ts: Any) -> str:
         return str(ts)
 
 
+def fmt_duration(seconds: Any) -> str:
+    if seconds is None:
+        return "-"
+    try:
+        s = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return str(seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    h, m = divmod(s // 60, 60)
+    return f"{h}h{m:02d}m" if m else f"{h}h"
+
+
 def fmt_card_line(c: dict[str, Any]) -> str:
     owner = c.get("owner")
     owner_txt = f" owner={owner['handle']}" if owner else ""

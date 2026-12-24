@@ -20,6 +20,7 @@ LINK_KINDS = ("blocks", "blocked_by", "needs", "related", "duplicate_of", "revie
 DEP_KINDS = ("needs", "blocked_by", "blocks")
 FINAL_ATTEMPT_STATUSES = ("succeeded", "failed", "cancelled", "preempted")
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+REVIEWER_LABEL_PREFIX = "reviewer:"
 
 
 class ApiError(Exception):
@@ -413,7 +414,164 @@ def _card_public(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "at": d.get("verified_at"),
         "note": d.get("verification_note"),
     }
+    assigned = None
+    if d.get("assigned_reviewer_id") is not None:
+        arow = _get_actor_row(conn, d["assigned_reviewer_id"])
+        if arow is not None:
+            assigned = _actor_public(arow)
+    d["assigned_reviewer"] = assigned
     return d
+
+
+# ---------------------------------------------------------------------------
+# review workflow helpers
+
+
+def _reviewer_label_handles(labels: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for label in labels or []:
+        if isinstance(label, str) and label.lower().startswith(REVIEWER_LABEL_PREFIX):
+            handle = label.split(":", 1)[1].strip().lower()
+            if handle and handle not in out:
+                out.append(handle)
+    return out
+
+
+def _card_attempt_actor_rows(conn: sqlite3.Connection, card_id: int) -> list[sqlite3.Row]:
+    return conn.execute(
+        """SELECT DISTINCT a.* FROM attempts t JOIN actors a ON a.id = t.actor_id
+           WHERE t.card_id=? ORDER BY a.handle""",
+        (card_id,),
+    ).fetchall()
+
+
+def _card_attempt_actor_ids(conn: sqlite3.Connection, card_id: int) -> set[int]:
+    rows = conn.execute(
+        "SELECT DISTINCT actor_id FROM attempts WHERE card_id=? AND actor_id IS NOT NULL",
+        (card_id,),
+    ).fetchall()
+    return {int(r["actor_id"]) for r in rows}
+
+
+def _reviewer_exclusions(conn: sqlite3.Connection, card_row: sqlite3.Row) -> set[int]:
+    excluded = _card_attempt_actor_ids(conn, int(card_row["id"]))
+    if card_row["created_by"] is not None:
+        excluded.add(int(card_row["created_by"]))
+    return excluded
+
+
+def _eligible_reviewer_rows(conn: sqlite3.Connection, card_row: sqlite3.Row) -> list[sqlite3.Row]:
+    excluded = _reviewer_exclusions(conn, card_row)
+    rows = conn.execute("SELECT * FROM actors WHERE token_hash IS NOT NULL ORDER BY kind, handle").fetchall()
+    return [r for r in rows if int(r["id"]) not in excluded]
+
+
+def _resolve_assigned_reviewer(
+    conn: sqlite3.Connection, card_row: sqlite3.Row, eligible_rows: list[sqlite3.Row]
+) -> sqlite3.Row | None:
+    handles = _reviewer_label_handles(db.json_load(card_row["labels"], []))
+    if not handles:
+        return None
+    by_handle = {r["handle"]: r for r in eligible_rows}
+    for handle in handles:
+        if handle in by_handle:
+            return by_handle[handle]
+    return None
+
+
+def _enter_review(
+    conn: sqlite3.Connection, actor_id: int | None, card_row: sqlite3.Row, source: str = "finish"
+) -> dict[str, Any]:
+    """Record entry into Review: set review_entered_at, assign an eligible reviewer, log + return event payload."""
+    now = db.now()
+    eligible = _eligible_reviewer_rows(conn, card_row)
+    assigned = _resolve_assigned_reviewer(conn, card_row, eligible)
+    conn.execute(
+        "UPDATE cards SET review_entered_at=?, assigned_reviewer_id=?, updated_at=? WHERE id=?",
+        (now, int(assigned["id"]) if assigned is not None else None, now, card_row["id"]),
+    )
+    creator = _get_actor_row(conn, int(card_row["created_by"])) if card_row["created_by"] is not None else None
+    attempt_authors = _card_attempt_actor_rows(conn, int(card_row["id"]))
+    payload = {
+        "event": "review_requested",
+        "card_id": int(card_row["id"]),
+        "board_id": int(card_row["board_id"]),
+        "title": card_row["title"],
+        "source": source,
+        "creator": creator["handle"] if creator is not None else None,
+        "attempt_authors": [r["handle"] for r in attempt_authors],
+        "assigned_reviewer": assigned["handle"] if assigned is not None else None,
+        "eligible_reviewers": [r["handle"] for r in eligible],
+        "review_entered_at": now,
+    }
+    _log_event(conn, card_id=int(card_row["id"]), actor_id=actor_id, type_="review_requested", payload=payload)
+    return payload
+
+
+def _review_context(conn: sqlite3.Connection, card_row: sqlite3.Row) -> dict[str, Any]:
+    now = db.now()
+    creator = _get_actor_row(conn, int(card_row["created_by"])) if card_row["created_by"] is not None else None
+    attempt_authors = _card_attempt_actor_rows(conn, int(card_row["id"]))
+    eligible = _eligible_reviewer_rows(conn, card_row)
+    assigned = None
+    if card_row["assigned_reviewer_id"] is not None:
+        arow = _get_actor_row(conn, int(card_row["assigned_reviewer_id"]))
+        if arow is not None:
+            assigned = _actor_public(arow)
+    artifacts = conn.execute(
+        "SELECT * FROM artifacts WHERE card_id=? ORDER BY id", (int(card_row["id"]),)
+    ).fetchall()
+    artifact_list = []
+    for row in artifacts:
+        item = _artifact_public(row)
+        item["download_url"] = f"/api/artifacts/{item['id']}/download"
+        artifact_list.append(item)
+    entered = card_row["review_entered_at"]
+    return {
+        "creator": _actor_public(creator) if creator is not None else None,
+        "attempt_authors": [_actor_public(r) for r in attempt_authors],
+        "eligible_reviewers": [_actor_public(r) for r in eligible],
+        "assigned_reviewer": assigned,
+        "artifacts": artifact_list,
+        "transcripts": [a for a in artifact_list if a.get("kind") == "transcript"],
+        "time_in_review_seconds": max(0.0, now - float(entered)) if entered is not None else None,
+    }
+
+
+def review_queue(
+    conn: sqlite3.Connection,
+    *,
+    board_id: int | None = None,
+    label: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """List cards in Review (oldest first) with author/attempt/artifact/reviewer context."""
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    where = ["c.status='Review'"]
+    params: list[Any] = []
+    if board_id is not None:
+        where.append("c.board_id=?")
+        params.append(int(board_id))
+    if label:
+        where.append(
+            "EXISTS (SELECT 1 FROM json_each(c.labels) WHERE json_each.value = ?)"
+        )
+        params.append(label)
+    sql = (
+        "SELECT c.* FROM cards c WHERE "
+        + " AND ".join(where)
+        + " ORDER BY COALESCE(c.review_entered_at, c.updated_at) ASC, c.id ASC LIMIT ? OFFSET ?"
+    )
+    params.extend([limit, offset])
+    rows = conn.execute(sql, params).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        card = _card_public(conn, row)
+        card.update(_review_context(conn, row))
+        out.append(card)
+    return out
 
 
 AGENT_STATUS_TRANSITIONS: dict[str, set[str]] = {
@@ -541,7 +699,14 @@ def create_card(
     return _card_public(conn, row)
 
 
-def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fields: dict[str, Any]) -> dict[str, Any]:
+def update_card(
+    conn: sqlite3.Connection,
+    actor: sqlite3.Row,
+    card_id: int,
+    fields: dict[str, Any],
+    *,
+    notify: Any = None,
+) -> dict[str, Any]:
     row = _get_card_row(conn, card_id)
     _require_card_access(actor, row, "edit")
     allowed = {"title", "description", "status", "priority", "sort_key", "labels", "parent_card_id", "result_summary"}
@@ -640,6 +805,17 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
         )
         if updated["status"] == "Done":
             auto_promote_dependents(conn, actor["id"], card_id)
+        if updated["status"] == "Review":
+            payload = _enter_review(conn, actor["id"], updated, source="update")
+            updated = _get_card_row(conn, card_id)
+            if notify is not None:
+                notify(payload)
+        elif row["status"] == "Review":
+            conn.execute(
+                "UPDATE cards SET review_entered_at=NULL, assigned_reviewer_id=NULL, updated_at=? WHERE id=?",
+                (db.now(), card_id),
+            )
+            updated = _get_card_row(conn, card_id)
     return _card_public(conn, updated)
 
 
@@ -682,6 +858,15 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
     artifacts = conn.execute("SELECT * FROM artifacts WHERE card_id=? ORDER BY id", (card_id,)).fetchall()
     card["artifacts"] = [_artifact_public(r) for r in artifacts]
     card["events"] = list_events(conn, card_id, limit=event_limit)
+    creator = _get_actor_row(conn, int(row["created_by"])) if row["created_by"] is not None else None
+    card["creator"] = _actor_public(creator) if creator is not None else None
+    card["attempt_authors"] = [_actor_public(r) for r in _card_attempt_actor_rows(conn, card_id)]
+    if row["status"] == "Review":
+        ctx = _review_context(conn, row)
+        card["eligible_reviewers"] = ctx["eligible_reviewers"]
+        card["time_in_review_seconds"] = ctx["time_in_review_seconds"]
+        card["transcripts"] = ctx["transcripts"]
+        card["artifacts"] = ctx["artifacts"]
     return card
 
 
@@ -1182,6 +1367,7 @@ def finish_attempt(
     result_summary: str | None = None,
     release: bool = True,
     session_id: str | None = None,
+    notify: Any = None,
 ) -> dict[str, Any]:
     """Finish an attempt.
 
@@ -1191,6 +1377,7 @@ def finish_attempt(
     """
     if status not in FINAL_ATTEMPT_STATUSES:
         raise ApiError(400, "invalid_attempt_status", f"status must be one of {FINAL_ATTEMPT_STATUSES}")
+    review_payload = None
     with db.transaction(conn):
         attempt = _get_attempt_row(conn, attempt_id)
         if attempt["status"] != "running":
@@ -1277,11 +1464,20 @@ def finish_attempt(
                 type_="state_change",
                 payload={"from": card["status"], "to": new_status, "source": "attempt_finished"},
             )
+        if card_touchable and new_status == "Review" and card["status"] != "Review":
+            review_payload = _enter_review(conn, actor["id"], _get_card_row(conn, card["id"]), source="attempt_finished")
         updated_card = _get_card_row(conn, card["id"])
         if card_touchable:
             _refresh_card_fts(conn, updated_card)
         updated_attempt = _get_attempt_row(conn, attempt_id)
-        return {"attempt": _attempt_public(updated_attempt), "card": _card_public(conn, updated_card)}
+        result = {
+            "attempt": _attempt_public(updated_attempt),
+            "card": _card_public(conn, updated_card),
+            "review_requested": review_payload,
+        }
+    if review_payload is not None and notify is not None:
+        notify(review_payload)
+    return result
 
 
 def verify_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, result: str, evidence: str) -> dict[str, Any]:
@@ -1306,19 +1502,51 @@ def verify_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, resu
         }
         if actor["id"] == row["created_by"] or actor["id"] in attempt_actors:
             raise ApiError(403, "self_verification", "verifier must be a different actor from the creator and attempt authors")
+        if row["assigned_reviewer_id"] is not None and actor["kind"] != "human":
+            if int(actor["id"]) != int(row["assigned_reviewer_id"]):
+                assigned = _get_actor_row(conn, int(row["assigned_reviewer_id"]))
+                raise ApiError(
+                    403,
+                    "not_assigned_reviewer",
+                    "card is assigned to reviewer @" + (assigned["handle"] if assigned is not None else str(row["assigned_reviewer_id"])),
+                    {"assigned_reviewer": _actor_public(assigned) if assigned is not None else None},
+                )
         now = db.now()
         new_status = "Done" if result == "verified" else "Ready"
         conn.execute(
             """UPDATE cards SET status=?, verified_by=?, verified_at=?, verification_result=?, verification_note=?,
-                                owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, updated_at=? WHERE id=?""",
+                                owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL,
+                                review_entered_at=NULL, assigned_reviewer_id=NULL, updated_at=? WHERE id=?""",
             (new_status, actor["id"], now, result, evidence, now, card_id),
         )
+        comment_id = None
+        if result == "disputed":
+            body = "DISPUTED: " + evidence
+            cur = conn.execute(
+                "INSERT INTO comments (card_id, author_id, reply_to, body, created_at) VALUES (?,?,?,?,?)",
+                (card_id, actor["id"], None, body, now),
+            )
+            comment_id = int(cur.lastrowid)
+            _fts_set(conn, "comment", comment_id, body)
+            _log_event(
+                conn,
+                card_id=card_id,
+                actor_id=actor["id"],
+                type_="comment",
+                payload={"comment_id": comment_id, "reply_to": None, "source": "disputed_verification"},
+            )
         _log_event(
             conn,
             card_id=card_id,
             actor_id=actor["id"],
             type_="verified" if result == "verified" else "disputed",
-            payload={"result": result, "evidence": evidence, "from": "Review", "to": new_status},
+            payload={
+                "result": result,
+                "evidence": evidence,
+                "from": "Review",
+                "to": new_status,
+                **({"comment_id": comment_id} if comment_id is not None else {}),
+            },
         )
         _log_event(
             conn,
@@ -1496,6 +1724,18 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         "SELECT COUNT(*) AS n FROM cards WHERE owner_id IS NOT NULL AND lease_expires_at IS NOT NULL AND lease_expires_at > ?", (now,)
     ).fetchone()["n"]
     active_attempts = conn.execute("SELECT COUNT(*) AS n FROM attempts WHERE status='running'").fetchone()["n"]
+    verified = int(conn.execute("SELECT COUNT(*) AS n FROM cards WHERE verification_result='verified'").fetchone()["n"])
+    disputed = int(conn.execute("SELECT COUNT(*) AS n FROM cards WHERE verification_result='disputed'").fetchone()["n"])
+    in_review = int(cards_by_status.get("Review", 0))
+    review_ages = conn.execute(
+        "SELECT review_entered_at FROM cards WHERE status='Review' AND review_entered_at IS NOT NULL"
+    ).fetchall()
+    avg_review_age = (
+        sum(max(0.0, now - float(r["review_entered_at"])) for r in review_ages) / len(review_ages)
+        if review_ages
+        else None
+    )
+    verification_total = verified + disputed
     return {
         "boards": int(conn.execute("SELECT COUNT(*) AS n FROM boards").fetchone()["n"]),
         "cards_total": sum(cards_by_status.values()),
@@ -1509,4 +1749,13 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         "comments": int(conn.execute("SELECT COUNT(*) AS n FROM comments").fetchone()["n"]),
         "events": int(conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]),
         "artifacts": int(conn.execute("SELECT COUNT(*) AS n FROM artifacts").fetchone()["n"]),
+        "verification": {
+            "verified": verified,
+            "disputed": disputed,
+            "total": verification_total,
+            "pass_rate": (verified / verification_total) if verification_total else None,
+            "dispute_rate": (disputed / verification_total) if verification_total else None,
+            "in_review": in_review,
+            "avg_time_in_review_seconds": avg_review_age,
+        },
     }

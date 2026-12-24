@@ -133,8 +133,9 @@ Canonical lifecycle: `Backlog → Ready → In Progress → Review → Done` (+ 
 - **Claim readiness:** `claim` rejects unmet dependencies (`409 not_ready`), Review cards
   (`409 not_claimable`), and non-human Backlog claims (move to Ready first); humans may override.
 - No blanket verification-child cards: verification is a state-machine action on the card.
-- Reviewer assignment/notification is a seed task (`verification-ux`); base assumes a trusted swarm
-  where any eligible non-author actor may verify a Review card.
+- **Review workflow:** cards entering Review are tracked with `review_entered_at` and an optional
+  `assigned_reviewer_id`; see the Review workflow section below. The base still assumes a trusted
+  swarm where any eligible non-author actor may verify an unassigned Review card.
 
 ## How agents are invoked
 
@@ -171,6 +172,7 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 | `client brief <card>` / `show <card>` | agent brief / full card detail |
 | `client comment <card> [msg]` / `link <card> <to> <kind>` | collaborate |
 | `client verify <card> --result verified\|disputed --evidence "..."` | independent verification action |
+| `client review [--board ID] [--label L] [--limit N]` | list the review queue with creator/attempt authors, artifacts/transcripts, reviewer assignment and time in review |
 | `client attempt start <card> [--runner R] [--model M] [--session-id S]` | start attempt on claimed card |
 | `client attempt event <attempt> <type> [--payload JSON]` | structured event (`model_call`, `tool_call`, ...) |
 | `client attempt artifact <attempt> <file>` / `transcript <attempt> <file>` | upload artifacts/transcript |
@@ -180,7 +182,7 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 ### Admin/ops CLI
 
 `init [--demo]`, `bootstrap --seed FILE`, `actor create/rotate/disable/list`, `seed import`,
-`serve [--auth none|token] [--host] [--port] [--default-actor] [--cors-origin]`, `worker`,
+`serve [--auth none|token] [--host] [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `worker`,
 `demo`, `backup`, `restore`.
 
 ## REST API (base)
@@ -208,8 +210,40 @@ Auth depends on mode: `--auth none` uses `X-Swarmboard-Actor` (default operator)
 | POST | `/api/attempts/{id}/artifacts` / `transcript` | raw uploads (sha256; 25 MiB limit) |
 | POST | `/api/attempts/{id}/finish` | finish attempt (succeeded→Review; failed→Ready; cancelled→Cancelled) |
 | GET | `/api/artifacts/{id}` / `/download` | metadata / download |
+| GET | `/api/review` | review queue (`board`, `label`, `limit`, `offset`): Review cards with creator/attempt authors, artifacts/transcripts, reviewer assignment, time in review, eligible reviewers |
 | GET | `/api/search` | FTS5 search with snippets |
-| GET | `/api/stats` | derived ledger metrics |
+| GET | `/api/stats` | derived ledger metrics (incl. `verification`: verified/disputed/pass_rate/dispute_rate/in_review/avg_time_in_review_seconds) |
+
+## Review workflow
+
+The verification gate is server-enforced; this section covers the review UX around it.
+
+- **Review queue API/UI/CLI:** `GET /api/review?board=&label=&limit=&offset=` returns cards in
+  `Review` oldest-first with creator, attempt authors, result summary, artifacts + transcript links,
+  time in review, assigned reviewer, and eligible reviewers. The UI has a **Review queue** view;
+  `swarmboard client review [--board ID] [--label L] [--json]` prints the same. Cards/boards show
+  `in review` / `verified` / `disputed` badges and the assigned reviewer.
+- **Reviewer assignment:** add label `reviewer:<handle>` to a card (one or more labels allowed).
+  When the card enters Review (attempt finish or PATCH status), the first valid `reviewer:<handle>`
+  that exists and is **not** the creator or an attempt author becomes `assigned_reviewer`. If a
+  label names the creator/attempt author or an unknown actor it is ignored and the card stays
+  unassigned. A non-human verifier must be the assigned reviewer when one is set
+  (`403 not_assigned_reviewer`); humans can still verify/override. Unassigned cards may be verified
+  by any eligible actor (not creator, not an attempt author).
+- **Notification:** entering Review logs a `review_requested` event on the card with card/board/
+  title, creator, attempt authors, assigned reviewer and eligible reviewers. If the server is
+  started with `--notify-webhook URL` (or `SWARMBOARD_NOTIFY_WEBHOOK`), the same payload is POSTed
+  best-effort as JSON (`event: "review_requested"`) to that webhook (e.g. an ntfy/board relay).
+  The event is the durable record even if the webhook is unset or fails.
+- **Disputed flow:** `verify --result disputed --evidence "..."` returns the card to `Ready`,
+  records `verification_result=disputed` + note, and posts a `DISPUTED: <evidence>` comment on the
+  card as the rework note (plus `disputed`/`comment`/`state_change` events). The card then re-enters
+  the Ready queue for rework; a later Review/verification overwrites the verification fields.
+- **Stats:** `GET /api/stats` includes `verification: {verified, disputed, total, pass_rate,
+  dispute_rate, in_review, avg_time_in_review_seconds}`; the UI Stats view shows them.
+- **Tests:** `tests/test_review.py` covers the review queue context/filters, reviewer assignment +
+  eligibility + webhook delivery, disputed rework note, self-verification rejection, human override
+  cleanup and verification stats.
 
 ## Seed queue (14 tasks)
 

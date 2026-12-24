@@ -294,6 +294,17 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self._send_json(200, {"cards": cards})
 
+        if path == "/api/review" and method == "GET":
+            self._auth()
+            cards = service.review_queue(
+                conn,
+                board_id=_q_int(q, "board"),
+                label=_q_str(q, "label"),
+                limit=_q_int(q, "limit", 100) or 100,
+                offset=_q_int(q, "offset", 0) or 0,
+            )
+            return self._send_json(200, {"cards": cards, "count": len(cards)})
+
         m = re.match(r"^/api/cards/(\d+)$", path)
         if m:
             card_id = int(m.group(1))
@@ -301,7 +312,12 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 return self._send_json(200, service.get_card_detail(conn, card_id, event_limit=_q_int(q, "event_limit", 200) or 200))
             if method == "PATCH":
-                return self._send_json(200, service.update_card(conn, actor, card_id, self._json()))
+                return self._send_json(
+                    200,
+                    service.update_card(
+                        conn, actor, card_id, self._json(), notify=getattr(self.server, "notify_webhook", None)
+                    ),
+                )
 
         m = re.match(r"^/api/cards/(\d+)/claim$", path)
         if m and method == "POST":
@@ -410,6 +426,7 @@ class Handler(BaseHTTPRequestHandler):
                 result_summary=body.get("result_summary"),
                 release=bool(body.get("release", True)),
                 session_id=body.get("session_id"),
+                notify=getattr(self.server, "notify_webhook", None),
             )
             return self._send_json(200, result)
 

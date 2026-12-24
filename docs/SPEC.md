@@ -180,6 +180,8 @@ messages, attempt summaries/transcript excerpts, artifact metadata.
 - `POST /api/attempts/{id}/artifact` multipart -> artifact (sha256 computed server-side)
 - `POST /api/attempts/{id}/finish` `{status, summary?, result_message?, outcome?}` -> updates card
   (`outcome`, `result_summary`, status -> Review or Done depending on board policy)
+- `GET /api/review?board=&label=&limit=&offset=` -> review queue: Review cards oldest-first with
+  creator, attempt authors, artifacts/transcripts, assigned reviewer, eligible reviewers, time in review
 - `GET /api/search?q=&kind=&board=&limit=` -> FTS hits with snippets + links
 - Discussion: `POST /api/channels`, `POST /api/channels/{id}/messages` `{body, reply_to?, card_id?}`,
   `GET /api/channels/{id}/messages?thread=`

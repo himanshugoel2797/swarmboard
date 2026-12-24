@@ -34,7 +34,7 @@ from typing import Any
 
 from . import __version__, backup as backup_mod, client as client_mod, db, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
-from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_time
+from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_duration, fmt_time
 from .service import ApiError
 
 
@@ -281,6 +281,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         auth_mode=auth,
         default_actor=args.default_actor,
         cors_origin=args.cors_origin,
+        notify_webhook=getattr(args, "notify_webhook", None) or os.environ.get("SWARMBOARD_NOTIFY_WEBHOOK"),
     )
     return 0
 
@@ -326,6 +327,31 @@ def _client_ready(args: argparse.Namespace) -> int:
     else:
         for card in cards:
             print(fmt_card_line(card))
+    return 0
+
+
+def _client_review(args: argparse.Namespace) -> int:
+    cards = _make_client(args).review(board_id=args.board, label=args.label, limit=args.limit)
+    if args.json_output:
+        _emit_json(cards)
+        return 0
+    if not cards:
+        print("review queue is empty")
+        return 0
+    for c in cards:
+        creator = (c.get("creator") or {}).get("handle") or "?"
+        authors = ", ".join("@" + a["handle"] for a in (c.get("attempt_authors") or [])) or "none"
+        assigned = (c.get("assigned_reviewer") or {}).get("handle")
+        eligible = ", ".join("@" + a["handle"] for a in (c.get("eligible_reviewers") or [])) or "none"
+        artifacts = c.get("artifacts") or []
+        transcripts = [a for a in artifacts if a.get("kind") == "transcript"]
+        print(
+            f"#{c['id']} [{fmt_duration(c.get('time_in_review_seconds'))} in review] {c['title']}\n"
+            f"    creator=@{creator}  attempt_authors={authors}\n"
+            f"    reviewer={('@' + assigned) if assigned else 'unassigned'}  eligible={eligible}\n"
+            f"    artifacts={len(artifacts)} transcripts={len(transcripts)}"
+            + (f"  summary: {c.get('result_summary', '')[:160]}" if c.get("result_summary") else "")
+        )
     return 0
 
 
@@ -776,6 +802,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--auth", choices=["none", "token"], default=None, help="auth mode (default: $SWARMBOARD_AUTH or none)")
     p_serve.add_argument("--default-actor", default="operator", help="actor handle used in --auth none mode when no X-Swarmboard-Actor header is sent")
     p_serve.add_argument("--cors-origin", default=None, help="optional single allowed CORS origin (default: disabled/same-origin)")
+    p_serve.add_argument("--notify-webhook", default=None, help="optional webhook URL to POST review_requested notifications (default: $SWARMBOARD_NOTIFY_WEBHOOK)")
     p_serve.add_argument("--insecure", action="store_true", help="allow --auth none on a non-loopback bind (unsafe on untrusted networks)")
     p_serve.add_argument("--quiet", action="store_true", help="suppress per-request logging")
     p_serve.set_defaults(func=cmd_serve)
@@ -832,6 +859,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_client("boards", "list boards", _client_boards)
 
     sp = add_client("ready", "list ready cards", _client_ready)
+    sp.add_argument("--board", type=int, default=None)
+    sp.add_argument("--label", default=None)
+    sp.add_argument("--limit", type=int, default=100)
+
+    sp = add_client("review", "list cards in Review with author/attempt/artifact/reviewer context", _client_review)
     sp.add_argument("--board", type=int, default=None)
     sp.add_argument("--label", default=None)
     sp.add_argument("--limit", type=int, default=100)
