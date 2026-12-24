@@ -106,7 +106,8 @@ network in token mode (plain HTTP on a LAN exposes bearer tokens to sniffing).
 
 CORS is disabled by default (same-origin UI works); `--cors-origin URL` enables one origin only —
 never `*` with `Authorization`. The health monitor runs on the same host, needs no admin token,
-and reads stats from the SQLite DB read-only.
+and reads stats from the SQLite DB read-only. `serve`/`install.sh` refuse `--auth none` on a
+non-loopback bind unless `--insecure` is passed explicitly (the default actor `operator` is human).
 
 ## Verification gate
 
@@ -123,18 +124,31 @@ Canonical lifecycle: `Backlog → Ready → In Progress → Review → Done` (+ 
 - Humans can override status directly (e.g. force Done); the event log records `override: true`.
 - Non-human agents cannot PATCH a card to Done or make invalid transitions; metadata edits require
   being the creator, the active lease holder, or a human; only the lease holder mutates a claimed card.
+  Terminal cards (`Done`/`Cancelled`) and cards in `Review` are immutable to non-humans
+  (`card_terminal`/`card_in_review`); metadata edits are audited as `card_edited` events (old/new values,
+  description hashed).
+- **Lease fencing:** attempt writes/finish require the attempt actor to still hold the active lease;
+  a stale worker gets `409 claim_lost` and a conditional update prevents it from clearing a new owner's
+  claim. Humans can close orphaned attempts without touching another actor's lease.
+- **Claim readiness:** `claim` rejects unmet dependencies (`409 not_ready`), Review cards
+  (`409 not_claimable`), and non-human Backlog claims (move to Ready first); humans may override.
 - No blanket verification-child cards: verification is a state-machine action on the card.
+- Reviewer assignment/notification is a seed task (`verification-ux`); base assumes a trusted swarm
+  where any eligible non-author actor may verify a Review card.
 
 ## How agents are invoked
 
 1. **Try it:** `python -m swarmboard demo` (mock worker + independent verification).
-2. **Reference worker adapter:** `swarmboard worker [--loop] [--exec CMD]` claims a ready card,
-   starts an attempt, writes `brief.md` + `context.json` into a per-attempt workspace, runs `CMD`
-   (or built-in `mock`) with env `SWARMBOARD_URL`, `SWARMBOARD_ACTOR`/token, `SWARMBOARD_CARD_ID`,
-   `SWARMBOARD_ATTEMPT_ID`, `SWARMBOARD_WORKSPACE`, `SWARMBOARD_BRIEF`, `SWARMBOARD_CONTEXT`,
-   `SWARMBOARD_TIMEOUT`; uploads `artifacts/*`, `result.json` (optional: `summary`, `session_id`,
-   token metrics, `status`), and a JSONL transcript; records metrics and finishes (Review/Ready).
-   See [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md).
+2. **Reference worker adapter:** `swarmboard worker [--loop] [--exec CMD] [--lease 1800]` claims a
+   ready card, starts an attempt, writes `brief.md` + `context.json` into a per-attempt workspace,
+   runs `CMD` (or built-in `mock`) with env `SWARMBOARD_URL`, `SWARMBOARD_ACTOR`/token,
+   `SWARMBOARD_CARD_ID`, `SWARMBOARD_ATTEMPT_ID`, `SWARMBOARD_WORKSPACE`, `SWARMBOARD_BRIEF`,
+   `SWARMBOARD_CONTEXT`, `SWARMBOARD_TIMEOUT`; uploads `artifacts/*`, `result.json` (optional:
+   `summary`, `session_id`, token metrics, `status`), and a JSONL transcript; records metrics and
+   finishes (Review/Ready). A background heartbeat renews the lease while the adapter runs.
+   `--exec` is trusted/operator-configured and shell-evaluated (adapters inherit the env incl. the
+   actor token); workspaces are retained for debugging/audit. See
+   [docs/AGENT_PROTOCOL.md](docs/AGENT_PROTOCOL.md).
 3. **External harnesses:** point `--exec` at an existing harness command (OpenCode, DeepSeek
    Harness `dsh`, custom script) or use the `swarmboard client` CLI interactively. Seed task
    `runner-loop` owns the production harness-integration decision/contract and stores harness

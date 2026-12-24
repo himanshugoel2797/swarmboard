@@ -25,8 +25,12 @@ python -m swarmboard client claim-next            # atomically claim top ready c
 ```
 
 `claim-next` only selects `Ready` cards (or expired `In Progress` leases) whose `needs`/`blocked_by`
-dependencies are all `Done`. Claims are leases (default 1800s); extend with `client heartbeat`.
-409 means another actor holds an active lease — do not work on a card you do not own.
+dependencies are all `Done`. `claim` itself enforces this: unmet deps → `409 not_ready`, Review cards
+→ `409 not_claimable`, non-human Backlog claims → `409 not_ready` (humans may override).
+Claims are leases (default 1800s); extend with `client heartbeat`. A lease that expires and is
+taken over fences the old worker: its attempt events/artifacts/finish return `409 claim_lost` and
+cannot clear the new owner's claim. Do not work on a card you do not hold; if you get `claim_lost`,
+stop and re-claim if appropriate.
 
 ## 3. Executing a card
 
@@ -34,22 +38,26 @@ dependencies are all `Done`. Claims are leases (default 1800s); extend with `cli
 
 ```sh
 python -m swarmboard worker --exec mock          # built-in demo adapter
-python -m swarmboard worker --exec "my-agent-cmd" --workspace ./work
+python -m swarmboard worker --exec "my-agent-cmd" --workspace ./work --lease 1800
 ```
 
 The worker claims a ready card, starts an attempt, creates a workspace with `brief.md` and
 `context.json`, runs the adapter command there with environment variables:
 `SWARMBOARD_URL`, `SWARMBOARD_ACTOR` / `SWARMBOARD_TOKEN(_FILE)`, `SWARMBOARD_CARD_ID`,
 `SWARMBOARD_ATTEMPT_ID`, `SWARMBOARD_WORKSPACE`, `SWARMBOARD_BRIEF`, `SWARMBOARD_CONTEXT`,
-`SWARMBOARD_TIMEOUT`.
+`SWARMBOARD_TIMEOUT`. A background heartbeat renews the claim lease while the adapter runs.
+`--exec` is trusted/operator-configured and shell-evaluated; adapters inherit the worker
+environment (including the actor token in token mode) — only run trusted adapters. Workspaces are
+kept under `--workspace` for debugging/audit; clean them up per your retention policy.
 
 The adapter should:
 - do the work in the workspace; write deliverables under `artifacts/` (uploaded recursively);
 - optionally write `result.json`: `{"summary": "...", "session_id": "...", "prompt_tokens": N,
   "completion_tokens": N, "cost_usd": X, "status": "succeeded|failed|cancelled|preempted"}`
   (harness session id is stored on the attempt as `session_id`; token metrics become a `model_call` event);
-- exit 0 for success, non-zero for failure (worker records stdout/stderr as JSONL transcript and
-  finishes accordingly).
+- exit 0 for success, non-zero for failure. Explicit `result.json` status wins when it is
+  `failed`/`cancelled`/`preempted`; non-zero exit records `cancelled`/`preempted` if requested,
+  otherwise `failed` (worker records stdout/stderr as JSONL transcript and finishes accordingly).
 
 **Option B — manual client flow:**
 
@@ -76,7 +84,11 @@ python -m swarmboard client verify <card_id> --result verified --evidence "ran t
 - `verified` → `Done`, stores verifier/time/evidence, auto-promotes dependent `Backlog` cards to
   `Ready`. `disputed` → `Ready` with the evidence recorded for rework.
 - Humans can override status directly (e.g. force Done); this is recorded in the event log with
-  `override: true`. Agents cannot PATCH a card to Done.
+  `override: true`. Agents cannot PATCH a card to Done, cannot edit cards in Review, and cannot edit
+  terminal cards (`Done`/`Cancelled`); metadata edits by anyone are logged as `card_edited` events
+  with old/new values (description hashed) for audit.
+- Reviewer assignment/notification is the `verification-ux` seed task; the base assumes a trusted
+  swarm where any eligible non-author actor may verify a Review card.
 - There are no separate verification-child cards: review the card itself, inspect the repo/artifacts
   and run the checks yourself; do not trust the summary.
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -69,6 +70,32 @@ class WorkerAndBackupTest(unittest.TestCase):
         assert result is not None
         self.assertEqual(result["card"]["status"], "Ready")
         self.assertEqual(result["attempt"]["status"], "failed")
+
+    def test_worker_heartbeats_during_long_adapter(self):
+        admin = SwarmboardClient(url=self.url, actor="operator", claims_file=self.claims)
+        board = admin.request("POST", "/api/boards", json_body={"name": "HB Board"})
+        card = admin.create_card(board["id"], "Slow task", status="Ready")
+        worker = SwarmboardClient(url=self.url, actor="worker-1", claims_file=self.claims)
+        cmd = f'"{sys.executable}" -c "import time; time.sleep(4)"'
+        result = worker_mod.run_worker_once(
+            worker,
+            exec_cmd=cmd,
+            workspace_root=os.path.join(self.tmp.name, "workspaces"),
+            timeout=30,
+            lease_seconds=10,
+        )
+        assert result is not None
+        self.assertEqual(result["card"]["status"], "Review")
+        detail = worker.card(card["id"])
+        heartbeats = [e for e in detail["events"] if e["type"] == "heartbeat"]
+        self.assertGreaterEqual(len(heartbeats), 1)
+
+    def test_serve_refuses_none_auth_on_non_loopback(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            rc = cli.main(["serve", "--db", self.db_path, "--host", "0.0.0.0", "--auth", "none"])
+        self.assertEqual(rc, 2)
+        self.assertIn("refusing --auth none", buf.getvalue())
 
     def test_cli_demo(self):
         demo_dir = os.path.join(self.tmp.name, "demo")

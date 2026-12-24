@@ -436,9 +436,17 @@ def _has_active_lease(card_row: sqlite3.Row) -> bool:
 
 
 def _require_card_access(actor: sqlite3.Row, card_row: sqlite3.Row, action: str = "modify") -> None:
-    """Humans can always act; agents/runners need to be the creator or active lease holder."""
+    """Humans can always act; agents/runners need to be the creator or active lease holder.
+
+    Non-humans cannot edit terminal cards (Done/Cancelled) or cards in Review (verification is the
+    only way out of Review; rework happens after a dispute returns the card to Ready).
+    """
     if actor["kind"] == "human":
         return
+    if card_row["status"] in ("Done", "Cancelled"):
+        raise ApiError(403, "card_terminal", f"{card_row['status']} cards are immutable for non-human actors")
+    if card_row["status"] == "Review":
+        raise ApiError(403, "card_in_review", "cards in Review cannot be edited by non-human actors; wait for verification or dispute")
     if _has_active_lease(card_row):
         if card_row["owner_id"] != actor["id"]:
             raise ApiError(
@@ -583,6 +591,25 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
                     {"from": row["status"], "to": new_status, "allowed": sorted(allowed_next)},
                 )
 
+    # Build an audit trail for metadata changes (before mutating).
+    audit_changes: dict[str, Any] = {}
+    for field in ("title", "description", "priority", "sort_key", "labels", "parent_card_id", "result_summary"):
+        if field not in updates or updates[field] == row[field]:
+            continue
+        if field == "description":
+            old = row[field] or ""
+            new = updates[field] or ""
+            audit_changes[field] = {
+                "from_sha256": hashlib.sha256(old.encode("utf-8")).hexdigest(),
+                "to_sha256": hashlib.sha256(new.encode("utf-8")).hexdigest(),
+                "from_len": len(old),
+                "to_len": len(new),
+            }
+        elif field == "labels":
+            audit_changes[field] = {"from": db.json_load(row[field], []), "to": db.json_load(updates[field], [])}
+        else:
+            audit_changes[field] = {"from": row[field], "to": updates[field]}
+
     if not updates:
         return _card_public(conn, row)
     updates["updated_at"] = db.now()
@@ -592,8 +619,18 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
     updated = _get_card_row(conn, card_id)
     if any(k in updates for k in ("title", "description", "result_summary")):
         _refresh_card_fts(conn, updated)
+    override = actor["kind"] == "human" and (
+        (status_changed and updated["status"] == "Done") or (bool(audit_changes) and row["status"] in ("Done", "Cancelled", "Review"))
+    )
+    if audit_changes:
+        _log_event(
+            conn,
+            card_id=card_id,
+            actor_id=actor["id"],
+            type_="card_edited",
+            payload={"changes": audit_changes, **({"override": True} if override else {})},
+        )
     if status_changed:
-        override = actor["kind"] == "human" and updated["status"] == "Done"
         _log_event(
             conn,
             card_id=card_id,
@@ -733,6 +770,13 @@ def claim_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, lease
         row = _get_card_row(conn, card_id)
         if row["status"] in ("Done", "Cancelled"):
             raise ApiError(409, "card_closed", f"card is {row['status'].lower()} and cannot be claimed")
+        if row["status"] == "Review":
+            raise ApiError(409, "not_claimable", "cards in Review are verified via the verify endpoint, not claimed")
+        if not _all_deps_done(conn, card_id):
+            blockers = [b for b in _blockers(conn, card_id) if not b["done"]]
+            raise ApiError(409, "not_ready", "card has unmet dependencies", {"blockers": blockers})
+        if row["status"] == "Backlog" and actor["kind"] != "human":
+            raise ApiError(409, "not_ready", "card is in Backlog; move it to Ready before claiming")
         now = db.now()
         active_other = (
             row["owner_id"] is not None
@@ -953,10 +997,30 @@ def _get_attempt_row(conn: sqlite3.Connection, attempt_id: int) -> sqlite3.Row:
 
 
 def _require_attempt_access(conn: sqlite3.Connection, actor: sqlite3.Row, attempt: sqlite3.Row) -> sqlite3.Row:
+    """Fence attempt writes on the current lease: a stale worker cannot touch a card now owned by someone else.
+
+    Humans may close/inspect orphaned attempts. Non-humans must be the attempt actor AND currently hold
+    the card's active lease; otherwise 409 claim_lost (or 403 if they are not the attempt actor at all).
+    """
     card = _get_card_row(conn, attempt["card_id"])
-    if actor["kind"] == "human" or actor["id"] == attempt["actor_id"] or actor["id"] == card["owner_id"]:
+    if actor["kind"] == "human":
         return card
-    raise ApiError(403, "forbidden", "only the attempt owner, card owner, or a human can modify this attempt")
+    if actor["id"] != attempt["actor_id"]:
+        raise ApiError(403, "forbidden", "only the attempt actor or a human can modify this attempt")
+    now = db.now()
+    active = (
+        card["owner_id"] == actor["id"]
+        and card["lease_expires_at"] is not None
+        and card["lease_expires_at"] > now
+    )
+    if not active:
+        raise ApiError(
+            409,
+            "claim_lost",
+            "the attempt actor no longer holds the active lease for this card; re-claim the card to continue",
+            {"card_id": card["id"], "owner_id": card["owner_id"], "lease_expires_at": card["lease_expires_at"]},
+        )
+    return card
 
 
 def start_attempt(
@@ -1133,12 +1197,22 @@ def finish_attempt(
             raise ApiError(409, "attempt_finished", "attempt is already finished")
         card = _require_attempt_access(conn, actor, attempt)
         now = db.now()
-        if status == "succeeded":
+
+        # Do not clobber another actor's active claim, and never reopen a terminal card.
+        owner_is_attempt_actor = card["owner_id"] == attempt["actor_id"]
+        if actor["kind"] == "human":
+            card_touchable = owner_is_attempt_actor or card["owner_id"] is None
+        else:
+            card_touchable = owner_is_attempt_actor  # access check already verified active lease
+
+        if card["status"] in ("Done", "Cancelled"):
+            new_status = card["status"]
+        elif status == "succeeded":
             new_status = "Review"
         elif status == "cancelled":
             new_status = "Cancelled"
         else:
-            new_status = "Ready" if card["status"] not in ("Done", "Cancelled") else card["status"]
+            new_status = "Ready"
 
         new_result_summary = result_summary if result_summary is not None else (summary if summary is not None else card["result_summary"])
 
@@ -1149,17 +1223,36 @@ def finish_attempt(
         if summary:
             _fts_set(conn, "attempt", attempt_id, summary)
 
-        if release:
-            conn.execute(
-                """UPDATE cards SET status=?, result_summary=?, owner_id=NULL, lease_expires_at=NULL,
-                                    claim_token_hash=NULL, updated_at=? WHERE id=?""",
-                (new_status, new_result_summary, now, card["id"]),
-            )
-        else:
-            conn.execute(
-                "UPDATE cards SET status=?, result_summary=?, updated_at=? WHERE id=?",
-                (new_status, new_result_summary, now, card["id"]),
-            )
+        if card_touchable:
+            if release:
+                if actor["kind"] == "human":
+                    cur = conn.execute(
+                        """UPDATE cards SET status=?, result_summary=?, owner_id=NULL, lease_expires_at=NULL,
+                                            claim_token_hash=NULL, updated_at=? WHERE id=?""",
+                        (new_status, new_result_summary, now, card["id"]),
+                    )
+                else:
+                    cur = conn.execute(
+                        """UPDATE cards SET status=?, result_summary=?, owner_id=NULL, lease_expires_at=NULL,
+                                            claim_token_hash=NULL, updated_at=? WHERE id=? AND owner_id=?""",
+                        (new_status, new_result_summary, now, card["id"], actor["id"]),
+                    )
+                    if cur.rowcount != 1:
+                        raise ApiError(409, "claim_lost", "card lease is no longer held by this actor")
+            else:
+                if actor["kind"] == "human":
+                    cur = conn.execute(
+                        "UPDATE cards SET status=?, result_summary=?, updated_at=? WHERE id=?",
+                        (new_status, new_result_summary, now, card["id"]),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE cards SET status=?, result_summary=?, updated_at=? WHERE id=? AND owner_id=?",
+                        (new_status, new_result_summary, now, card["id"], actor["id"]),
+                    )
+                    if cur.rowcount != 1:
+                        raise ApiError(409, "claim_lost", "card lease is no longer held by this actor")
+
         _log_event(
             conn,
             card_id=card["id"],
@@ -1170,11 +1263,12 @@ def finish_attempt(
                 "attempt_id": attempt_id,
                 "status": status,
                 "card_status": new_status,
+                "card_untouched": not card_touchable,
                 "summary": summary,
                 "session_id": session_id,
             },
         )
-        if new_status != card["status"]:
+        if card_touchable and new_status != card["status"]:
             _log_event(
                 conn,
                 card_id=card["id"],
@@ -1184,7 +1278,8 @@ def finish_attempt(
                 payload={"from": card["status"], "to": new_status, "source": "attempt_finished"},
             )
         updated_card = _get_card_row(conn, card["id"])
-        _refresh_card_fts(conn, updated_card)
+        if card_touchable:
+            _refresh_card_fts(conn, updated_card)
         updated_attempt = _get_attempt_row(conn, attempt_id)
         return {"attempt": _attempt_public(updated_attempt), "card": _card_public(conn, updated_card)}
 

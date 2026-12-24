@@ -335,6 +335,113 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(verified["status"], "Done")
         self.assertEqual(verified["verification"]["result"], "verified")
 
+    def test_stale_attempt_fencing(self):
+        board = self.make_board()
+        card = self.make_card(board["id"], "Fenced", status="Ready")
+        cid = card["id"]
+        status, claim_a = self.req("POST", f"/api/cards/{cid}/claim", self.worker1["token"], {"lease_seconds": 600})
+        self.assertEqual(status, 200)
+        status, attempt_a = self.req("POST", f"/api/cards/{cid}/attempts", self.worker1["token"], {"runner": "a"})
+        self.assertEqual(status, 201)
+        # A's lease expires and B takes over
+        self.conn.execute("UPDATE cards SET lease_expires_at=? WHERE id=?", (db.now() - 10, cid))
+        status, claim_b = self.req("POST", f"/api/cards/{cid}/claim", self.worker2["token"], {"lease_seconds": 600})
+        self.assertEqual(status, 200, claim_b)
+        status, attempt_b = self.req("POST", f"/api/cards/{cid}/attempts", self.worker2["token"], {"runner": "b"})
+        self.assertEqual(status, 201)
+        # stale A can no longer write events, artifacts, or finish
+        status, err = self.req("POST", f"/api/attempts/{attempt_a['id']}/events", self.worker1["token"], {"type": "tool_call", "payload": {}})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "claim_lost")
+        status, err = self.req("POST", f"/api/attempts/{attempt_a['id']}/artifacts?filename=x.txt", self.worker1["token"], data=b"x")
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "claim_lost")
+        status, err = self.req("POST", f"/api/attempts/{attempt_a['id']}/finish", self.worker1["token"], {"status": "succeeded", "summary": "stale"})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "claim_lost")
+        status, detail = self.req("GET", f"/api/cards/{cid}", self.admin["token"])
+        self.assertEqual(detail["owner"]["handle"], "worker-2")
+        self.assertEqual(detail["status"], "In Progress")
+        # human can close the orphaned stale attempt without touching B's lease
+        status, closed = self.req("POST", f"/api/attempts/{attempt_a['id']}/finish", self.admin["token"], {"status": "cancelled", "summary": "orphaned"})
+        self.assertEqual(status, 200, closed)
+        self.assertEqual(closed["attempt"]["status"], "cancelled")
+        self.assertEqual(closed["card"]["owner"]["handle"], "worker-2")
+        self.assertEqual(closed["card"]["status"], "In Progress")
+        # B can finish normally
+        status, done_b = self.req("POST", f"/api/attempts/{attempt_b['id']}/finish", self.worker2["token"], {"status": "succeeded", "summary": "b done"})
+        self.assertEqual(status, 200)
+        self.assertEqual(done_b["card"]["status"], "Review")
+
+    def test_claim_enforces_readiness(self):
+        board = self.make_board()
+        blocker = self.make_card(board["id"], "Blocker", status="Ready")
+        blocked = self.make_card(board["id"], "Blocked by deps", status="Ready")
+        self.req("POST", f"/api/cards/{blocked['id']}/link", self.admin["token"], {"to_card_id": blocker["id"], "kind": "needs"})
+        status, err = self.req("POST", f"/api/cards/{blocked['id']}/claim", self.worker1["token"], {})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "not_ready")
+        # Backlog with deps done still needs Ready for non-humans; human may claim
+        backlog = self.make_card(board["id"], "Backlog card", status="Backlog")
+        status, err = self.req("POST", f"/api/cards/{backlog['id']}/claim", self.worker1["token"], {})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "not_ready")
+        status, human_claim = self.req("POST", f"/api/cards/{backlog['id']}/claim", self.admin["token"], {})
+        self.assertEqual(status, 200)
+        # Review cards cannot be claimed (verify action instead)
+        review = self.make_card(board["id"], "Review card", status="Review")
+        status, err = self.req("POST", f"/api/cards/{review['id']}/claim", self.worker1["token"], {})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "not_claimable")
+
+    def test_terminal_cards_immutable_and_edit_audit(self):
+        board = self.make_board()
+        card = self.make_card(board["id"], "Audited card", token=self.worker1["token"], description="v1", status="Ready")
+        cid = card["id"]
+        # metadata edit by creator is audited with old/new values (description hashed)
+        status, edited = self.req("PATCH", f"/api/cards/{cid}", self.worker1["token"], {"description": "v2", "priority": 7})
+        self.assertEqual(status, 200)
+        status, detail = self.req("GET", f"/api/cards/{cid}", self.admin["token"])
+        edit_events = [e for e in detail["events"] if e["type"] == "card_edited"]
+        self.assertEqual(len(edit_events), 1)
+        changes = edit_events[0]["payload"]["changes"]
+        self.assertIn("description", changes)
+        self.assertEqual(changes["description"]["from_len"], 2)
+        self.assertEqual(changes["description"]["to_len"], 2)
+        self.assertEqual(changes["priority"], {"from": 0, "to": 7})
+        # creator finishes -> Review; non-human edits blocked in Review
+        status, _ = self.req("POST", f"/api/cards/{cid}/claim", self.worker1["token"], {})
+        status, attempt = self.req("POST", f"/api/cards/{cid}/attempts", self.worker1["token"], {})
+        status, finished = self.req("POST", f"/api/attempts/{attempt['id']}/finish", self.worker1["token"], {"status": "succeeded", "summary": "ok"})
+        self.assertEqual(finished["card"]["status"], "Review")
+        status, err = self.req("PATCH", f"/api/cards/{cid}", self.worker1["token"], {"title": "changed in review"})
+        self.assertEqual(status, 403)
+        self.assertEqual(err["error"]["code"], "card_in_review")
+        # verify -> Done; creator cannot edit terminal card; human edit logged with override
+        status, verified = self.req("POST", f"/api/cards/{cid}/verify", self.worker2["token"], {"result": "verified", "evidence": "ok"})
+        self.assertEqual(status, 200)
+        status, err = self.req("PATCH", f"/api/cards/{cid}", self.worker1["token"], {"title": "REWRITTEN AFTER VERIFY"})
+        self.assertEqual(status, 403)
+        self.assertEqual(err["error"]["code"], "card_terminal")
+        status, human_edit = self.req("PATCH", f"/api/cards/{cid}", self.admin["token"], {"title": "human fix"})
+        self.assertEqual(status, 200)
+        status, detail = self.req("GET", f"/api/cards/{cid}", self.admin["token"])
+        human_edits = [e for e in detail["events"] if e["type"] == "card_edited" and e["payload"].get("override")]
+        self.assertEqual(len(human_edits), 1)
+        self.assertEqual(human_edits[0]["payload"]["changes"]["title"], {"from": "Audited card", "to": "human fix"})
+
+    def test_finish_does_not_reopen_human_done(self):
+        board = self.make_board()
+        card = self.make_card(board["id"], "Human override during attempt", status="Ready")
+        cid = card["id"]
+        status, _ = self.req("POST", f"/api/cards/{cid}/claim", self.worker1["token"], {})
+        status, attempt = self.req("POST", f"/api/cards/{cid}/attempts", self.worker1["token"], {})
+        status, _ = self.req("PATCH", f"/api/cards/{cid}", self.admin["token"], {"status": "Done"})
+        self.assertEqual(status, 200)
+        status, finished = self.req("POST", f"/api/attempts/{attempt['id']}/finish", self.worker1["token"], {"status": "succeeded", "summary": "late"})
+        self.assertEqual(status, 200, finished)
+        self.assertEqual(finished["card"]["status"], "Done")
+
     def test_actor_rotation_and_disable(self):
         # agent cannot list/rotate actors
         status, _ = self.req("GET", "/api/actors", self.worker1["token"])
@@ -419,6 +526,18 @@ class NoAuthModeTest(SwarmboardApiTest):
         pass
 
     def test_seed_import(self):
+        pass
+
+    def test_stale_attempt_fencing(self):
+        pass
+
+    def test_claim_enforces_readiness(self):
+        pass
+
+    def test_terminal_cards_immutable_and_edit_audit(self):
+        pass
+
+    def test_finish_does_not_reopen_human_done(self):
         pass
 
     def test_none_auth_identity_header(self):

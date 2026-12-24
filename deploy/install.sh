@@ -10,7 +10,7 @@
 #
 # Usage: sudo ./deploy/install.sh [--port 8765] [--host 127.0.0.1] [--auth none|token]
 #                                 [--seed FILE] [--admin-handle operator] [--admin-name Operator]
-#                                 [--repo-url URL] [--ntfy-urls URLS]
+#                                 [--repo-url URL] [--ntfy-urls URLS] [--insecure]
 #
 # Environment overrides: SWARMBOARD_INSTALL_DIR (/opt/swarmboard), SWARMBOARD_DATA_DIR
 #   (/var/lib/swarmboard), SWARMBOARD_ETC_DIR (/etc/swarmboard), SWARMBOARD_BACKUP_DIR
@@ -31,6 +31,7 @@ ADMIN_HANDLE="${SWARMBOARD_ADMIN_HANDLE:-operator}"
 ADMIN_NAME="${SWARMBOARD_ADMIN_NAME:-Operator}"
 SERVICE_USER="${SWARMBOARD_USER:-swarmboard}"
 NTFY_URLS="${SWARMBOARD_NTFY_URLS:-}"
+INSECURE=0
 
 usage() {
   sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
@@ -47,11 +48,19 @@ while [ $# -gt 0 ]; do
     --admin-name) ADMIN_NAME="$2"; shift 2 ;;
     --repo-url) REPO_URL="$2"; shift 2 ;;
     --ntfy-urls) NTFY_URLS="$2"; shift 2 ;;
+    --insecure) INSECURE=1; shift ;;
     -h|--help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
 done
 case "$AUTH" in none|token) ;; *) echo "error: --auth must be none or token" >&2; exit 2 ;; esac
+case "$HOST" in 127.0.0.1|localhost|::1) LOOPBACK=1 ;; *) LOOPBACK=0 ;; esac
+if [ "$AUTH" = "none" ] && [ "$LOOPBACK" = "0" ] && [ "$INSECURE" != "1" ]; then
+  echo "error: refusing --auth none on non-loopback host $HOST (anyone could impersonate operator). Use --auth token or pass --insecure." >&2
+  exit 2
+fi
+AUTH_FLAGS="$AUTH"
+[ "$AUTH" = "none" ] && [ "$INSECURE" = "1" ] && AUTH_FLAGS="$AUTH --insecure"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "error: run as root (e.g. sudo $0)" >&2
@@ -147,7 +156,7 @@ render_unit() {
     -e "s|127.0.0.1:8765|127.0.0.1:$PORT|g" \
     -e "s|--port 8765|--port $PORT|g" \
     -e "s|--host 127.0.0.1|--host $HOST|g" \
-    -e "s|--auth none|--auth $AUTH|g" \
+    -e "s|--auth none|--auth $AUTH_FLAGS|g" \
     "$src" > "$dest"
   chmod 644 "$dest"
 }

@@ -262,6 +262,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     if auth not in ("none", "token"):
         print("error: --auth must be 'none' or 'token'", file=sys.stderr)
         return 2
+    loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if auth == "none" and not loopback and not getattr(args, "insecure", False):
+        print(
+            "error: refusing --auth none on a non-loopback bind address "
+            f"({args.host}); anyone on the network could impersonate the default human actor. "
+            "Use --auth token for LAN/multi-machine deployments, or pass --insecure if you really "
+            "intend unauthenticated network access.",
+            file=sys.stderr,
+        )
+        return 2
     server_mod.run_server(
         args.host,
         args.port,
@@ -581,6 +591,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     timeout=args.timeout,
                     runner=args.runner,
                     model=args.model,
+                    lease_seconds=args.lease,
                 )
                 if result is None:
                     time.sleep(args.poll)
@@ -595,6 +606,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         runner=args.runner,
         model=args.model,
+        lease_seconds=args.lease,
     )
     if result is None:
         if args.json_output:
@@ -764,6 +776,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--auth", choices=["none", "token"], default=None, help="auth mode (default: $SWARMBOARD_AUTH or none)")
     p_serve.add_argument("--default-actor", default="operator", help="actor handle used in --auth none mode when no X-Swarmboard-Actor header is sent")
     p_serve.add_argument("--cors-origin", default=None, help="optional single allowed CORS origin (default: disabled/same-origin)")
+    p_serve.add_argument("--insecure", action="store_true", help="allow --auth none on a non-loopback bind (unsafe on untrusted networks)")
     p_serve.add_argument("--quiet", action="store_true", help="suppress per-request logging")
     p_serve.set_defaults(func=cmd_serve)
 
@@ -793,6 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_worker.add_argument("--exec", default="mock", help="adapter command run in the workspace (default: mock built-in worker)")
     p_worker.add_argument("--workspace", default=None, help="workspace root (default: ./swarmboard-workspaces)")
     p_worker.add_argument("--timeout", type=float, default=600.0, help="adapter timeout seconds")
+    p_worker.add_argument("--lease", type=float, default=1800.0, help="claim lease seconds (renewed by background heartbeat while running)")
     p_worker.add_argument("--runner", default=None)
     p_worker.add_argument("--model", default=None)
     p_worker.add_argument("--loop", action="store_true", help="keep polling for ready cards")

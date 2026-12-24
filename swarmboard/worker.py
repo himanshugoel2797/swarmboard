@@ -12,6 +12,7 @@ import mimetypes
 import os
 import shlex
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -98,9 +99,17 @@ def run_worker_once(
     timeout: float = 600.0,
     runner: str | None = None,
     model: str | None = None,
+    lease_seconds: float = 1800.0,
 ) -> dict[str, Any] | None:
-    """Claim one ready card, run the adapter command, and finish the attempt."""
-    claimed = client.claim_next()
+    """Claim one ready card, run the adapter command, and finish the attempt.
+
+    A background heartbeat thread renews the lease while the adapter runs so long-running adapters
+    do not lose their claim mid-flight. `exec_cmd` is trusted/operator-configured and runs through
+    the shell; adapters inherit the worker environment plus SWARMBOARD_* variables (including the
+    actor token in token mode), so only run trusted adapters. Workspaces are kept for debugging/audit;
+    clean them up according to your retention policy.
+    """
+    claimed = client.claim_next(lease_seconds=lease_seconds)
     if claimed is None:
         return None
     card_id = claimed["card"]["id"]
@@ -110,105 +119,127 @@ def run_worker_once(
     attempt = client.start_attempt(card_id, runner=runner_name, model=model_name)
     attempt_id = attempt["id"]
 
-    root = os.path.abspath(workspace_root or os.path.join(os.getcwd(), "swarmboard-workspaces"))
-    workspace = os.path.join(root, f"card-{card_id}-attempt-{attempt_id}")
-    os.makedirs(os.path.join(workspace, "artifacts"), exist_ok=True)
-    brief_path = os.path.join(workspace, "brief.md")
-    context_path = os.path.join(workspace, "context.json")
-    with open(brief_path, "w", encoding="utf-8") as fh:
-        fh.write(fmt_card_brief(card) + "\n")
-    with open(context_path, "w", encoding="utf-8") as fh:
-        json.dump({"card": card, "attempt": attempt, "workspace": workspace}, fh, indent=2, ensure_ascii=False, sort_keys=True)
+    stop_heartbeat = threading.Event()
+    heartbeat_state: dict[str, Any] = {"error": None}
 
-    transcript: list[dict[str, Any]] = [
-        {"ts": time.time(), "type": "attempt_started", "card_id": card_id, "attempt_id": attempt_id, "runner": runner_name, "model": model_name}
-    ]
-    exit_code = 1
-    stdout = ""
-    stderr = ""
-    result: dict[str, Any] = {}
+    def _heartbeat_loop() -> None:
+        interval = max(1.0, min(60.0, float(lease_seconds) / 3.0))
+        while not stop_heartbeat.wait(interval):
+            try:
+                client.heartbeat(card_id, lease_seconds=lease_seconds)
+            except Exception as exc:  # lease lost or server unavailable; finish will report the failure
+                heartbeat_state["error"] = exc
+                return
+
+    heartbeat_thread = threading.Thread(target=_heartbeat_loop, name=f"swarmboard-heartbeat-{card_id}", daemon=True)
+    heartbeat_thread.start()
     try:
-        if exec_cmd in ("mock", "echo"):
-            exit_code, stdout, stderr, result = _mock_run(card, attempt, workspace)
-        else:
-            env = _adapter_env(client, card, attempt, workspace, brief_path, context_path, timeout)
-            proc = subprocess.run(
-                exec_cmd,
-                shell=True,
-                cwd=workspace,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            exit_code, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
-            result_path = os.path.join(workspace, "result.json")
-            if os.path.isfile(result_path):
-                try:
-                    with open(result_path, "r", encoding="utf-8") as fh:
-                        parsed = json.load(fh)
-                        if isinstance(parsed, dict):
-                            result = parsed
-                except (OSError, ValueError) as exc:
-                    stderr += f"\n[worker] invalid result.json: {exc}\n"
-    except subprocess.TimeoutExpired as exc:
-        exit_code = 124
-        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        stderr = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + f"\n[worker] adapter timed out after {timeout}s\n"
-    except Exception as exc:  # adapter failed to launch
+        root = os.path.abspath(workspace_root or os.path.join(os.getcwd(), "swarmboard-workspaces"))
+        workspace = os.path.join(root, f"card-{card_id}-attempt-{attempt_id}")
+        os.makedirs(os.path.join(workspace, "artifacts"), exist_ok=True)
+        brief_path = os.path.join(workspace, "brief.md")
+        context_path = os.path.join(workspace, "context.json")
+        with open(brief_path, "w", encoding="utf-8") as fh:
+            fh.write(fmt_card_brief(card) + "\n")
+        with open(context_path, "w", encoding="utf-8") as fh:
+            json.dump({"card": card, "attempt": attempt, "workspace": workspace}, fh, indent=2, ensure_ascii=False, sort_keys=True)
+
+        transcript: list[dict[str, Any]] = [
+            {"ts": time.time(), "type": "attempt_started", "card_id": card_id, "attempt_id": attempt_id, "runner": runner_name, "model": model_name}
+        ]
         exit_code = 1
-        stderr += f"\n[worker] adapter error: {exc}\n"
-
-    for line in stdout.splitlines():
-        transcript.append({"ts": time.time(), "type": "stdout", "line": line})
-    for line in stderr.splitlines():
-        transcript.append({"ts": time.time(), "type": "stderr", "line": line})
-    transcript.append({"ts": time.time(), "type": "exit", "code": exit_code})
-    transcript.append({"ts": time.time(), "type": "result", "result": result})
-    transcript_bytes = "".join(_jsonl_line(x) for x in transcript).encode("utf-8")
-    try:
-        client.upload_transcript(attempt_id, transcript_bytes, filename=f"attempt-{attempt_id}-transcript.jsonl")
-        artifacts = _upload_workspace_artifacts(client, attempt_id, workspace)
-    except ClientError as exc:
-        artifacts = []
-        stderr += f"\n[worker] upload error: {exc}\n"
-
-    summary = result.get("summary")
-    if not summary:
-        tail = (stdout.strip() or stderr.strip()).splitlines()[-8:]
-        summary = " | ".join(tail)[:500] if tail else ("adapter succeeded" if exit_code == 0 else f"adapter failed (exit {exit_code})")
-    for key in ("prompt_tokens", "completion_tokens", "cost_usd"):
+        stdout = ""
+        stderr = ""
+        result: dict[str, Any] = {}
         try:
-            if float(result.get(key, 0) or 0):
-                client.attempt_event(
-                    attempt_id,
-                    "model_call",
-                    {
-                        "prompt_tokens": int(result.get("prompt_tokens", 0) or 0),
-                        "completion_tokens": int(result.get("completion_tokens", 0) or 0),
-                        "cost_usd": float(result.get("cost_usd", 0) or 0),
-                    },
+            if exec_cmd in ("mock", "echo"):
+                exit_code, stdout, stderr, result = _mock_run(card, attempt, workspace)
+            else:
+                env = _adapter_env(client, card, attempt, workspace, brief_path, context_path, timeout)
+                proc = subprocess.run(
+                    exec_cmd,
+                    shell=True,
+                    cwd=workspace,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
                 )
+                exit_code, stdout, stderr = proc.returncode, proc.stdout or "", proc.stderr or ""
+                result_path = os.path.join(workspace, "result.json")
+                if os.path.isfile(result_path):
+                    try:
+                        with open(result_path, "r", encoding="utf-8") as fh:
+                            parsed = json.load(fh)
+                            if isinstance(parsed, dict):
+                                result = parsed
+                    except (OSError, ValueError) as exc:
+                        stderr += f"\n[worker] invalid result.json: {exc}\n"
+        except subprocess.TimeoutExpired as exc:
+            exit_code = 124
+            stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            stderr = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + f"\n[worker] adapter timed out after {timeout}s\n"
+        except Exception as exc:  # adapter failed to launch
+            exit_code = 1
+            stderr += f"\n[worker] adapter error: {exc}\n"
+
+        for line in stdout.splitlines():
+            transcript.append({"ts": time.time(), "type": "stdout", "line": line})
+        for line in stderr.splitlines():
+            transcript.append({"ts": time.time(), "type": "stderr", "line": line})
+        transcript.append({"ts": time.time(), "type": "exit", "code": exit_code})
+        transcript.append({"ts": time.time(), "type": "result", "result": result})
+        transcript_bytes = "".join(_jsonl_line(x) for x in transcript).encode("utf-8")
+        artifacts: list[dict[str, Any]] = []
+        try:
+            client.upload_transcript(attempt_id, transcript_bytes, filename=f"attempt-{attempt_id}-transcript.jsonl")
+            artifacts = _upload_workspace_artifacts(client, attempt_id, workspace)
+        except ClientError as exc:
+            stderr += f"\n[worker] upload error: {exc}\n"
+
+        summary = result.get("summary")
+        if not summary:
+            tail = (stdout.strip() or stderr.strip()).splitlines()[-8:]
+            summary = " | ".join(tail)[:500] if tail else ("adapter succeeded" if exit_code == 0 else f"adapter failed (exit {exit_code})")
+        for key in ("prompt_tokens", "completion_tokens", "cost_usd"):
+            try:
+                if float(result.get(key, 0) or 0):
+                    client.attempt_event(
+                        attempt_id,
+                        "model_call",
+                        {
+                            "prompt_tokens": int(result.get("prompt_tokens", 0) or 0),
+                            "completion_tokens": int(result.get("completion_tokens", 0) or 0),
+                            "cost_usd": float(result.get("cost_usd", 0) or 0),
+                        },
+                    )
+                    break
+            except (TypeError, ValueError, ClientError):
                 break
-        except (TypeError, ValueError, ClientError):
-            break
-    status = "succeeded" if exit_code == 0 else "failed"
-    requested = result.get("status")
-    if requested in ("failed", "cancelled", "preempted") and exit_code == 0:
-        status = requested
-    finished = client.finish_attempt(
-        attempt_id,
-        status,
-        summary=str(summary),
-        result_summary=str(summary),
-        session_id=result.get("session_id"),
-        release=True,
-    )
-    return {
-        "card": finished["card"],
-        "attempt": finished["attempt"],
-        "workspace": workspace,
-        "exit_code": exit_code,
-        "result": result,
-        "artifacts": artifacts,
-    }
+        requested = result.get("status")
+        if exit_code == 0:
+            status = requested if requested in ("succeeded", "failed", "cancelled", "preempted") else "succeeded"
+        else:
+            status = requested if requested in ("cancelled", "preempted") else "failed"
+        stop_heartbeat.set()
+        heartbeat_thread.join(timeout=2)
+        finished = client.finish_attempt(
+            attempt_id,
+            status,
+            summary=str(summary),
+            result_summary=str(summary),
+            session_id=result.get("session_id"),
+            release=True,
+        )
+        return {
+            "card": finished["card"],
+            "attempt": finished["attempt"],
+            "workspace": workspace,
+            "exit_code": exit_code,
+            "result": result,
+            "artifacts": artifacts,
+        }
+    finally:
+        stop_heartbeat.set()
+        if heartbeat_thread.is_alive():
+            heartbeat_thread.join(timeout=2)
