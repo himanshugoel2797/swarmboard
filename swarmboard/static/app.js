@@ -15,8 +15,14 @@
     currentBoard: null,
     currentCards: [],
     cardDetail: null,
+    dashboard: null,
+    dashboardTimer: null,
     claimTokens: JSON.parse(localStorage.getItem('swarmboard_claim_tokens') || '{}'),
   };
+
+  function stopDashboardTimer() {
+    if (state.dashboardTimer) { clearInterval(state.dashboardTimer); state.dashboardTimer = null; }
+  }
 
   // ------------------------------------------------------------------ utils
   function esc(value) {
@@ -402,6 +408,7 @@
   }
 
   async function openCard(cardId) {
+    stopDashboardTimer();
     state.view = { type: 'card', cardId: Number(cardId) };
     renderBoardList();
     await renderCard(Number(cardId));
@@ -608,6 +615,7 @@
 
   // ------------------------------------------------------------ other views
   async function openBoard(boardId) {
+    stopDashboardTimer();
     state.view = { type: 'board', boardId: Number(boardId) };
     state.cardDetail = null;
     renderBoardList();
@@ -615,6 +623,7 @@
   }
 
   async function openReady() {
+    stopDashboardTimer();
     state.view = { type: 'ready' };
     renderBoardList();
     const content = $('#content');
@@ -640,6 +649,7 @@
   }
 
   async function openReview() {
+    stopDashboardTimer();
     state.view = { type: 'review' };
     renderBoardList();
     const content = $('#content');
@@ -678,7 +688,84 @@
     }
   }
 
+  function dashCardLink(id, title) {
+    return '<a href="#" data-open-card="' + id + '">#' + id + ' ' + esc(title || '') + '</a>';
+  }
+
+  function renderDashboard(d) {
+    state.dashboard = d;
+    const slots = d.slots || {};
+    const tok = d.tokens || {};
+    const fail = d.failures || {};
+    const ver = d.verification || {};
+    const alerts = d.alerts || [];
+    const pct = (v) => (v == null ? '-' : (100 * Number(v)).toFixed(1) + '%');
+    const kpi = (label, value, sub) => '<div class="panel" style="margin:0"><div class="muted small">' + esc(label) + '</div><div style="font-size:22px;font-weight:600">' + value + '</div>' + (sub ? '<div class="muted small">' + sub + '</div>' : '') + '</div>';
+    const alertHtml = alerts.length
+      ? alerts.map((a) => '<div class="list-row"><div class="grow"><span class="badge" style="background:' + (a.severity === 'critical' ? '#b42318' : '#b54708') + ';color:#fff">' + esc(a.severity) + '</span> <b>' + esc(a.rule) + '</b> ' + (a.card_id ? dashCardLink(a.card_id, a.title || '') : '') + (a.attempt_id ? ' <span class="muted small">attempt #' + a.attempt_id + '</span>' : '') + '<div class="small">' + esc(a.message) + '</div></div></div>').join('')
+      : '<div class="muted small">No active alerts.</div>';
+    const leaseRows = ((d.claims && d.claims.active_leases) || []).map((l) => '<tr><td>' + dashCardLink(l.card_id, l.title) + '</td><td>' + esc(l.status) + '</td><td>' + esc(l.owner || '-') + '</td><td>' + esc(fmtDuration(l.seconds_remaining)) + (l.expiring_soon ? ' <span class="badge">expiring</span>' : '') + '</td></tr>').join('');
+    const runRows = ((d.attempts && d.attempts.running_attempts) || []).map((a) => '<tr><td>#' + a.attempt_id + '</td><td>' + dashCardLink(a.card_id, a.card_title) + '</td><td>' + esc(a.runner || '-') + (a.model ? ' / ' + esc(a.model) : '') + '</td><td>' + esc(fmtDuration(a.elapsed_seconds)) + (a.budget_seconds != null ? ' / ' + esc(fmtDuration(a.budget_seconds)) : '') + '</td><td>' + (a.prompt_tokens || 0) + '+' + (a.completion_tokens || 0) + '</td><td>$' + Number(a.cost_usd || 0).toFixed(4) + '</td></tr>').join('');
+    const hourlyRows = ((d.throughput && d.throughput.hourly) || []).slice().reverse().map((b) => '<tr><td>' + esc(b.bucket) + '</td><td>' + b.attempts + '</td><td>' + (b.prompt_tokens || 0) + '+' + (b.completion_tokens || 0) + '</td><td>$' + Number(b.cost_usd || 0).toFixed(4) + '</td></tr>').join('');
+    const dailyRows = ((d.throughput && d.throughput.daily) || []).slice().reverse().map((b) => '<tr><td>' + esc(b.bucket) + '</td><td>' + b.attempts + '</td><td>' + (b.prompt_tokens || 0) + '+' + (b.completion_tokens || 0) + '</td><td>$' + Number(b.cost_usd || 0).toFixed(4) + '</td></tr>').join('');
+    const breakdown = (title, rows) => '<div class="panel"><h2>' + title + '</h2><table class="kv"><thead><tr><th>name</th><th>attempts</th><th>ok/fail</th><th>tokens</th><th>cost</th></tr></thead><tbody>' + (Object.keys(rows || {}).length ? Object.keys(rows).sort().map((k) => { const b = rows[k]; return '<tr><td>' + esc(k) + '</td><td>' + b.attempts + '</td><td>' + (b.succeeded || 0) + '/' + ((b.failed || 0) + (b.preempted || 0)) + '</td><td>' + (b.prompt_tokens || 0) + '+' + (b.completion_tokens || 0) + '</td><td>$' + Number(b.cost_usd || 0).toFixed(4) + '</td></tr>'; }).join('') : '<tr><td class="muted" colspan="5">No attempts</td></tr>') + '</tbody></table></div>';
+    const failRows = (fail.recent || []).map((f) => '<tr><td>' + dashCardLink(f.card_id, f.card_title) + '</td><td>#' + f.attempt_id + '</td><td>' + esc(f.status) + '</td><td>' + esc(f.runner || '-') + (f.model ? ' / ' + esc(f.model) : '') + '</td><td class="small">' + esc(f.summary || '') + '</td><td>' + esc(fmtTime(f.ended_at)) + '</td></tr>').join('');
+    const wipRows = ((d.cards && d.cards.wip_cards) || []).map((c) => '<tr><td>' + dashCardLink(c.card_id, c.title) + '</td><td>' + esc(fmtTime(c.lease_expires_at)) + '</td><td>' + esc(fmtTime(c.updated_at)) + '</td></tr>').join('');
+    const boardRows = ((d.cards && d.cards.by_board) || []).map((b) => '<tr><td>' + esc(b.name) + '</td><td>' + b.total + '</td><td>' + b.wip + '</td><td>' + b.in_review + '</td><td class="small">' + esc(Object.keys(b.by_status || {}).map((k) => k + ':' + b.by_status[k]).join(', ')) + '</td></tr>').join('');
+    const utilPct = slots.utilization == null ? 0 : Math.min(100, 100 * slots.utilization);
+    $('#content').innerHTML =
+      '<div class="view-header"><div><h1>Monitoring dashboard</h1><div class="sub">Auto-refresh every 15s — generated ' + esc(fmtTime(d.generated_at)) + ' · Prometheus: <span class="mono">GET /api/metrics/prometheus</span> (Bearer auth)</div></div><div><button class="ghost" id="dashboard-refresh">Refresh now</button></div></div>' +
+      '<div class="panel"><h2>Alerts (' + alerts.length + ')</h2>' + alertHtml + '</div>' +
+      '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px">' +
+        kpi('WIP (In Progress)', d.cards.wip, 'review ' + d.cards.in_review + ' / total ' + d.cards.total) +
+        kpi('Ready queue', d.queue.ready, 'backlog ' + d.queue.backlog) +
+        kpi('Active claims', d.claims.active, 'expiring ' + d.claims.expiring_soon + ' / expired ' + d.claims.expired) +
+        kpi('Running attempts', d.attempts.running, 'total ' + d.attempts.total + ' / avg ' + esc(fmtDuration((d.attempts.duration_seconds || {}).avg))) +
+        kpi('Slot utilization', pct(slots.utilization), slots.active_slots + ' / ' + slots.swarm_budget + ' (max ' + slots.max_slots + ', reserve ' + slots.human_reserve + ')') +
+        kpi('Tokens', String(tok.total || 0), (tok.prompt || 0) + '+' + (tok.completion || 0)) +
+        kpi('Cost (USD)', '$' + Number(tok.cost_usd || 0).toFixed(4), 'all attempts') +
+        kpi('Failure rate', pct(fail.failure_rate), (fail.failed || 0) + ' failed / ' + (fail.preempted || 0) + ' preempted / ' + (fail.retry_attempts || 0) + ' retries') +
+        kpi('Verification pass', pct(ver.pass_rate), (ver.verified || 0) + ' verified / ' + (ver.disputed || 0) + ' disputed / ' + (ver.in_review || 0) + ' in review') +
+        kpi('Human preemptions', d.preemption.human_preemption_events, (d.preemption.preempted_attempts || 0) + ' preempted attempts') +
+      '</div>' +
+      '<div class="panel"><h2>Slots</h2><div style="background:#eee;height:14px;border-radius:7px;overflow:hidden;margin-bottom:6px"><div style="width:' + utilPct.toFixed(1) + '%;height:14px;background:#2563eb"></div></div><div class="muted small">' + (slots.active_slots || 0) + ' active / ' + (slots.swarm_budget || 0) + ' swarm budget (' + (slots.free_slots || 0) + ' free)</div></div>' +
+      '<div class="grid-2"><div>' +
+        '<div class="panel"><h2>Active leases (' + (d.claims.active || 0) + ')</h2>' + (leaseRows ? '<table class="kv"><thead><tr><th>card</th><th>status</th><th>owner</th><th>expires in</th></tr></thead><tbody>' + leaseRows + '</tbody></table>' : '<div class="muted small">No active claims.</div>') + '</div>' +
+        '<div class="panel"><h2>Running attempts (' + (d.attempts.running || 0) + ')</h2>' + (runRows ? '<table class="kv"><thead><tr><th>attempt</th><th>card</th><th>runner/model</th><th>elapsed/budget</th><th>tokens</th><th>cost</th></tr></thead><tbody>' + runRows + '</tbody></table>' : '<div class="muted small">No running attempts.</div>') + '</div>' +
+        '<div class="panel"><h2>Recent failures (' + ((fail.recent || []).length) + ')</h2>' + (failRows ? '<table class="kv"><thead><tr><th>card</th><th>attempt</th><th>status</th><th>runner/model</th><th>summary</th><th>ended</th></tr></thead><tbody>' + failRows + '</tbody></table>' : '<div class="muted small">No failed/preempted/cancelled attempts.</div>') + '</div>' +
+        '<div class="panel"><h2>WIP cards (' + ((d.cards.wip_cards || []).length) + ')</h2>' + (wipRows ? '<table class="kv"><thead><tr><th>card</th><th>lease expires</th><th>updated</th></tr></thead><tbody>' + wipRows + '</tbody></table>' : '<div class="muted small">No cards In Progress.</div>') + '</div>' +
+      '</div><div>' +
+        '<div class="panel"><h2>Tokens/cost per hour (last 24h)</h2><table class="kv"><thead><tr><th>hour (UTC)</th><th>attempts</th><th>tokens</th><th>cost</th></tr></thead><tbody>' + hourlyRows + '</tbody></table></div>' +
+        '<div class="panel"><h2>Tokens/cost per day (last 7d)</h2><table class="kv"><thead><tr><th>day (UTC)</th><th>attempts</th><th>tokens</th><th>cost</th></tr></thead><tbody>' + dailyRows + '</tbody></table></div>' +
+        breakdown('By runner', d.by_runner) + breakdown('By model', d.by_model) + breakdown('By role', d.by_role) +
+        '<div class="panel"><h2>Cards by board</h2><table class="kv"><thead><tr><th>board</th><th>total</th><th>wip</th><th>review</th><th>by status</th></tr></thead><tbody>' + (boardRows || '<tr><td class="muted" colspan="5">No boards</td></tr>') + '</tbody></table></div>' +
+      '</div></div>';
+    const refreshBtn = $('#dashboard-refresh');
+    if (refreshBtn) refreshBtn.onclick = () => openDashboard(false);
+  }
+
+  async function openDashboard(startTimer) {
+    if (startTimer !== false) {
+      stopDashboardTimer();
+      state.dashboardTimer = setInterval(() => {
+        if (state.view.type === 'dashboard') openDashboard(false);
+      }, 15000);
+    }
+    state.view = { type: 'dashboard' };
+    renderBoardList();
+    const content = $('#content');
+    if (!state.dashboard) content.innerHTML = '<div class="muted">Loading dashboard.</div>';
+    try {
+      const data = await api('/api/dashboard');
+      if (state.view.type !== 'dashboard') return;
+      renderDashboard(data);
+    } catch (err) {
+      content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
+    }
+  }
+
   async function openStats() {
+    stopDashboardTimer();
     state.view = { type: 'stats' };
     renderBoardList();
     const content = $('#content');
@@ -745,6 +832,7 @@
 
   async function openSearch(query, filters) {
     filters = filters || {};
+    stopDashboardTimer();
     state.view = { type: 'search', query, filters };
     renderBoardList();
     const content = $('#content');
@@ -826,6 +914,8 @@
       await openReview();
     } else if (state.view.type === 'stats') {
       await openStats();
+    } else if (state.view.type === 'dashboard') {
+      await openDashboard(true);
     }
   }
 
@@ -873,6 +963,7 @@
       btn.addEventListener('click', () => {
         if (btn.dataset.view === 'ready') openReady();
         else if (btn.dataset.view === 'review') openReview();
+        else if (btn.dataset.view === 'dashboard') openDashboard();
         else if (btn.dataset.view === 'stats') openStats();
       });
     });

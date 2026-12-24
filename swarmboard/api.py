@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from . import __version__, db, retrieval, service
+from . import __version__, db, monitoring, retrieval, service
 from .service import ApiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -44,6 +44,27 @@ def _q_int(q: dict[str, list[str]], key: str, default: int | None = None) -> int
         return int(val)
     except ValueError:
         raise ApiError(400, "invalid_query", f"query parameter '{key}' must be an integer")
+
+
+def _q_float(q: dict[str, list[str]], key: str, default: float | None = None) -> float | None:
+    val = _q_str(q, key)
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except ValueError:
+        raise ApiError(400, "invalid_query", f"query parameter '{key}' must be a number")
+
+
+def _threshold_overrides(q: dict[str, list[str]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in ("stuck_card_minutes", "lease_expiring_seconds", "over_budget_grace_seconds", "card_cost_usd", "runaway_minutes"):
+        if _q_str(q, key) not in (None, ""):
+            out[key] = _q_float(q, key)
+    for key in ("card_max_attempts", "repeated_failure_threshold", "runaway_model_calls", "runaway_tool_calls"):
+        if _q_str(q, key) not in (None, ""):
+            out[key] = _q_int(q, key)
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def _q_bool(q: dict[str, list[str]], key: str, default: bool = False) -> bool:
@@ -555,5 +576,47 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/metrics" and method == "GET":
             self._auth()
             return self._send_json(200, service.get_metrics(conn, board_id=_q_int(q, "board")))
+
+        if path == "/api/dashboard" and method == "GET":
+            self._auth()
+            include_alerts = (_q_str(q, "include_alerts", "1") or "1").lower() not in ("0", "false", "no")
+            return self._send_json(
+                200,
+                monitoring.dashboard_metrics(
+                    conn,
+                    max_slots=_q_int(q, "max_slots", monitoring.DEFAULT_MAX_SLOTS) or monitoring.DEFAULT_MAX_SLOTS,
+                    human_reserve=_q_int(q, "human_reserve", monitoring.DEFAULT_HUMAN_RESERVE)
+                    if _q_int(q, "human_reserve", monitoring.DEFAULT_HUMAN_RESERVE) is not None
+                    else monitoring.DEFAULT_HUMAN_RESERVE,
+                    thresholds=_threshold_overrides(q),
+                    include_alerts=include_alerts,
+                ),
+            )
+
+        if path == "/api/alerts" and method == "GET":
+            self._auth()
+            thresholds = _threshold_overrides(q)
+            alerts = monitoring.evaluate_alerts(conn, thresholds=thresholds)
+            return self._send_json(
+                200,
+                {
+                    "generated_at": db.now(),
+                    "alerts": alerts,
+                    "counts": monitoring._alert_counts(alerts),
+                    "thresholds": {**monitoring.DEFAULT_THRESHOLDS, **thresholds},
+                },
+            )
+
+        if path == "/api/metrics/prometheus" and method == "GET":
+            self._auth()
+            text = monitoring.prometheus_metrics(
+                conn,
+                max_slots=_q_int(q, "max_slots", monitoring.DEFAULT_MAX_SLOTS) or monitoring.DEFAULT_MAX_SLOTS,
+                human_reserve=_q_int(q, "human_reserve", monitoring.DEFAULT_HUMAN_RESERVE)
+                if _q_int(q, "human_reserve", monitoring.DEFAULT_HUMAN_RESERVE) is not None
+                else monitoring.DEFAULT_HUMAN_RESERVE,
+                thresholds=_threshold_overrides(q),
+            )
+            return self._send_bytes(200, text.encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8")
 
         raise ApiError(404, "not_found", f"no API route for {method} {path}")

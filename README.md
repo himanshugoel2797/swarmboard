@@ -193,6 +193,9 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 | `client context <card> [--budget-tokens N] [--q Q] [--no-links]` | budgeted, cited context pack for a card (structured or hybrid-search focused) |
 | `client retrieval-rebuild [--backend B]` / `retrieval-status` | rebuild / inspect the derived retrieval index (rebuild is human-only) |
 | `client retrieval-search <q> [--limit N] [--card ID] [--board ID] [--mode hybrid\|fts\|vector]` | hybrid (FTS5 + vector) retrieval over indexed chunks |
+| `client dashboard [--max-slots N] [--human-reserve N]` | monitoring dashboard: WIP, queue, claims, slots, tokens/cost, failures, alerts |
+| `client alerts [--stuck-minutes N] [--card-cost-usd N] [--repeated-failures N]` | list active monitoring alerts |
+| `client prometheus` | Prometheus text exposition of dashboard metrics |
 
 Client hardening: GET requests retry transient 429/5xx/connection errors with backoff (POST/PATCH are
 never auto-retried), artifact downloads verify sha256 against metadata, `SwarmboardClient.heartbeat_loop`
@@ -207,6 +210,7 @@ with stable `--json` output across commands.
 [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `runner` / `worker`,
 `demo`, `backup`, `restore`, `cleanup --db ... --older-than-days N [--dry-run] [--json]` (artifact/transcript retention),
 `retrieval rebuild|status|eval --db ...` (derived retrieval index + context packs),
+`monitor --db ... [--once] [--interval 60] [--prometheus] [--json] [--alert-webhook URL]` (dashboard/alerts loop),
 `dispatch --workers-file FILE [--max-slots 16 --human-reserve 2 --max-attempts 3 --backoff-seconds 30 --planner-threshold 3 --planner-cmd CMD --pause-file PATH --once]` (dispatcher/scheduler).
 
 ## REST API (base)
@@ -245,6 +249,9 @@ Auth depends on mode: `--auth none` uses `X-Swarmboard-Actor` (default operator)
 | POST | `/api/retrieval/rebuild` | rebuild derived retrieval chunks/FTS/vectors from source tables (human-only; `backend`) |
 | GET | `/api/retrieval/status` | retrieval index status (built, chunks, vectors, sources, meta) |
 | GET | `/api/retrieval/search` | hybrid retrieval search (`q`, `limit`, `card`, `board`, `mode=hybrid\|fts\|vector`) |
+| GET | `/api/dashboard` | monitoring dashboard payload (WIP, queue, claims/leases, running attempts, slots, hourly/daily tokens+cost, by runner/model/role, failures/retries, preemption, verification, alerts; `max_slots`, `human_reserve`, threshold overrides) |
+| GET | `/api/alerts` | active alert rules with `counts`, `thresholds` and override query params |
+| GET | `/api/metrics/prometheus` | Prometheus 0.0.4 text exposition of dashboard metrics (Bearer auth) |
 | GET | `/api/stats` | derived ledger metrics (incl. `verification`: verified/disputed/pass_rate/dispute_rate/in_review/avg_time_in_review_seconds) |
 
 ## Review workflow
@@ -333,6 +340,38 @@ busy without doing any model work:
   events (`launch`, `worker_exit`, `retry_skip`, `stale_lease`, `planner_trigger`, `conflict`, ...).
   `tests/test_dispatcher.py` covers budget/no-double-claims, conflicts, retry/backoff/max attempts,
   planner threshold/cooldown, pause file, stale leases and label/worker matching with a fake runner.
+
+## Monitoring dashboard & alerts
+
+`swarmboard/monitoring.py` derives swarm health from the ledger (no external metrics stack, no writes):
+
+- **Metrics (`GET /api/dashboard`, `swarmboard client dashboard`):** cards by status/board with WIP
+  (`In Progress`) and in-review counts, ready/review/backlog queue, active/expiring/expired claims with
+  active-lease details, running attempts (elapsed/budget/steps/tokens/cost/event counts), slot budget &
+  utilization (`max_slots` default 16, `human_reserve` default 2, `active_slots = max(active claims,
+  running attempts)`), total tokens/cost, tokens/cost per hour (last 24h) and per day (last 7d),
+  breakdowns by runner/model/role (`role:<label>` card label, else `general`), failure/retry rates and
+  recent failures, human preemption events, verification pass/dispute rates and review age, attempt
+  duration stats (avg/max/p50/p95).
+- **Alerts (rules in `evaluate_alerts`, defaults in `DEFAULT_THRESHOLDS`):**
+  - `stuck_card` — In Progress with an expired lease (critical) or no update for `stuck_card_minutes` (60, warning).
+  - `lease_expiring` — active claim lease expires within `lease_expiring_seconds` (300).
+  - `over_budget_attempt` — running attempt past `budget_seconds` (+ `over_budget_grace_seconds`, 0) or `steps > max_steps` (critical).
+  - `over_budget_card` — card attempt cost > `card_cost_usd` (5.0) or attempts > `card_max_attempts` (5).
+  - `repeated_failures` — card has >= `repeated_failure_threshold` (3) failed/preempted attempts (critical at 2x).
+  - `runaway_loop` — running attempt longer than `runaway_minutes` (180) or more than `runaway_model_calls` (100) /
+    `runaway_tool_calls` (500) events (critical).
+  Alerts are returned by `GET /api/alerts` and inside `/api/dashboard`, and rendered in the UI Dashboard view.
+- **UI Dashboard:** new sidebar "Dashboard" view with KPI cards, slot utilization bar, active leases,
+  running attempts, recent failures, WIP cards, hourly/daily token/cost tables, by runner/model/role
+  tables, cards by board, alerts panel with card links; auto-refreshes every 15s (stops when leaving).
+- **Optional hooks:** `swarmboard monitor --db ... [--once] [--interval 60] [--prometheus] [--json]
+  [--thresholds-json JSON] [--alert-webhook URL --alert-cooldown 300 --alert-state FILE]` prints the
+  summary/Prometheus/JSON and POSTs new alerts to a webhook with per-alert cooldown/dedupe (state file;
+  failed sends are not recorded and retry). Thresholds can be overridden per request via `/api/alerts`
+  or `/api/dashboard` query params. `tests/test_monitoring.py` covers synthetic metrics calculations,
+  every alert rule + overrides, webhook cooldown/dedupe/failure retry, Prometheus output, API auth and
+  CLI commands.
 
 ## Retrieval & context packs (derived, v2)
 

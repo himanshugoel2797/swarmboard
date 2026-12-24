@@ -494,6 +494,32 @@ class SwarmboardClient:
     def stats(self) -> dict[str, Any]:
         return self.request("GET", "/api/stats")
 
+    def dashboard(
+        self,
+        *,
+        max_slots: int | None = None,
+        human_reserve: int | None = None,
+        include_alerts: bool = True,
+    ) -> dict[str, Any]:
+        return self.request(
+            "GET",
+            "/api/dashboard",
+            query={
+                "max_slots": max_slots,
+                "human_reserve": human_reserve,
+                "include_alerts": "1" if include_alerts else "0",
+            },
+        )
+
+    def alerts(self, **thresholds: Any) -> dict[str, Any]:
+        return self.request("GET", "/api/alerts", query={k: v for k, v in thresholds.items() if v is not None})
+
+    def prometheus(self, *, max_slots: int | None = None, human_reserve: int | None = None) -> str:
+        raw = self.request(
+            "GET", "/api/metrics/prometheus", query={"max_slots": max_slots, "human_reserve": human_reserve}
+        )
+        return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
     def context_pack(
         self,
         card_id: int,

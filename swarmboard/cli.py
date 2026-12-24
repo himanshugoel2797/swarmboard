@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
+from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, monitoring as monitoring_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
 from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_duration, fmt_time
 from .service import ApiError
@@ -325,6 +325,134 @@ def cmd_retrieval_eval(args: argparse.Namespace) -> int:
             hr = "-" if r["hit_rate"] is None else f"{100 * r['hit_rate']:.1f}%"
             mrr = "-" if r["mrr"] is None else f"{r['mrr']:.3f}"
             print(f"  {mode:<8} hit_rate={hr} mrr={mrr} hits={r['hits']}/{r['cases']}")
+    return 0
+
+
+def _monitor_print(dash: dict[str, Any]) -> None:
+    slots = dash["slots"]
+    tok = dash["tokens"]
+    fail = dash["failures"]
+    ver = dash["verification"]
+    util = "-" if slots["utilization"] is None else ("%.1f%%" % (100 * slots["utilization"]))
+    fail_rate = "-" if fail["failure_rate"] is None else ("%.1f%%" % (100 * fail["failure_rate"]))
+    pass_rate = "-" if ver["pass_rate"] is None else ("%.1f%%" % (100 * ver["pass_rate"]))
+    print(
+        f"dashboard @ {fmt_time(dash['generated_at'])}: "
+        f"cards={dash['cards']['total']} wip={dash['cards']['wip']} ready={dash['queue']['ready']} "
+        f"review={dash['queue']['review']} backlog={dash['queue']['backlog']}"
+    )
+    print(
+        f"  slots: active={slots['active_slots']}/{slots['swarm_budget']} "
+        f"(max={slots['max_slots']} human_reserve={slots['human_reserve']} free={slots['free_slots']} util={util})"
+    )
+    print(
+        f"  claims: active={dash['claims']['active']} expiring_soon={dash['claims']['expiring_soon']} "
+        f"expired={dash['claims']['expired']}; running attempts={dash['attempts']['running']} "
+        f"avg_duration={fmt_duration(dash['attempts']['duration_seconds'].get('avg'))}"
+    )
+    print(
+        f"  tokens={tok['prompt']}+{tok['completion']} cost=${tok['cost_usd']:.4f} "
+        f"failure_rate={fail_rate} retry_attempts={fail['retry_attempts']} "
+        f"human_preemptions={dash['preemption']['human_preemption_events']} verification_pass={pass_rate}"
+    )
+    for title, key in (("runner", "by_runner"), ("model", "by_model"), ("role", "by_role")):
+        rows = dash.get(key) or {}
+        if rows:
+            print(f"  by {title}:")
+            for name, b in sorted(rows.items()):
+                print(
+                    f"    {name:<24} attempts={b['attempts']:<3} ok={b['succeeded']:<3} fail={b['failed'] + b['preempted']:<3} "
+                    f"tokens={b['prompt_tokens']}+{b['completion_tokens']} cost=${b['cost_usd']:.4f}"
+                )
+    alerts = dash.get("alerts") or []
+    print(f"  alerts: {len(alerts)}")
+    for a in alerts:
+        print(f"    [{a['severity']}] {a['rule']}: {a['message']}")
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    thresholds: dict[str, Any] = {}
+    if args.thresholds_json:
+        try:
+            loaded = json.loads(args.thresholds_json)
+            if not isinstance(loaded, dict):
+                raise ValueError("thresholds JSON must be an object")
+            thresholds = loaded
+        except ValueError as exc:
+            print(f"error: invalid --thresholds-json: {exc}", file=sys.stderr)
+            return 2
+    state_file = args.alert_state or os.path.join(os.path.dirname(os.path.abspath(args.db)), "alert_state.json")
+    conn = _connect(args.db)
+    rc = 0
+    try:
+        db.migrate(conn)
+        while True:
+            dash = monitoring_mod.dashboard_metrics(
+                conn,
+                max_slots=args.max_slots,
+                human_reserve=args.human_reserve,
+                thresholds=thresholds,
+            )
+            dispatch = None
+            if args.alert_webhook:
+                dispatch = monitoring_mod.notify_alerts(
+                    dash.get("alerts") or [],
+                    args.alert_webhook,
+                    state_path=state_file,
+                    cooldown_seconds=args.alert_cooldown,
+                )
+                dash["alert_dispatch"] = dispatch
+            if args.prometheus:
+                print(monitoring_mod.prometheus_metrics(conn, dashboard=dash), end="")
+            elif args.json_output:
+                _emit_json(dash)
+            else:
+                _monitor_print(dash)
+                if dispatch is not None:
+                    print(
+                        f"  webhook: sent={len(dispatch['sent'])} suppressed={len(dispatch['suppressed'])} "
+                        f"errors={len(dispatch['errors'])}"
+                    )
+            if args.once:
+                break
+            time.sleep(max(0.1, float(args.interval)))
+    except KeyboardInterrupt:
+        pass
+    except (ApiError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        rc = 1
+    finally:
+        conn.close()
+    return rc
+
+
+def _client_dashboard(args: argparse.Namespace) -> int:
+    data = _make_client(args).dashboard(max_slots=args.max_slots, human_reserve=args.human_reserve)
+    if args.json_output:
+        _emit_json(data)
+    else:
+        _monitor_print(data)
+    return 0
+
+
+def _client_alerts(args: argparse.Namespace) -> int:
+    data = _make_client(args).alerts(
+        stuck_card_minutes=args.stuck_minutes,
+        card_cost_usd=args.card_cost_usd,
+        repeated_failure_threshold=args.repeated_failures,
+    )
+    if args.json_output:
+        _emit_json(data)
+        return 0
+    alerts = data.get("alerts") or []
+    print(f"{len(alerts)} alert(s)")
+    for a in alerts:
+        print(f"[{a['severity']}] {a['rule']}: {a['message']}")
+    return 0
+
+
+def _client_prometheus(args: argparse.Namespace) -> int:
+    print(_make_client(args).prometheus(max_slots=args.max_slots, human_reserve=args.human_reserve), end="")
     return 0
 
 
@@ -1207,6 +1335,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_re.add_argument("--json", dest="json_output", action="store_true")
     p_re.set_defaults(func=cmd_retrieval_eval)
 
+    p_monitor = sub.add_parser("monitor", help="monitoring dashboard/alerts loop (Prometheus text, JSON, optional alert webhook)")
+    p_monitor.add_argument("--db", default="/var/lib/swarmboard/swarmboard.db")
+    p_monitor.add_argument("--max-slots", type=int, default=monitoring_mod.DEFAULT_MAX_SLOTS)
+    p_monitor.add_argument("--human-reserve", type=int, default=monitoring_mod.DEFAULT_HUMAN_RESERVE)
+    p_monitor.add_argument("--thresholds-json", default=None, help="JSON object overriding alert thresholds")
+    p_monitor.add_argument("--alert-webhook", default=None, help="POST new alerts to this webhook URL (with cooldown/dedupe)")
+    p_monitor.add_argument("--alert-cooldown", type=float, default=300.0, help="seconds before repeating the same alert (default 300)")
+    p_monitor.add_argument("--alert-state", default=None, help="alert cooldown state file (default: <db_dir>/alert_state.json)")
+    p_monitor.add_argument("--prometheus", action="store_true", help="print Prometheus text exposition instead of a summary")
+    p_monitor.add_argument("--json", dest="json_output", action="store_true", help="print dashboard JSON")
+    p_monitor.add_argument("--once", action="store_true", help="run one tick and exit")
+    p_monitor.add_argument("--interval", type=float, default=60.0, help="loop interval seconds (default 60)")
+    p_monitor.set_defaults(func=cmd_monitor)
+
     p_serve = sub.add_parser("serve", help="run the HTTP API + UI server")
     p_serve.add_argument("--db", required=True)
     p_serve.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1; use 0.0.0.0 for LAN with --auth token)")
@@ -1377,6 +1519,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_client("reindex", "rebuild the derived FTS index (human actor)", _client_reindex)
     add_client("stats", "show ledger stats", _client_stats)
+
+    sp = add_client("dashboard", "monitoring dashboard: WIP, queue, claims, slots, tokens/cost, failures, alerts", _client_dashboard)
+    sp.add_argument("--max-slots", type=int, default=None)
+    sp.add_argument("--human-reserve", type=int, default=None)
+
+    sp = add_client("alerts", "list active monitoring alerts", _client_alerts)
+    sp.add_argument("--stuck-minutes", type=float, default=None)
+    sp.add_argument("--card-cost-usd", type=float, default=None)
+    sp.add_argument("--repeated-failures", type=int, default=None)
+
+    sp = add_client("prometheus", "print Prometheus text exposition of dashboard metrics", _client_prometheus)
+    sp.add_argument("--max-slots", type=int, default=None)
+    sp.add_argument("--human-reserve", type=int, default=None)
 
     sp = add_client("context", "get a budgeted, cited context pack for a card", _client_context)
     sp.add_argument("card_id", type=int)
