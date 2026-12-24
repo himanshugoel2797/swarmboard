@@ -173,19 +173,26 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 
 | command | purpose |
 |---|---|
-| `client whoami` / `boards` / `stats` | inspect identity/boards/metrics |
+| `client whoami` / `boards` / `actors` / `stats` | inspect identity/boards/actors/metrics |
 | `client ready [--board ID] [--label L]` | list claimable ready cards |
 | `client claim-next [--board ID] [--label L] [--lease 1800]` | claim top ready card, store claim token, print brief + protocol |
-| `client claim <card>` / `heartbeat` / `release` | lease management |
+| `client claim <card>` / `heartbeat` / `release` / `keepalive` | lease management (`keepalive` renews in foreground; library `heartbeat_loop` context manager) |
 | `client brief <card>` / `show <card>` | agent brief / full card detail |
 | `client comment <card> [msg]` / `link <card> <to> <kind>` | collaborate |
 | `client verify <card> --result verified\|disputed --evidence "..."` | independent verification action |
 | `client review [--board ID] [--label L] [--limit N]` | list the review queue with creator/attempt authors, artifacts/transcripts, reviewer assignment and time in review |
+| `client download <artifact> [-o FILE] [--no-verify]` | download an artifact and verify its sha256 |
 | `client attempt start <card> [--runner R] [--model M] [--session-id S]` | start attempt on claimed card |
 | `client attempt event <attempt> <type> [--payload JSON]` | structured event (`model_call`, `tool_call`, ...) |
 | `client attempt artifact <attempt> <file>` / `transcript <attempt> <file>` | upload artifacts/transcript |
 | `client attempt finish <attempt> --status succeeded\|failed\|cancelled\|preempted [--summary ...]` | finish (succeeded → Review only) |
 | `client search <q>` | FTS search |
+
+Client hardening: GET requests retry transient 429/5xx/connection errors with backoff (POST/PATCH are
+never auto-retried), artifact downloads verify sha256 against metadata, `SwarmboardClient.heartbeat_loop`
+/ `client keepalive` renew leases in background/foreground, `claim-next` skips 409 conflicts and
+reclaims expired leases, POSIX token-file permission warnings are emitted, and client errors exit 1
+with stable `--json` output across commands.
 
 ### Admin/ops CLI
 
