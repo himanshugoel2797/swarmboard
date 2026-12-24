@@ -298,6 +298,7 @@ def run_worker_once(
     max_tokens: int | None = None,
     resume: bool = True,
     cancel_event: threading.Event | None = None,
+    card_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Claim one ready card, run the adapter command, and finish the attempt.
 
@@ -309,11 +310,16 @@ def run_worker_once(
     only run trusted adapters. Workspaces are kept for debugging/audit; clean them up according to
     your retention policy.
     """
-    claimed = client.claim_next(lease_seconds=lease_seconds)
-    if claimed is None:
-        return None
-    card_id = claimed["card"]["id"]
-    card = client.card(card_id)
+    if card_id is not None:
+        # Dispatcher-directed mode: claim the specific card (claims are the lock; 409 on conflict).
+        client.claim(int(card_id), lease_seconds=lease_seconds)
+        card = client.card(int(card_id))
+    else:
+        claimed = client.claim_next(lease_seconds=lease_seconds)
+        if claimed is None:
+            return None
+        card_id = claimed["card"]["id"]
+        card = client.card(card_id)
     runner_name = runner or (exec_cmd if exec_cmd in ("mock", "echo") else f"exec:{shlex.split(exec_cmd)[0] if exec_cmd.strip() else 'adapter'}")
     model_name = model or os.environ.get("SWARMBOARD_MODEL")
     resume_session_id: str | None = None

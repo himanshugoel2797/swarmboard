@@ -260,6 +260,38 @@ The verification gate is server-enforced; this section covers the review UX arou
   eligibility + webhook delivery, disputed rework note, self-verification rejection, human override
   cleanup and verification stats.
 
+## Dispatcher / scheduler
+
+`swarmboard dispatch` is the non-LLM dispatch loop (`swarmboard/dispatcher.py`) that keeps worker slots
+busy without doing any model work:
+
+- **Ready queue + budget:** each tick it reads the Ready queue and active leases/attempts; it launches
+  runner workers only while `active_slots < max_slots - human_reserve` (default 16 slots with 2
+  reserved for human requests → swarm budget 14). Workers are configured in a JSON file:
+  `[{"handle": "worker-1", "token_file": "...", "labels": ["backend"], "max_slots": 1, "exec": "mock", "model": "...", "workspace": "..."}]`
+  (`token`/`actor` also accepted; `labels`/`roles` match card labels; per-worker `max_slots` caps its
+  concurrent claims). Without `--workers-file` the dispatcher's own credentials are used as one worker.
+- **Claims are the lock / restart-safe:** the dispatcher chooses a ready card and launches
+  `swarmboard runner --card <id> ...`; the worker claims that specific card atomically, so restarts
+  never double-claim and conflicts surface as `409` (counted as `conflicts` in metrics).
+- **Retry policy:** failed/preempted attempts are retried after `--backoff-seconds` (default 30);
+  cards with `--max-attempts` (default 3) failed/preempted attempts are skipped and counted
+  (`backoff_skipped` / `max_attempts_skipped`). Expired claims/leases are reclaimable by the normal
+  claim path; stale `In Progress` leases (owner set, lease expired) are detected/counted/logged.
+- **Planner hook:** when the Ready queue is below `--planner-threshold` (default 3), the dispatcher
+  triggers an external hook (`planner_hook` callback or `--planner-cmd` shell command, env
+  `SWARMBOARD_PLANNER_*`) at most once per `--planner-cooldown` seconds. The dispatcher makes no LLM
+  calls itself.
+- **Pause cooperation:** if `--pause-file` exists (or `Dispatcher.pause()` is called), no new
+  admissions or planner triggers happen; remove the file / `resume()` to continue. A gateway can
+  touch the pause file while a human request is active.
+- **Metrics/logs:** `Dispatcher.metrics()` (and `--json` CLI output) reports ticks, launches,
+  worker exits/failures, conflicts, launch failures, backoff/max-attempt skips, stale leases,
+  planner triggers, pause ticks and the last tick summary; `--log-file` appends JSONL dispatch
+  events (`launch`, `worker_exit`, `retry_skip`, `stale_lease`, `planner_trigger`, `conflict`, ...).
+  `tests/test_dispatcher.py` covers budget/no-double-claims, conflicts, retry/backoff/max attempts,
+  planner threshold/cooldown, pause file, stale leases and label/worker matching with a fake runner.
+
 ## Seed queue (14 tasks)
 
 `seeds/seed_tasks.json` imports one card per task (no verification children). Card `kanban-core`
