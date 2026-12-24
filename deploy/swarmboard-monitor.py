@@ -120,14 +120,19 @@ def main() -> int:
     health_ok = False
     health_info: dict | None = None
     health_error: str | None = None
-    try:
-        status, data, latency_ms = _get_json(HEALTH_URL)
-        health_ok = status == 200 and isinstance(data, dict) and data.get("status") == "ok"
-        health_info = {"http_status": status, "latency_ms": round(latency_ms, 1), "body": data}
-        if not health_ok:
-            health_error = f"health returned HTTP {status}"
-    except Exception as exc:
-        health_error = str(exc)
+    for attempt in range(3):
+        try:
+            status, data, latency_ms = _get_json(HEALTH_URL)
+            health_ok = status == 200 and isinstance(data, dict) and data.get("status") == "ok"
+            health_info = {"http_status": status, "latency_ms": round(latency_ms, 1), "body": data}
+            if not health_ok:
+                health_error = f"health returned HTTP {status}"
+        except Exception as exc:
+            health_error = str(exc)
+        if health_ok:
+            break
+        if attempt < 2:
+            time.sleep(1.0)
     checks["health"] = {"ok": health_ok, "info": health_info, "error": health_error}
 
     svc = _service_state()

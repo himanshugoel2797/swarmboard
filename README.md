@@ -161,6 +161,12 @@ docs/SPEC.md            full substrate/API/RAG spec + implementation status
 tests/test_api.py       end-to-end HTTP + seed tests
 ```
 
+## Deployment
+
+Fleet deployment (Debian 12 LXC on `home-nuc`, port 80, systemd unit, health monitor with ntfy
+alerts, daily SQLite backups, AdGuard DNS `swarmboard.internal`) is documented in
+[deploy/README.md](deploy/README.md). Units and scripts live under `deploy/`.
+
 ## Testing
 
 ```sh

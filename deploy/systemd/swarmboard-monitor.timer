@@ -2,7 +2,7 @@
 Description=Run swarmboard health monitor every 60 seconds
 
 [Timer]
-OnBootSec=30s
+OnBootSec=60s
 OnUnitActiveSec=60s
 AccuracySec=10s
 Unit=swarmboard-monitor.service
