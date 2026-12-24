@@ -133,9 +133,14 @@ fi
 echo "==> initializing database + tokens"
 DB_PATH="$DATA_DIR/swarmboard.db"
 OP_TOKEN="$ETC_DIR/operator.token"
-INIT_ARGS=(init --config "$CONFIG" --operator-token-file "$OP_TOKEN" --create-workers "$WORKERS" --create-reviewers "$REVIEWERS")
+OP_TOKEN_TMP="$DATA_DIR/tokens/operator.token"
+INIT_ARGS=(init --config "$CONFIG" --operator-token-file "$OP_TOKEN_TMP" --create-workers "$WORKERS" --create-reviewers "$REVIEWERS")
 [ "$DEMO_DATA" = "1" ] && INIT_ARGS+=(--demo-data)
 runuser -u "$SERVICE_USER" -- sh -c "cd '$INSTALL_DIR' && python3 -m swarmboard ${INIT_ARGS[*]}" >/dev/null
+if [ -f "$OP_TOKEN_TMP" ]; then
+  install -o root -g "$SERVICE_USER" -m 640 "$OP_TOKEN_TMP" "$OP_TOKEN"
+  rm -f "$OP_TOKEN_TMP"
+fi
 if [ -f "$OP_TOKEN" ]; then chown root:"$SERVICE_USER" "$OP_TOKEN"; chmod 640 "$OP_TOKEN"; fi
 # move worker/reviewer token files into $DATA_DIR/tokens
 if [ -d "$ETC_DIR" ]; then
