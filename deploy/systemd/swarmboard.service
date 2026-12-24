@@ -14,8 +14,6 @@ Environment=SWARMBOARD_CONFIG=/etc/swarmboard/config.json
 ExecStart=/usr/bin/python3 -m swarmboard serve --config /etc/swarmboard/config.json
 Restart=always
 RestartSec=3
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

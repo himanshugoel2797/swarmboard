@@ -72,16 +72,36 @@ class SandboxConfig:
         self.default_timeout_seconds = max(0.1, float(self.default_timeout_seconds))
 
 
+def probe_bwrap(bwrap: str) -> str | None:
+    """Actually run a minimal bubblewrap sandbox; return None if it works, else an error string."""
+    try:
+        proc = subprocess.run(
+            [bwrap, "--ro-bind", "/", "/", "--unshare-net", "--die-with-parent", "true"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return str(exc)[:300]
+    if proc.returncode == 0:
+        return None
+    err = (proc.stderr or proc.stdout or f"bwrap exited {proc.returncode}").strip()
+    return err[:300]
+
+
 def detect_mode(config: SandboxConfig) -> tuple[str, str | None]:
-    """Return (mode, bwrap_path)."""
+    """Return (mode, bwrap_path). Auto mode probes bwrap for real and falls back honestly if it cannot run."""
     if config.mode == "unprivileged":
         return "unprivileged", None
     bwrap = shutil.which("bwrap") if sys.platform.startswith("linux") else None
     if config.mode == "bubblewrap":
         if not bwrap:
             raise SandboxError("bubblewrap requested but bwrap was not found on PATH", code="sandbox_unavailable")
+        err = probe_bwrap(bwrap)
+        if err:
+            raise SandboxError(f"bubblewrap requested but probe failed: {err}", code="sandbox_unavailable")
         return "bubblewrap", bwrap
-    if bwrap:
+    if bwrap and probe_bwrap(bwrap) is None:
         return "bubblewrap", bwrap
     return "unprivileged", None
 
@@ -98,13 +118,20 @@ def sandbox_info(config: SandboxConfig | None = None) -> dict[str, Any]:
             "bwrap": bwrap,
             "notes": "rootfs read-only, workspace rw bind, namespaces, capabilities dropped; network unshared unless network=host",
         }
+    notes = "FALLBACK weaker isolation: unprivileged process + env scrub + cwd containment + limits; NOT egress-isolated"
+    if cfg.mode == "auto" and sys.platform.startswith("linux"):
+        bwrap_bin = shutil.which("bwrap")
+        if bwrap_bin:
+            err = probe_bwrap(bwrap_bin)
+            if err:
+                notes += f" (bubblewrap probe failed: {err})"
     return {
         "mode": "unprivileged",
         "strong_isolation": False,
         "network_isolated": False,
         "network_policy": "host",
         "bwrap": None,
-        "notes": "FALLBACK weaker isolation: unprivileged process + env scrub + cwd containment + limits; NOT egress-isolated",
+        "notes": notes,
     }
 
 

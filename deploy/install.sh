@@ -176,6 +176,13 @@ json.dump(cfg, open(cfg_path, "w", encoding="utf-8"), indent=2, sort_keys=True)
 PY
 chown root:"$SERVICE_USER" "$CONFIG"; chmod 640 "$CONFIG"
 
+if [ "$PORT" -lt 1024 ]; then
+  echo "==> allowing unprivileged bind on port $PORT (net.ipv4.ip_unprivileged_port_start=$PORT)"
+  sysctl -w "net.ipv4.ip_unprivileged_port_start=$PORT" >/dev/null 2>&1 || true
+  mkdir -p /etc/sysctl.d
+  printf 'net.ipv4.ip_unprivileged_port_start=%s\n' "$PORT" > /etc/sysctl.d/99-swarmboard-lowport.conf
+fi
+
 echo "==> installing systemd units"
 render_unit() {
   local src="$1" dest="/etc/systemd/system/$(basename "$1")"
