@@ -21,23 +21,26 @@ queue on the board (`seeds/seed_tasks.json`), not by ad-hoc chat requests.
 
 ```sh
 python -m unittest discover -s tests -v
-python -m swarmboard bootstrap --db data/swarmboard.db --seed seeds/seed_tasks.json
-python -m swarmboard serve --db data/swarmboard.db --port 8765
+python -m swarmboard demo                                  # mock worker -> Review -> independent verify -> Done
+python -m swarmboard init --db data/swarmboard.db --demo   # fresh local DB (demo card)
+python -m swarmboard serve --db data/swarmboard.db --auth none --port 8765
+python -m swarmboard bootstrap --db data/swarmboard.db --seed seeds/seed_tasks.json  # optional self-build queue
 ```
 
-Worker flow (see `docs/AGENT_PROTOCOL.md`): configure `SWARMBOARD_URL` and
-`SWARMBOARD_TOKEN_FILE` (or `SWARMBOARD_TOKEN`), then use the client CLI:
+Worker flow (see `docs/AGENT_PROTOCOL.md`): in the default `--auth none` mode configure
+`SWARMBOARD_URL` and `SWARMBOARD_ACTOR`; in `--auth token` mode configure `SWARMBOARD_TOKEN` or
+`SWARMBOARD_TOKEN_FILE`. Use the reference worker or client CLI:
 
 ```sh
-python -m swarmboard client ready
-python -m swarmboard client claim-next      # claims a ready card + prints the task brief/protocol
-python -m swarmboard client brief <card>
-python -m swarmboard client attempt start <card> --runner <name> --model <model>
+python -m swarmboard worker --exec mock      # or --exec "<harness command>"
+python -m swarmboard client claim-next       # claims a ready card + prints the task brief/protocol
 python -m swarmboard client attempt finish <attempt> --status succeeded --summary "..."
+python -m swarmboard client verify <card> --result verified --evidence "..."   # different actor; Done requires this
 ```
 
-Fresh install/upgrade on a Debian/Ubuntu host or LXC: `sudo ./deploy/install.sh` (service +
-monitor + backup + seed + admin token file).
+Fresh install/upgrade: `sudo ./deploy/install.sh` (safe local default: 127.0.0.1:8765, auth none,
+demo card; LAN/fleet flags in `deploy/fleet/README.md`). Docker: `docker compose up --build`.
+Backup/restore: `python -m swarmboard backup|restore` (DB + artifact storage).
 
 Use a temporary `--db` path for experiments. `data/` is gitignored.
 

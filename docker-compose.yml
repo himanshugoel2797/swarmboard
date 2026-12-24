@@ -1,0 +1,11 @@
+services:
+  swarmboard:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - ./data:/data
+    environment:
+      SWARMBOARD_AUTH: none          # set to "token" for bearer-token auth
+      # SWARMBOARD_SEED: /opt/swarmboard/seeds/seed_tasks.json   # optional self-build queue
+    restart: unless-stopped

@@ -1,8 +1,9 @@
 [Unit]
-Description=swarmboard SQLite online backup
+Description=swarmboard backup (SQLite DB + artifact storage)
 After=swarmboard.service
 
 [Service]
 Type=oneshot
 User=root
-ExecStart=/usr/bin/python3 /opt/swarmboard/deploy/swarmboard-backup.py --db /var/lib/swarmboard/swarmboard.db --backup-dir /var/backups/swarmboard --keep 14
+WorkingDirectory=/opt/swarmboard
+ExecStart=/usr/bin/python3 -m swarmboard backup --db /var/lib/swarmboard/swarmboard.db --storage /var/lib/swarmboard/storage --backup-dir /var/backups/swarmboard --keep 14

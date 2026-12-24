@@ -1,92 +1,101 @@
 # Agent protocol
 
-How a worker (human, external agent harness, or later the swarm runner) executes a card on
-swarmboard. The card ledger is the system of record; a worker session is disposable.
+How a worker (external agent harness, reference worker adapter, or later the swarm runner)
+executes and verifies cards on swarmboard. The card ledger is the system of record; a worker
+session is disposable.
 
 ## 1. Credentials & configuration
 
-Each actor has its own bearer token (created/rotated by an admin; stored hashed on the server).
-Workers configure the client via environment variables:
-
-```sh
-export SWARMBOARD_URL=http://swarmboard.internal
-export SWARMBOARD_TOKEN_FILE=/path/to/worker-1.token   # or SWARMBOARD_TOKEN=...
-```
-
-- Never share actor tokens between agents; identity is used for lease ownership, attempt
-  attribution, audit, and the no-self-verification rule.
-- `swarmboard client` stores claim tokens in `~/.config/swarmboard/claims.json` (mode 0600).
-- Do not paste tokens into cards, comments, events, artifacts, or transcripts.
+- **Local/no-auth mode (`--auth none`, default bound to 127.0.0.1):** no token needed; set
+  `SWARMBOARD_ACTOR=<handle>` (or pass `--actor`). The default actor is `operator`.
+- **Token mode (`--auth token`, for LAN/multi-machine):** set `SWARMBOARD_TOKEN` or
+  `SWARMBOARD_TOKEN_FILE` (default `~/.config/swarmboard/token`). Each actor has its own token;
+  never share tokens between agents. Rotate/disable via `actor rotate`/`actor disable` or the
+  human-only API endpoints.
+- Set `SWARMBOARD_URL` (default `http://127.0.0.1:8765`). Claim tokens are stored by the client in
+  `~/.config/swarmboard/claims.json` (mode 0600), separate from actor tokens.
+- Never put tokens/secrets into cards, comments, events, artifacts, or transcripts.
 
 ## 2. Claiming work
 
 ```sh
-python -m swarmboard client ready                 # inspect the ready queue
-python -m swarmboard client claim-next            # atomically claim the top ready card + print brief
+python -m swarmboard client ready                 # inspect ready queue
+python -m swarmboard client claim-next            # atomically claim top ready card + print brief
 # or: python -m swarmboard client claim <card_id>
 ```
 
-`claim-next` only selects cards that are `Ready` (or expired `In Progress` leases) and whose
-`needs`/`blocked_by` dependencies are all `Done`. The claim response includes a claim token and
-lease expiry; the client stores it locally. If another actor holds an active lease the API
-returns 409 — do not work on a card you do not own.
-
-Leases default to 1800s. Long-running work must extend the lease with
-`swarmboard client heartbeat <card_id> --lease 1800` (or task 8 auto-heartbeat); expired leases
-can be reclaimed by another worker.
+`claim-next` only selects `Ready` cards (or expired `In Progress` leases) whose `needs`/`blocked_by`
+dependencies are all `Done`. Claims are leases (default 1800s); extend with `client heartbeat`.
+409 means another actor holds an active lease — do not work on a card you do not own.
 
 ## 3. Executing a card
 
-1. Read the brief: `python -m swarmboard client brief <card_id>` (description, acceptance
-   criteria, links, comments, prior attempts/artifacts).
-2. Start an attempt on the claimed card:
-   `python -m swarmboard client attempt start <card_id> --runner <name> --model <model>`
-3. Do the work in your own workspace/repo checkout. Record progress on the card:
-   - `client comment <card_id> "..."` for human-visible updates/blockers.
-   - `client attempt event <attempt_id> model_call --payload '{"prompt_tokens":...,"completion_tokens":...,"cost_usd":...}'`
-     and `tool_call` events (`{"tool":...,"args":...,"ok":...}`) so the ledger has structured logs.
-   - `client attempt artifact <attempt_id> <file>` for deliverables (sha256 computed server-side).
-   - `client attempt transcript <attempt_id> transcript.jsonl` for the full raw transcript.
-4. Finish the attempt:
-   ```sh
-   python -m swarmboard client attempt finish <attempt_id> --status succeeded --summary "..."
-   ```
-   - `status` is `succeeded|failed|cancelled|preempted`.
-   - `succeeded` (default) moves the card to **Review**.
-   - Add `--outcome done` only when acceptance criteria are met (moves to **Done** and
-     auto-promotes dependent `Backlog` cards to **Ready**).
-   - Use `--outcome blocked` (with a comment explaining the blocker) if stuck; `failed` returns
-     the card to `Ready` for retry.
+**Option A — reference worker adapter (recommended for scripts/harnesses):**
 
-## 4. Verification (independent review)
+```sh
+python -m swarmboard worker --exec mock          # built-in demo adapter
+python -m swarmboard worker --exec "my-agent-cmd" --workspace ./work
+```
 
-Every implementation card has a nested verification child (`Verify: ...`) linked by
-`needs` + `review_of`. When the implementation card is Done, the child auto-promotes to Ready.
+The worker claims a ready card, starts an attempt, creates a workspace with `brief.md` and
+`context.json`, runs the adapter command there with environment variables:
+`SWARMBOARD_URL`, `SWARMBOARD_ACTOR` / `SWARMBOARD_TOKEN(_FILE)`, `SWARMBOARD_CARD_ID`,
+`SWARMBOARD_ATTEMPT_ID`, `SWARMBOARD_WORKSPACE`, `SWARMBOARD_BRIEF`, `SWARMBOARD_CONTEXT`,
+`SWARMBOARD_TIMEOUT`.
 
-- A different actor must claim/execute the verification child. **Never verify your own work.**
-- Inspect the artifacts/code/tests yourself; run the relevant commands; do not trust the summary.
-- Comment on the verification card starting with `VERIFIED` or `DISPUTED`, including evidence
-  (commands + output excerpts, artifact links/checksums).
-- Finish with `--outcome done` for VERIFIED or `--outcome blocked` for DISPUTED (plus follow-up
-  notes/cards for what must be fixed).
+The adapter should:
+- do the work in the workspace; write deliverables under `artifacts/` (uploaded recursively);
+- optionally write `result.json`: `{"summary": "...", "session_id": "...", "prompt_tokens": N,
+  "completion_tokens": N, "cost_usd": X, "status": "succeeded|failed|cancelled|preempted"}`
+  (harness session id is stored on the attempt as `session_id`; token metrics become a `model_call` event);
+- exit 0 for success, non-zero for failure (worker records stdout/stderr as JSONL transcript and
+  finishes accordingly).
+
+**Option B — manual client flow:**
+
+1. `client brief <card_id>` — read description, acceptance criteria, links, comments, prior attempts/artifacts.
+2. `client attempt start <card_id> --runner <name> --model <model> [--session-id <harness-session>]`
+3. Record progress: `client comment ...`, `client attempt event <id> model_call --payload '{...}'`
+   (prompt/completion tokens, cost), `tool_call` events, `client attempt artifact <id> <file>`,
+   `client attempt transcript <id> transcript.jsonl`.
+4. Finish: `client attempt finish <attempt_id> --status succeeded --summary "..."`.
+   `succeeded` → **Review** only. `failed`/`preempted` → **Ready** for retry; `cancelled` → **Cancelled**.
+
+## 4. Verification (enforced server-side)
+
+Every card in `Review` needs an independent verification action before it can become `Done`:
+
+```sh
+python -m swarmboard client verify <card_id> --result verified --evidence "ran tests X; checked artifact sha256 ..."
+# or --result disputed --evidence "missing tests ..."  -> card returns to Ready for rework
+```
+
+- The verifier must be a **different actor** from the card creator and from every actor who ran an
+  attempt on the card; the API rejects self-verification (`403 self_verification`).
+- Only cards in `Review` can be verified (`409 not_in_review` otherwise).
+- `verified` → `Done`, stores verifier/time/evidence, auto-promotes dependent `Backlog` cards to
+  `Ready`. `disputed` → `Ready` with the evidence recorded for rework.
+- Humans can override status directly (e.g. force Done); this is recorded in the event log with
+  `override: true`. Agents cannot PATCH a card to Done.
+- There are no separate verification-child cards: review the card itself, inspect the repo/artifacts
+  and run the checks yourself; do not trust the summary.
 
 ## 5. Invocation models
 
-- **Seed phase (now):** an external harness (OpenCode/Claude Code/Codex/custom script) runs on a
-  worker machine with `SWARMBOARD_URL` + token, runs `client claim-next`, and follows this
-  protocol. A good charter prompt is: *"You are a swarmboard worker. Run `python -m swarmboard
-  client claim-next`, follow the printed brief and worker protocol, log your work on the card, and
-  finish the attempt. Do not verify your own work."*
-- **Self-hosting phase (seed tasks 9–10, 13):** `swarmboard/runner` calls the dsfront
-  OpenAI/Anthropic endpoint directly with a typed tool set (board API, storage, sandbox shell,
-  files), logs events/transcript, and finishes the attempt; the dispatcher launches runner
-  attempts for Ready cards under the concurrency budget and human-priority policy. Both use the
-  same API and protocol described here.
+- **Seed phase (now):** run `swarmboard worker --exec <harness command>` or an external harness with
+  the `swarmboard client` CLI. A good charter prompt: *"You are a swarmboard worker. Read
+  `brief.md`/`context.json` (or run `client claim-next`), follow this protocol, record attempts/
+  events/artifacts/transcript, finish; do not verify your own work."*
+- **Self-hosting phase (seed tasks):** `runner-loop` owns the production harness-integration
+  decision (thin adapter around DeepSeek Harness `dsh`/OpenCode vs direct dsfront runner with
+  explicit justification) and stores harness session ids/transcript refs on attempts;
+  `dispatcher-scheduler` launches attempts under the concurrency budget; `human-priority-gateway`
+  protects human requests. All use the same API/client/claim protocol.
 
 ## 6. Guardrails
 
 - Do not weaken budgets, verification, logging, security, or retention rules without explicit
   human sign-off recorded on the card.
-- Leave runnable code/docs + verification + a short "next gaps/successors" comment so the
+- Leave runnable code/docs + verification evidence + a short "next gaps/successors" comment so the
   planner can replenish the queue.
 - Keep secrets out of cards, comments, events, artifacts, transcripts, and logs.

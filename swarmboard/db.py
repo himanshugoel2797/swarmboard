@@ -14,7 +14,9 @@ import time
 from contextlib import contextmanager
 from typing import Any, Iterator
 
-DEFAULT_COLUMNS = [
+# Canonical lifecycle states. Board `columns` only controls display order/visibility;
+# card status must be one of these values and transitions are enforced in service.py.
+STATUSES = [
     "Backlog",
     "Ready",
     "In Progress",
@@ -23,6 +25,8 @@ DEFAULT_COLUMNS = [
     "Done",
     "Cancelled",
 ]
+
+DEFAULT_COLUMNS = list(STATUSES)
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -71,6 +75,10 @@ CREATE TABLE IF NOT EXISTS cards (
   claim_version INTEGER NOT NULL DEFAULT 0,
   outcome TEXT,
   result_summary TEXT,
+  verified_by INTEGER REFERENCES actors(id),
+  verified_at REAL,
+  verification_result TEXT,
+  verification_note TEXT,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
 );
@@ -132,6 +140,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   cost_usd REAL NOT NULL DEFAULT 0,
   transcript_path TEXT,
   transcript_sha256 TEXT,
+  session_id TEXT,
   summary TEXT,
   outcome_note TEXT
 );
@@ -189,6 +198,21 @@ def connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
+    cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Apply additive migrations so older databases keep working."""
+    _ensure_column(conn, "cards", "verified_by", "INTEGER REFERENCES actors(id)")
+    _ensure_column(conn, "cards", "verified_at", "REAL")
+    _ensure_column(conn, "cards", "verification_result", "TEXT")
+    _ensure_column(conn, "cards", "verification_note", "TEXT")
+    _ensure_column(conn, "attempts", "session_id", "TEXT")
+
+
 def init_db(db_path: str) -> None:
     parent = os.path.dirname(os.path.abspath(db_path))
     if parent:
@@ -196,6 +220,7 @@ def init_db(db_path: str) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        migrate(conn)
     finally:
         conn.close()
 

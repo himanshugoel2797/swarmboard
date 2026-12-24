@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Fresh install / idempotent upgrade for swarmboard on a Debian/Ubuntu host or LXC.
 #
-# Installs: system user, code, systemd service, health monitor + timer, daily SQLite backup + timer,
-# initializes + seeds the database, and writes the admin token to a root-only file.
+# Defaults are safe for a single-user local install: binds 127.0.0.1:8765 with --auth none and creates
+# an empty DB with a demo card (no self-build seed queue). For a LAN/multi-machine deployment use:
+#   sudo ./deploy/install.sh --host 0.0.0.0 --port 80 --auth token --seed seeds/seed_tasks.json
 #
-# Usage: sudo ./deploy/install.sh [--port 80] [--host 0.0.0.0] [--admin-handle operator]
-#                                 [--admin-name Operator] [--repo-url URL]
+# Installs: system user, code, systemd service, health monitor + timer (alerts opt-in), daily backup
+# (SQLite DB + artifact storage) + timer, and initializes the database.
+#
+# Usage: sudo ./deploy/install.sh [--port 8765] [--host 127.0.0.1] [--auth none|token]
+#                                 [--seed FILE] [--admin-handle operator] [--admin-name Operator]
+#                                 [--repo-url URL] [--ntfy-urls URLS]
 #
 # Environment overrides: SWARMBOARD_INSTALL_DIR (/opt/swarmboard), SWARMBOARD_DATA_DIR
 #   (/var/lib/swarmboard), SWARMBOARD_ETC_DIR (/etc/swarmboard), SWARMBOARD_BACKUP_DIR
@@ -18,14 +23,17 @@ INSTALL_DIR="${SWARMBOARD_INSTALL_DIR:-/opt/swarmboard}"
 DATA_DIR="${SWARMBOARD_DATA_DIR:-/var/lib/swarmboard}"
 ETC_DIR="${SWARMBOARD_ETC_DIR:-/etc/swarmboard}"
 BACKUP_DIR="${SWARMBOARD_BACKUP_DIR:-/var/backups/swarmboard}"
-PORT="${SWARMBOARD_PORT:-80}"
-HOST="${SWARMBOARD_HOST:-0.0.0.0}"
+PORT="${SWARMBOARD_PORT:-8765}"
+HOST="${SWARMBOARD_HOST:-127.0.0.1}"
+AUTH="${SWARMBOARD_AUTH:-none}"
+SEED_FILE="${SWARMBOARD_SEED:-}"
 ADMIN_HANDLE="${SWARMBOARD_ADMIN_HANDLE:-operator}"
 ADMIN_NAME="${SWARMBOARD_ADMIN_NAME:-Operator}"
 SERVICE_USER="${SWARMBOARD_USER:-swarmboard}"
+NTFY_URLS="${SWARMBOARD_NTFY_URLS:-}"
 
 usage() {
-  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
@@ -33,13 +41,17 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --port) PORT="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
+    --auth) AUTH="$2"; shift 2 ;;
+    --seed) SEED_FILE="$2"; shift 2 ;;
     --admin-handle) ADMIN_HANDLE="$2"; shift 2 ;;
     --admin-name) ADMIN_NAME="$2"; shift 2 ;;
     --repo-url) REPO_URL="$2"; shift 2 ;;
+    --ntfy-urls) NTFY_URLS="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "error: unknown argument: $1" >&2; usage ;;
   esac
 done
+case "$AUTH" in none|token) ;; *) echo "error: --auth must be none or token" >&2; exit 2 ;; esac
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "error: run as root (e.g. sudo $0)" >&2
@@ -94,35 +106,36 @@ else
 fi
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 
-echo "==> initializing database and seed queue"
+echo "==> initializing database"
 DB_PATH="$DATA_DIR/swarmboard.db"
 if [ ! -f "$DB_PATH" ]; then
   out_file="$(mktemp)"
   chmod 600 "$out_file"
-  if runuser -u "$SERVICE_USER" -- sh -c "cd '$INSTALL_DIR' && python3 -m swarmboard bootstrap --db '$DB_PATH' --seed '$INSTALL_DIR/seeds/seed_tasks.json' --admin-handle '$ADMIN_HANDLE' --admin-name '$ADMIN_NAME'" >"$out_file"; then
-    grep -E '^(initialized|seed imported|created actor)' "$out_file" || true
-    token="$(tail -n1 "$out_file")"
-    printf '%s\n' "$token" > "$ETC_DIR/admin.token"
-    printf '%s\n' "$token" > "$ETC_DIR/monitor.token"
-    chmod 600 "$ETC_DIR/admin.token" "$ETC_DIR/monitor.token"
+  if [ -n "$SEED_FILE" ]; then
+    if [ ! -f "$SEED_FILE" ]; then
+      echo "error: seed file not found: $SEED_FILE" >&2
+      rm -f "$out_file"
+      exit 1
+    fi
+    runuser -u "$SERVICE_USER" -- sh -c "cd '$INSTALL_DIR' && python3 -m swarmboard bootstrap --db '$DB_PATH' --seed '$SEED_FILE' --admin-handle '$ADMIN_HANDLE' --admin-name '$ADMIN_NAME'" >"$out_file" || { cat "$out_file" >&2; rm -f "$out_file"; exit 1; }
   else
-    cat "$out_file" >&2
-    rm -f "$out_file"
-    exit 1
+    runuser -u "$SERVICE_USER" -- sh -c "cd '$INSTALL_DIR' && python3 -m swarmboard init --db '$DB_PATH' --admin-handle '$ADMIN_HANDLE' --admin-name '$ADMIN_NAME' --demo" >"$out_file" || { cat "$out_file" >&2; rm -f "$out_file"; exit 1; }
+  fi
+  grep -E '^(initialized|seed imported|created actor|demo board ready)' "$out_file" || true
+  token="$(grep -m1 '^sb_' "$out_file" || true)"
+  if [ "$AUTH" = "token" ] && [ -n "$token" ]; then
+    printf '%s\n' "$token" > "$ETC_DIR/admin.token"
+    chmod 600 "$ETC_DIR/admin.token"
   fi
   rm -f "$out_file"
 else
   echo "    existing database preserved: $DB_PATH"
-  if [ ! -f "$ETC_DIR/monitor.token" ] && [ -f "$ETC_DIR/admin.token" ]; then
-    cp "$ETC_DIR/admin.token" "$ETC_DIR/monitor.token"
-    chmod 600 "$ETC_DIR/monitor.token"
-  fi
-  if [ ! -f "$ETC_DIR/admin.token" ]; then
+  if [ "$AUTH" = "token" ] && [ ! -f "$ETC_DIR/admin.token" ]; then
     echo "    warning: $ETC_DIR/admin.token is missing; rotate/create an admin token with 'actor rotate' or 'actor create'"
   fi
 fi
 
-echo "==> installing systemd units (port $PORT, host $HOST)"
+echo "==> installing systemd units (host $HOST, port $PORT, auth $AUTH)"
 render_unit() {
   local src="$1"
   local dest="/etc/systemd/system/$(basename "$src")"
@@ -131,15 +144,22 @@ render_unit() {
     -e "s|/var/lib/swarmboard|$DATA_DIR|g" \
     -e "s|/etc/swarmboard|$ETC_DIR|g" \
     -e "s|/var/backups/swarmboard|$BACKUP_DIR|g" \
-    -e "s|127.0.0.1:80|127.0.0.1:$PORT|g" \
-    -e "s|--port 80|--port $PORT|g" \
-    -e "s|--host 0.0.0.0|--host $HOST|g" \
+    -e "s|127.0.0.1:8765|127.0.0.1:$PORT|g" \
+    -e "s|--port 8765|--port $PORT|g" \
+    -e "s|--host 127.0.0.1|--host $HOST|g" \
+    -e "s|--auth none|--auth $AUTH|g" \
     "$src" > "$dest"
   chmod 644 "$dest"
 }
 for unit in "$INSTALL_DIR"/deploy/systemd/*.service "$INSTALL_DIR"/deploy/systemd/*.timer; do
   render_unit "$unit"
 done
+mkdir -p /etc/systemd/system/swarmboard-monitor.service.d
+if [ -n "$NTFY_URLS" ]; then
+  printf '[Service]\nEnvironment=SWARMBOARD_NTFY_URLS=%s\n' "$NTFY_URLS" > /etc/systemd/system/swarmboard-monitor.service.d/notify.conf
+else
+  rm -f /etc/systemd/system/swarmboard-monitor.service.d/notify.conf
+fi
 systemctl daemon-reload
 systemctl enable swarmboard.service swarmboard-monitor.timer swarmboard-backup.timer >/dev/null
 systemctl restart swarmboard.service
@@ -162,29 +182,32 @@ if [ "$healthy" -ne 1 ]; then
 fi
 systemctl start swarmboard-monitor.service >/dev/null 2>&1 || true
 
-IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
-URL_HOST="http://${IP_ADDR:-127.0.0.1}"
-[ "$PORT" = "80" ] || URL_HOST="$URL_HOST:$PORT"
+if [ "$HOST" = "127.0.0.1" ] || [ "$HOST" = "localhost" ]; then
+  URL_HOST="http://127.0.0.1:$PORT"
+else
+  IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  URL_HOST="http://${IP_ADDR:-$HOST}"
+  [ "$PORT" = "80" ] || URL_HOST="$URL_HOST:$PORT"
+fi
 
 cat <<EOF
 
 swarmboard is installed and healthy.
-  URL:              $URL_HOST  (add a DNS record/rewrite for a friendly name if desired)
+  URL:              $URL_HOST
+  Auth mode:        $AUTH $( [ "$AUTH" = "none" ] && echo "(local; actor via X-Swarmboard-Actor, default operator)" || echo "(bearer tokens required)" )
   Database:         $DB_PATH
-  Admin token file: $ETC_DIR/admin.token (mode 0600)
+$( [ "$AUTH" = "token" ] && echo "  Admin token file: $ETC_DIR/admin.token (mode 0600)" )
   Service:          systemctl status swarmboard.service
-  Monitor:          systemctl list-timers | grep swarmboard
-                    cat $DATA_DIR/monitor/status.json
+  Monitor:          systemctl list-timers | grep swarmboard ; cat $DATA_DIR/monitor/status.json
   Backups:          ls $BACKUP_DIR
 
-Create an agent actor and token file (run on this host):
+Quick check (no token needed in none-auth mode):
+  cd $INSTALL_DIR
+  SWARMBOARD_URL=$URL_HOST SWARMBOARD_ACTOR=demo-worker python3 -m swarmboard worker --exec mock --workspace /tmp/swarmboard-workspaces
+  SWARMBOARD_URL=$URL_HOST SWARMBOARD_ACTOR=demo-reviewer python3 -m swarmboard client verify <card_id> --result verified --evidence "checked mock artifacts"
+  # or run a self-contained demo anywhere: python3 -m swarmboard demo
+
+Create an agent actor token file (needed for --auth token mode; run on this host):
   runuser -u $SERVICE_USER -- sh -c "cd $INSTALL_DIR && python3 -m swarmboard actor create \\
     --db $DB_PATH --handle worker-1 --kind agent --token-file $DATA_DIR/tokens/worker-1.token"
-
-Run an agent worker (on any machine that can reach the URL):
-  export SWARMBOARD_URL=$URL_HOST
-  export SWARMBOARD_TOKEN_FILE=/path/to/worker-1.token
-  python -m swarmboard client ready
-  python -m swarmboard client claim-next
-  python -m swarmboard client brief <card_id>
 EOF

@@ -1,20 +1,22 @@
-"""Command-line admin tool + minimal API client for swarmboard.
+"""Command-line admin tool + API client + reference worker for swarmboard.
 
 Admin commands (run on the server host against the SQLite DB):
-  python -m swarmboard init --db data/swarmboard.db
+  python -m swarmboard init --db data/swarmboard.db [--demo]
   python -m swarmboard bootstrap --db data/swarmboard.db --seed seeds/seed_tasks.json
   python -m swarmboard actor create --db data/swarmboard.db --handle worker-1 --kind agent --token-file /path/token
   python -m swarmboard actor rotate --db data/swarmboard.db --handle worker-1 --token-file /path/token
+  python -m swarmboard actor disable --db data/swarmboard.db --handle worker-1
   python -m swarmboard seed import --db data/swarmboard.db --file seeds/seed_tasks.json --actor operator
-  python -m swarmboard serve --db data/swarmboard.db --port 8765
+  python -m swarmboard serve --db data/swarmboard.db --auth none --host 127.0.0.1 --port 8765
+  python -m swarmboard backup --db ... --storage ... --backup-dir ...
+  python -m swarmboard restore --backup PATH --db ... --storage ...
 
-Client commands (run anywhere; configure with SWARMBOARD_URL + SWARMBOARD_TOKEN[_FILE]):
+Client/worker commands (run anywhere; configure with SWARMBOARD_URL + SWARMBOARD_ACTOR or token):
+  python -m swarmboard demo
+  python -m swarmboard worker --exec mock
   python -m swarmboard client ready
   python -m swarmboard client claim-next
-  python -m swarmboard client brief 2
-  python -m swarmboard client comment 2 "starting work"
-  python -m swarmboard client attempt start 2 --runner my-agent --model deepseek-v4.1-flash
-  python -m swarmboard client attempt finish 1 --status succeeded --summary "done"
+  python -m swarmboard client verify <card_id> --result verified --evidence "..."
 """
 
 from __future__ import annotations
@@ -23,12 +25,16 @@ import argparse
 import json
 import mimetypes
 import os
+import shutil
 import sys
+import tempfile
+import threading
 import time
 from typing import Any
 
-from . import __version__, client as client_mod, db, seed as seed_mod, server as server_mod, service
+from . import __version__, backup as backup_mod, client as client_mod, db, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
+from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_time
 from .service import ApiError
 
 
@@ -69,20 +75,76 @@ def _print_token(actor: dict[str, Any], token_file: str | None = None) -> None:
         print(actor["token"])
 
 
+def _ensure_demo_content(conn, actor_row) -> dict[str, Any]:
+    for handle, kind, display in (("demo-worker", "agent", "Demo Worker"), ("demo-reviewer", "agent", "Demo Reviewer")):
+        if service._get_actor_by_handle(conn, handle) is None:
+            service.create_actor(conn, handle, kind, display)
+    row = conn.execute("SELECT * FROM boards WHERE slug='demo'").fetchone()
+    if row is None:
+        board = service.create_board(
+            conn,
+            actor_row,
+            name="Demo",
+            slug="demo",
+            description="Demo board created by `swarmboard init --demo`.",
+        )
+        board_id = int(board["id"])
+    else:
+        board_id = int(row["id"])
+    existing = conn.execute(
+        "SELECT * FROM cards WHERE board_id=? AND title LIKE 'Try swarmboard:%' ORDER BY id LIMIT 1", (board_id,)
+    ).fetchone()
+    if existing is not None:
+        return {"board_id": board_id, "card_id": int(existing["id"]), "created": False}
+    description = (
+        "This is a demo card for a fresh swarmboard install.\n\n"
+        "## Try it\n"
+        "1. Run `python -m swarmboard worker --exec mock` (or `python -m swarmboard demo` for a full ephemeral demo).\n"
+        "2. The worker claims this card, starts an attempt, records a transcript/artifact, and finishes -> **Review**.\n"
+        "3. A different actor verifies it: `python -m swarmboard client verify <card_id> --result verified --evidence \"...\"` -> **Done**.\n\n"
+        "## Acceptance criteria\n"
+        "- A worker attempt completes and the card reaches Review.\n"
+        "- A different actor verifies it and the card reaches Done.\n"
+    )
+    card = service.create_card(
+        conn,
+        actor_row,
+        board_id,
+        title="Try swarmboard: claim this card and run a worker",
+        description=description,
+        status="Ready",
+        labels=["demo"],
+    )
+    return {"board_id": board_id, "card_id": int(card["id"]), "created": True}
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     db.init_db(args.db)
     print(f"initialized database: {args.db}")
-    if args.admin_handle:
-        conn = db.connect(args.db)
-        try:
+    admin_row = None
+    new_admin = None
+    conn = db.connect(args.db)
+    try:
+        if args.admin_handle:
             existing = service._get_actor_by_handle(conn, args.admin_handle.lower())
             if existing is not None:
+                admin_row = existing
                 print(f"admin actor '{existing['handle']}' already exists (token unchanged; use `actor rotate` to replace)")
             else:
-                actor = service.create_actor(conn, args.admin_handle, "human", args.admin_name)
-                _print_token(actor, args.admin_token_file)
-        finally:
-            conn.close()
+                new_admin = service.create_actor(conn, args.admin_handle, "human", args.admin_name)
+                admin_row = service._get_actor_by_handle(conn, args.admin_handle.lower())
+                _print_token(new_admin, args.admin_token_file)
+        if args.demo:
+            if admin_row is None:
+                print("error: --demo needs an admin actor (do not pass --admin-handle '')", file=sys.stderr)
+                return 1
+            demo = _ensure_demo_content(conn, admin_row)
+            print(
+                f"demo board ready: board id {demo['board_id']}, card #{demo['card_id']} "
+                f"({'created' if demo['created'] else 'already exists'})"
+            )
+    finally:
+        conn.close()
     return 0
 
 
@@ -102,8 +164,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
         print(f"initialized database: {args.db}")
         print(
             "seed imported: board={board_slug} (id={board_id}) tasks={tasks} "
-            "created_main={created_main} skipped_main={skipped_main} "
-            "created_verify={created_verify} skipped_verify={skipped_verify}".format(**summary)
+            "created={created_main} skipped={skipped_main}".format(**summary)
         )
         if new_admin is not None:
             _print_token(new_admin, args.admin_token_file)
@@ -141,6 +202,19 @@ def cmd_actor_rotate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_actor_disable(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    try:
+        actor = service.disable_actor_token(conn, args.handle)
+        print(f"disabled token for actor {actor['handle']} (id={actor['id']}); existing token can no longer authenticate")
+    except ApiError as exc:
+        print(f"error: {exc.message}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    return 0
+
+
 def cmd_actor_list(args: argparse.Namespace) -> int:
     conn = _connect(args.db)
     try:
@@ -166,8 +240,7 @@ def cmd_seed_import(args: argparse.Namespace) -> int:
         summary = seed_mod.import_seed(conn, actor, seed)
         print(
             "seed imported: board={board_slug} (id={board_id}) tasks={tasks} "
-            "created_main={created_main} skipped_main={skipped_main} "
-            "created_verify={created_verify} skipped_verify={skipped_verify}".format(**summary)
+            "created={created_main} skipped={skipped_main}".format(**summary)
         )
     except (ApiError, ValueError, OSError) as exc:
         msg = exc.message if isinstance(exc, ApiError) else str(exc)
@@ -179,9 +252,26 @@ def cmd_seed_import(args: argparse.Namespace) -> int:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    _connect(args.db).close()
+    conn = _connect(args.db)
+    try:
+        db.migrate(conn)
+    finally:
+        conn.close()
     storage = args.storage or os.path.join(os.path.dirname(os.path.abspath(args.db)), "storage")
-    server_mod.run_server(args.host, args.port, args.db, storage, quiet=args.quiet)
+    auth = args.auth or os.environ.get("SWARMBOARD_AUTH", "none")
+    if auth not in ("none", "token"):
+        print("error: --auth must be 'none' or 'token'", file=sys.stderr)
+        return 2
+    server_mod.run_server(
+        args.host,
+        args.port,
+        args.db,
+        storage,
+        quiet=args.quiet,
+        auth_mode=auth,
+        default_actor=args.default_actor,
+        cors_origin=args.cors_origin,
+    )
     return 0
 
 
@@ -190,113 +280,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _make_client(args: argparse.Namespace) -> SwarmboardClient:
-    return SwarmboardClient(url=args.url, token=args.token, token_file=args.token_file)
+    return SwarmboardClient(url=args.url, token=args.token, token_file=args.token_file, actor=getattr(args, "actor", None))
 
 
 def _emit_json(data: Any) -> None:
     print(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True))
-
-
-def _fmt_time(ts: Any) -> str:
-    if not ts:
-        return "—"
-    try:
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
-    except (TypeError, ValueError):
-        return str(ts)
-
-
-def _fmt_card_line(c: dict[str, Any]) -> str:
-    owner = c.get("owner")
-    owner_txt = f" owner={owner['handle']}" if owner else ""
-    blocked = " BLOCKED" if c.get("is_blocked") else ""
-    labels = ",".join(l for l in (c.get("labels") or []) if not l.startswith("seed:"))
-    label_txt = f" labels=[{labels}]" if labels else ""
-    return f"#{c['id']} [{c['status']}] P{c.get('priority', 0)}{blocked} {c['title']}{owner_txt}{label_txt}"
-
-
-def _fmt_card_brief(card: dict[str, Any]) -> str:
-    blockers_txt = ""
-    if card.get("blockers"):
-        parts = [f"#{b['id']} {b['status']}" for b in card["blockers"]]
-        blockers_txt = " (blockers: " + ", ".join(parts) + ")"
-    lines = [
-        f"# Card #{card['id']}: {card['title']}",
-        "",
-        f"- **Board:** {card['board']['name']} (id {card['board']['id']})",
-        f"- **Status:** {card['status']}",
-        f"- **Priority:** {card.get('priority', 0)}",
-        f"- **Labels:** {', '.join(card.get('labels') or []) or '—'}",
-        f"- **Owner:** {card['owner']['handle'] if card.get('owner') else '—'}"
-        + (f" (lease until {_fmt_time(card.get('lease_expires_at'))})" if card.get("lease_expires_at") else ""),
-        f"- **Outcome:** {card.get('outcome') or '—'}",
-        f"- **Blocked:** {'yes' if card.get('is_blocked') else 'no'}{blockers_txt}",
-    ]
-    if card.get("parent_card"):
-        p = card["parent_card"]
-        lines.append(f"- **Parent:** #{p['id']} {p['title']} [{p['status']}]")
-    if card.get("children"):
-        lines.append("- **Children:** " + ", ".join(f"#{c['id']} {c['title']} [{c['status']}]" for c in card["children"]))
-    links = card.get("links") or {}
-    out_links = links.get("outgoing") or []
-    in_links = links.get("incoming") or []
-    if out_links or in_links:
-        lines.append("- **Links:**")
-        for l in out_links:
-            lines.append(f"  - {l['kind']} -> #{l['card_id']} {l['title']} [{l['status']}]")
-        for l in in_links:
-            lines.append(f"  - #{l['card_id']} {l['title']} [{l['status']}] {l['kind']} -> this")
-    lines.extend(["", "## Description", "", card.get("description") or "(no description)"])
-    if card.get("result_summary"):
-        lines.extend(["", "## Result summary", "", card["result_summary"]])
-    comments = card.get("comments") or []
-    lines.extend(["", f"## Comments ({len(comments)})", ""])
-    if comments:
-        for cm in comments:
-            author = (cm.get("author") or {}).get("handle") or "unknown"
-            reply = f" (reply to #{cm['reply_to']})" if cm.get("reply_to") else ""
-            lines.append(f"- **{author}** {_fmt_time(cm.get('created_at'))}{reply}: {cm.get('body', '')}")
-    else:
-        lines.append("(none)")
-    attempts = card.get("attempts") or []
-    lines.extend(["", f"## Attempts ({len(attempts)})", ""])
-    if attempts:
-        for a in attempts:
-            dur = f"{int(a['ended_at'] - a['started_at'])}s" if a.get("ended_at") else "running"
-            lines.append(
-                f"- #{a['id']} [{a['status']}] {a.get('runner') or 'runner'}"
-                + (f" / {a['model']}" if a.get("model") else "")
-                + f" · {dur} · {a.get('prompt_tokens', 0)}+{a.get('completion_tokens', 0)} tok"
-                + (f" · ${a['cost_usd']:.4f}" if a.get("cost_usd") else "")
-            )
-            if a.get("summary"):
-                lines.append(f"  - summary: {a['summary']}")
-    else:
-        lines.append("(none)")
-    artifacts = card.get("artifacts") or []
-    lines.extend(["", f"## Artifacts ({len(artifacts)})", ""])
-    if artifacts:
-        for ar in artifacts:
-            lines.append(
-                f"- #{ar['id']} {ar['filename']} [{ar.get('kind')}] {ar.get('size_bytes')} bytes sha256={ar.get('sha256')} attempt={ar.get('attempt_id')}"
-            )
-    else:
-        lines.append("(none)")
-    return "\n".join(lines)
-
-
-WORKER_PROTOCOL = """
-## Worker protocol
-1. Claim this card before starting an attempt: `swarmboard client claim {id}` (or use `claim-next`).
-2. Start an attempt: `swarmboard client attempt start {id} --runner <name> --model <model>`.
-3. Log progress: `comment`, `attempt event` (use type `model_call` with prompt_tokens/completion_tokens/cost_usd,
-   and `tool_call` with tool/args), and upload artifacts/transcript with `attempt artifact` / `attempt transcript`.
-4. Finish: `swarmboard client attempt finish <attempt_id> --status succeeded --summary "..."`.
-   `succeeded` moves the card to Review; use `--outcome done` only when acceptance criteria are met.
-   Use `--outcome blocked` if blocked; leave a comment explaining the blocker.
-5. Independent verification is a separate child card. Never verify your own work; a reviewer comments
-   `VERIFIED` or `DISPUTED` with evidence and finishes accordingly.
-"""
 
 
 def _client_whoami(args: argparse.Namespace) -> int:
@@ -327,7 +315,7 @@ def _client_ready(args: argparse.Namespace) -> int:
         print("no ready cards available")
     else:
         for card in cards:
-            print(_fmt_card_line(card))
+            print(fmt_card_line(card))
     return 0
 
 
@@ -336,7 +324,7 @@ def _client_show(args: argparse.Namespace) -> int:
     if args.json_output:
         _emit_json(card)
     else:
-        print(_fmt_card_brief(card))
+        print(fmt_card_brief(card))
     return 0
 
 
@@ -346,11 +334,11 @@ def _client_brief(args: argparse.Namespace) -> int:
     if args.json_output:
         _emit_json(card)
     else:
-        print(_fmt_card_brief(card))
+        print(fmt_card_brief(card))
         print(WORKER_PROTOCOL.format(id=card["id"]))
         stored = c.get_claim(card["id"])
         if stored:
-            print(f"Stored claim token for this card: yes (lease until {_fmt_time(stored.get('lease_expires_at'))})")
+            print(f"Stored claim token for this card: yes (lease until {fmt_time(stored.get('lease_expires_at'))})")
         else:
             print("Stored claim token for this card: no — run `swarmboard client claim {0}` first.".format(card["id"]))
     return 0
@@ -363,7 +351,7 @@ def _client_claim(args: argparse.Namespace) -> int:
         _emit_json(result)
     else:
         print(
-            f"Claimed card #{args.card_id} until {_fmt_time(result['lease_expires_at'])} "
+            f"Claimed card #{args.card_id} until {fmt_time(result['lease_expires_at'])} "
             f"(version {result['version']}); claim token stored in {c.claims_file}"
         )
     return 0
@@ -383,11 +371,11 @@ def _client_claim_next(args: argparse.Namespace) -> int:
         _emit_json({"claim": result["claim"], "card": card})
     else:
         print(
-            f"Claimed card #{card['id']} until {_fmt_time(result['claim']['lease_expires_at'])} "
+            f"Claimed card #{card['id']} until {fmt_time(result['claim']['lease_expires_at'])} "
             f"(version {result['claim']['version']}); claim token stored in {c.claims_file}"
         )
         print()
-        print(_fmt_card_brief(card))
+        print(fmt_card_brief(card))
         print(WORKER_PROTOCOL.format(id=card["id"]))
     return 0
 
@@ -397,7 +385,7 @@ def _client_heartbeat(args: argparse.Namespace) -> int:
     if args.json_output:
         _emit_json(result)
     else:
-        print(f"Lease for card #{args.card_id} extended until {_fmt_time(result['lease_expires_at'])}")
+        print(f"Lease for card #{args.card_id} extended until {fmt_time(result['lease_expires_at'])}")
     return 0
 
 
@@ -435,6 +423,22 @@ def _client_link(args: argparse.Namespace) -> int:
     return 0
 
 
+def _client_verify(args: argparse.Namespace) -> int:
+    evidence = args.evidence
+    if evidence is None:
+        evidence = sys.stdin.read()
+    evidence = (evidence or "").strip()
+    if not evidence:
+        print("error: verification evidence is required (pass --evidence or pipe stdin)", file=sys.stderr)
+        return 2
+    card = _make_client(args).verify(args.card_id, args.result, evidence)
+    if args.json_output:
+        _emit_json(card)
+    else:
+        print(f"Card #{card['id']} verification: {args.result}; status is now {card['status']}")
+    return 0
+
+
 def _client_search(args: argparse.Namespace) -> int:
     hits = _make_client(args).search(args.query, kind=args.kind, board_id=args.board, limit=args.limit)
     if args.json_output:
@@ -458,7 +462,9 @@ def _client_stats(args: argparse.Namespace) -> int:
 
 
 def _client_attempt_start(args: argparse.Namespace) -> int:
-    result = _make_client(args).start_attempt(args.card_id, runner=args.runner, model=args.model)
+    result = _make_client(args).start_attempt(
+        args.card_id, runner=args.runner, model=args.model, session_id=args.session_id
+    )
     if args.json_output:
         _emit_json(result)
     else:
@@ -531,10 +537,9 @@ def _client_attempt_finish(args: argparse.Namespace) -> int:
         args.attempt_id,
         args.status,
         summary=summary,
-        outcome=args.outcome,
-        card_status=args.card_status,
         result_summary=args.result_summary,
         release=not args.keep_lease,
+        session_id=args.session_id,
     )
     if not args.keep_lease:
         c.clear_claim(result["card"]["id"])
@@ -542,11 +547,7 @@ def _client_attempt_finish(args: argparse.Namespace) -> int:
         _emit_json(result)
     else:
         card = result["card"]
-        print(
-            f"Finished attempt #{args.attempt_id} ({result['attempt']['status']}); "
-            f"card #{card['id']} is now {card['status']}"
-            + (f" (outcome={card['outcome']})" if card.get("outcome") else "")
-        )
+        print(f"Finished attempt #{args.attempt_id} ({result['attempt']['status']}); card #{card['id']} is now {card['status']}")
     return 0
 
 
@@ -563,6 +564,140 @@ def _run_client(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# worker / demo / backup commands
+
+
+def cmd_worker(args: argparse.Namespace) -> int:
+    client = SwarmboardClient(
+        url=args.url, token=args.token, token_file=args.token_file, actor=args.actor
+    )
+    if args.loop:
+        try:
+            while True:
+                result = worker_mod.run_worker_once(
+                    client,
+                    exec_cmd=args.exec,
+                    workspace_root=args.workspace,
+                    timeout=args.timeout,
+                    runner=args.runner,
+                    model=args.model,
+                )
+                if result is None:
+                    time.sleep(args.poll)
+                    continue
+                _print_worker_result(result, args)
+        except KeyboardInterrupt:
+            return 0
+    result = worker_mod.run_worker_once(
+        client,
+        exec_cmd=args.exec,
+        workspace_root=args.workspace,
+        timeout=args.timeout,
+        runner=args.runner,
+        model=args.model,
+    )
+    if result is None:
+        if args.json_output:
+            _emit_json(None)
+        else:
+            print("no ready cards available")
+        return 0
+    _print_worker_result(result, args)
+    return 0
+
+
+def _print_worker_result(result: dict[str, Any], args: argparse.Namespace) -> None:
+    if getattr(args, "json_output", False):
+        _emit_json({"card": result["card"], "attempt": result["attempt"], "workspace": result["workspace"], "exit_code": result["exit_code"]})
+    else:
+        card = result["card"]
+        attempt = result["attempt"]
+        print(
+            f"Worker finished card #{card['id']} attempt #{attempt['id']}: card is now {card['status']} "
+            f"(workspace: {result['workspace']})"
+        )
+        print("Next: a different actor should verify it: "
+              f"`python -m swarmboard client verify {card['id']} --result verified --evidence \"...\"`")
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    base_dir = os.path.abspath(args.dir) if args.dir else tempfile.mkdtemp(prefix="swarmboard-demo-")
+    os.makedirs(base_dir, exist_ok=True)
+    db_path = os.path.join(base_dir, "swarmboard.db")
+    storage_dir = os.path.join(base_dir, "storage")
+    claims_file = os.path.join(base_dir, "claims.json")
+    db.init_db(db_path)
+    conn = db.connect(db_path)
+    try:
+        operator = service._get_actor_by_handle(conn, "operator") or service.create_actor(conn, "operator", "human", "Operator")
+        operator_row = service._get_actor_by_handle(conn, "operator")
+        assert operator_row is not None
+        if service._get_actor_by_handle(conn, "demo-worker") is None:
+            service.create_actor(conn, "demo-worker", "agent", "Demo Worker")
+        if service._get_actor_by_handle(conn, "demo-reviewer") is None:
+            service.create_actor(conn, "demo-reviewer", "agent", "Demo Reviewer")
+        demo = _ensure_demo_content(conn, operator_row)
+        card_id = demo["card_id"]
+    finally:
+        conn.close()
+    srv = server_mod.create_server("127.0.0.1", 0, db_path, storage_dir, quiet=True, auth_mode="none", default_actor="operator")
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}"
+    try:
+        worker_client = SwarmboardClient(url=url, actor="demo-worker", claims_file=claims_file)
+        result = worker_mod.run_worker_once(
+            worker_client, exec_cmd=args.exec, workspace_root=os.path.join(base_dir, "workspaces"), timeout=args.timeout
+        )
+        if result is None:
+            print("error: demo card was not claimable", file=sys.stderr)
+            return 1
+        card_after_work = result["card"]
+        reviewer_client = SwarmboardClient(url=url, actor="demo-reviewer", claims_file=claims_file)
+        verified = reviewer_client.verify(
+            card_id, "verified", f"Demo verification by demo-reviewer: inspected {card_after_work['title']} artifacts/transcript."
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    print("swarmboard demo complete")
+    print(f"  directory:   {base_dir}")
+    print(f"  board/card:  board #{demo['board_id']} / card #{card_id}")
+    print(f"  worker:      demo-worker attempt #{result['attempt']['id']} -> status {card_after_work['status']}")
+    print(f"  verification: demo-reviewer verified -> status {verified['status']}")
+    print(f"  artifacts:   {len(result.get('artifacts') or [])} uploaded; transcript uploaded")
+    print()
+    print("Try it live:")
+    print(f"  python -m swarmboard serve --db {db_path} --port 8765 --auth none")
+    print("  open http://127.0.0.1:8765 (no token needed in none-auth mode; actor defaults to operator)")
+    if not args.keep and not args.dir:
+        shutil.rmtree(base_dir, ignore_errors=True)
+        print("  (temporary demo directory cleaned up; pass --keep or --dir to keep it)")
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    storage = args.storage or os.path.join(os.path.dirname(os.path.abspath(args.db)), "storage")
+    result = backup_mod.backup(args.db, storage, args.backup_dir, keep=args.keep)
+    manifest = result["manifest"]
+    print(f"backup written: {result['backup']}")
+    print(f"  db: {manifest['database']['size_bytes']} bytes sha256={manifest['database']['sha256']}")
+    print(f"  storage included: {manifest['storage']['included']} ({manifest['storage']['size_bytes']} bytes)")
+    for path in result["pruned"]:
+        print(f"  pruned old backup: {path}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    storage = args.storage or os.path.join(os.path.dirname(os.path.abspath(args.db)), "storage")
+    result = backup_mod.restore(args.backup, args.db, storage, force=args.force)
+    print(f"restored database: {result['database']} (integrity: {result['integrity_check']})")
+    print(f"restored storage: {result['storage']}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # parser
 
 
@@ -575,14 +710,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # -- admin ------------------------------------------------------------
-    p_init = sub.add_parser("init", help="initialize the SQLite database (and optionally an admin human actor)")
+    p_init = sub.add_parser("init", help="initialize the SQLite database (optionally admin actor + demo board/card)")
     p_init.add_argument("--db", required=True, help="path to sqlite database file")
     p_init.add_argument("--admin-handle", default="operator", help="human admin actor handle (default: operator; use '' to skip)")
     p_init.add_argument("--admin-name", default="Operator", help="display name for the admin actor")
     p_init.add_argument("--admin-token-file", default=None, help="write the admin token to this file (mode 0600) instead of printing it")
+    p_init.add_argument("--demo", action="store_true", help="create a demo board with one Ready card (fresh-install default)")
     p_init.set_defaults(func=cmd_init)
 
-    p_boot = sub.add_parser("bootstrap", help="init database + create admin + import seed task queue")
+    p_boot = sub.add_parser("bootstrap", help="init database + create admin + import a seed task queue")
     p_boot.add_argument("--db", required=True)
     p_boot.add_argument("--seed", default=os.path.join("seeds", "seed_tasks.json"))
     p_boot.add_argument("--admin-handle", default="operator")
@@ -604,13 +740,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_ar.add_argument("--handle", required=True)
     p_ar.add_argument("--token-file", default=None, help="write new token to this file (mode 0600) instead of printing it")
     p_ar.set_defaults(func=cmd_actor_rotate)
+    p_ad = actor_sub.add_parser("disable", help="disable an actor's token (keeps actor row for audit)")
+    p_ad.add_argument("--db", required=True)
+    p_ad.add_argument("--handle", required=True)
+    p_ad.set_defaults(func=cmd_actor_disable)
     p_al = actor_sub.add_parser("list", help="list actors (without tokens)")
     p_al.add_argument("--db", required=True)
     p_al.set_defaults(func=cmd_actor_list)
 
     p_seed = sub.add_parser("seed", help="seed task queue operations")
     seed_sub = p_seed.add_subparsers(dest="seed_command", required=True)
-    p_si = seed_sub.add_parser("import", help="import the seed task queue as cards + verification children")
+    p_si = seed_sub.add_parser("import", help="import the seed task queue as cards")
     p_si.add_argument("--db", required=True)
     p_si.add_argument("--file", default=os.path.join("seeds", "seed_tasks.json"))
     p_si.add_argument("--actor", default="operator", help="actor handle recorded as creator")
@@ -618,20 +758,55 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_serve = sub.add_parser("serve", help="run the HTTP API + UI server")
     p_serve.add_argument("--db", required=True)
-    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1; use 0.0.0.0 for LAN with --auth token)")
     p_serve.add_argument("--port", type=int, default=8765)
     p_serve.add_argument("--storage", default=None, help="artifact storage directory (default: <db_dir>/storage)")
+    p_serve.add_argument("--auth", choices=["none", "token"], default=None, help="auth mode (default: $SWARMBOARD_AUTH or none)")
+    p_serve.add_argument("--default-actor", default="operator", help="actor handle used in --auth none mode when no X-Swarmboard-Actor header is sent")
+    p_serve.add_argument("--cors-origin", default=None, help="optional single allowed CORS origin (default: disabled/same-origin)")
     p_serve.add_argument("--quiet", action="store_true", help="suppress per-request logging")
     p_serve.set_defaults(func=cmd_serve)
 
-    # -- client -----------------------------------------------------------
+    p_backup = sub.add_parser("backup", help="backup SQLite DB + artifact storage into a timestamped directory")
+    p_backup.add_argument("--db", default="/var/lib/swarmboard/swarmboard.db")
+    p_backup.add_argument("--storage", default=None)
+    p_backup.add_argument("--backup-dir", default="/var/backups/swarmboard")
+    p_backup.add_argument("--keep", type=int, default=14)
+    p_backup.set_defaults(func=cmd_backup)
+
+    p_restore = sub.add_parser("restore", help="restore a backup directory (DB + artifacts)")
+    p_restore.add_argument("--backup", required=True, help="backup directory (e.g. /var/backups/swarmboard/swarmboard-YYYYmmdd-HHMMSS)")
+    p_restore.add_argument("--db", default="/var/lib/swarmboard/swarmboard.db")
+    p_restore.add_argument("--storage", default=None)
+    p_restore.add_argument("--force", action="store_true", help="overwrite existing DB/storage")
+    p_restore.set_defaults(func=cmd_restore)
+
+    # -- client/worker/demo ----------------------------------------------
     client_common = argparse.ArgumentParser(add_help=False)
     client_common.add_argument("--url", default=None, help="server URL (default: $SWARMBOARD_URL or http://127.0.0.1:8765)")
     client_common.add_argument("--token", default=None, help="bearer token (default: $SWARMBOARD_TOKEN or token file)")
     client_common.add_argument("--token-file", default=None, help="token file (default: $SWARMBOARD_TOKEN_FILE or ~/.config/swarmboard/token)")
+    client_common.add_argument("--actor", default=None, help="actor handle for --auth none mode (default: $SWARMBOARD_ACTOR or operator)")
     client_common.add_argument("--json", action="store_true", dest="json_output", help="print raw JSON")
 
-    p_client = sub.add_parser("client", help="minimal API client for agents/runners/humans (uses SWARMBOARD_URL + token env/file)")
+    p_worker = sub.add_parser("worker", parents=[client_common], help="claim a ready card and run an adapter command (use --exec mock for a demo worker)")
+    p_worker.add_argument("--exec", default="mock", help="adapter command run in the workspace (default: mock built-in worker)")
+    p_worker.add_argument("--workspace", default=None, help="workspace root (default: ./swarmboard-workspaces)")
+    p_worker.add_argument("--timeout", type=float, default=600.0, help="adapter timeout seconds")
+    p_worker.add_argument("--runner", default=None)
+    p_worker.add_argument("--model", default=None)
+    p_worker.add_argument("--loop", action="store_true", help="keep polling for ready cards")
+    p_worker.add_argument("--poll", type=float, default=5.0, help="poll interval seconds with --loop")
+    p_worker.set_defaults(func=cmd_worker)
+
+    p_demo = sub.add_parser("demo", help="run a self-contained demo: temp DB + server + mock worker + independent verification")
+    p_demo.add_argument("--dir", default=None, help="demo directory (default: temp dir)")
+    p_demo.add_argument("--keep", action="store_true", help="keep temporary demo directory")
+    p_demo.add_argument("--exec", default="mock")
+    p_demo.add_argument("--timeout", type=float, default=120.0)
+    p_demo.set_defaults(func=cmd_demo)
+
+    p_client = sub.add_parser("client", help="API client for agents/runners/humans (uses SWARMBOARD_URL + actor or token env/file)")
     client_sub = p_client.add_subparsers(dest="client_command", required=True)
 
     def add_client(name: str, help_text: str, handler):
@@ -639,9 +814,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.set_defaults(client_handler=handler)
         return sp
 
-    add_client("whoami", "show the actor for the current token", _client_whoami)
-
-    sp = add_client("boards", "list boards", _client_boards)
+    add_client("whoami", "show the actor for the current credentials", _client_whoami)
+    add_client("boards", "list boards", _client_boards)
 
     sp = add_client("ready", "list ready cards", _client_ready)
     sp.add_argument("--board", type=int, default=None)
@@ -680,6 +854,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("to_card_id", type=int)
     sp.add_argument("kind", choices=list(service.LINK_KINDS))
 
+    sp = add_client("verify", "verify a Review card (VERIFIED -> Done, DISPUTED -> Ready); must be a different actor", _client_verify)
+    sp.add_argument("card_id", type=int)
+    sp.add_argument("--result", required=True, choices=["verified", "disputed"])
+    sp.add_argument("--evidence", default=None, help="evidence text (or pipe stdin)")
+
     sp = add_client("search", "search cards/comments/attempts/artifacts", _client_search)
     sp.add_argument("query")
     sp.add_argument("--kind", default=None)
@@ -695,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("card_id", type=int)
     sp.add_argument("--runner", default=None)
     sp.add_argument("--model", default=None)
+    sp.add_argument("--session-id", default=None, help="external harness session id")
     sp.set_defaults(client_handler=_client_attempt_start)
 
     sp = attempt_sub.add_parser("event", parents=[client_common], help="append a structured event to an attempt")
@@ -717,14 +897,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--filename", default=None)
     sp.set_defaults(client_handler=_client_attempt_transcript)
 
-    sp = attempt_sub.add_parser("finish", parents=[client_common], help="finish an attempt and update the card")
+    sp = attempt_sub.add_parser("finish", parents=[client_common], help="finish an attempt (succeeded -> Review; never Done)")
     sp.add_argument("attempt_id", type=int)
     sp.add_argument("--status", required=True, choices=list(service.FINAL_ATTEMPT_STATUSES))
     sp.add_argument("--summary", default=None)
     sp.add_argument("--summary-file", default=None)
-    sp.add_argument("--outcome", choices=["done", "blocked", "cancelled"], default=None)
-    sp.add_argument("--card-status", default=None)
     sp.add_argument("--result-summary", default=None)
+    sp.add_argument("--session-id", default=None)
     sp.add_argument("--keep-lease", action="store_true", help="do not release the card lease on finish")
     sp.set_defaults(client_handler=_client_attempt_finish)
 
@@ -736,7 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args) or 0)
+    try:
+        return int(args.func(args) or 0)
+    except (ClientError, ApiError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

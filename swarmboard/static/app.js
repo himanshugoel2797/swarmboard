@@ -7,6 +7,7 @@
 
   const state = {
     token: localStorage.getItem('swarmboard_token') || '',
+    actorHandle: localStorage.getItem('swarmboard_actor') || '',
     actor: null,
     boards: [],
     stats: null,
@@ -49,6 +50,7 @@
     opts = opts || {};
     const headers = Object.assign({}, opts.headers || {});
     if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
+    if (state.actorHandle) headers['X-Swarmboard-Actor'] = state.actorHandle;
     let body = opts.body;
     if (opts.json !== undefined) {
       headers['Content-Type'] = 'application/json';
@@ -90,20 +92,24 @@
 
   function openTokenModal() {
     openModal(
-      '<h2>Bearer token</h2>' +
-      '<p class="small muted">Paste an actor token created with <span class="mono">python -m swarmboard actor create ...</span>. It is stored in this browser\'s localStorage.</p>' +
+      '<h2>Actor / token</h2>' +
+      '<p class="small muted">Local <span class="mono">--auth none</span> servers need no token (actor defaults to operator, or enter an actor handle for attribution). ' +
+      '<span class="mono">--auth token</span> servers need a bearer token created with <span class="mono">python -m swarmboard actor create ...</span>. Stored in this browser\'s localStorage.</p>' +
       '<form id="token-form">' +
-      '<div class="field"><label>Token</label><input id="token-input" type="password" autocomplete="off" value="' + esc(state.token) + '"></div>' +
+      '<div class="field"><label>Actor handle (no-auth mode; optional)</label><input id="actor-input" autocomplete="off" value="' + esc(state.actorHandle) + '" placeholder="operator"></div>' +
+      '<div class="field"><label>Bearer token (token-auth mode; leave blank for local no-auth)</label><input id="token-input" type="password" autocomplete="off" value="' + esc(state.token) + '"></div>' +
       '<div class="modal-actions"><button type="button" id="token-cancel">Cancel</button><button class="primary" type="submit">Save</button></div>' +
       '</form>'
     );
     $('#token-cancel').onclick = closeModal;
     $('#token-form').onsubmit = async (e) => {
       e.preventDefault();
+      state.actorHandle = $('#actor-input').value.trim();
+      localStorage.setItem('swarmboard_actor', state.actorHandle);
       const val = $('#token-input').value.trim();
-      if (!val) return;
       state.token = val;
-      localStorage.setItem('swarmboard_token', val);
+      if (val) localStorage.setItem('swarmboard_token', val);
+      else localStorage.removeItem('swarmboard_token');
       closeModal();
       await boot();
     };
@@ -208,7 +214,8 @@
     if (c.is_blocked) badges.push('<span class="badge blocked">blocked</span>');
     if (c.owner) badges.push('<span class="badge owner">' + esc(c.owner.handle) + (c.lease_active ? '' : ' (expired)') + '</span>');
     if (c.child_count) badges.push('<span class="badge">' + c.child_count + ' child' + (c.child_count === 1 ? '' : 'ren') + '</span>');
-    if (c.outcome) badges.push('<span class="badge">' + esc(c.outcome) + '</span>');
+    const vr = c.verification && c.verification.result;
+    if (vr) badges.push('<span class="badge ' + (vr === 'verified' ? 'verified' : 'blocked') + '">' + esc(vr) + '</span>');
     return '<div class="card" draggable="true" data-card-id="' + c.id + '">' +
       '<div class="card-title">' + esc(c.title) + '</div>' +
       (labels.length ? '<div class="card-meta">' + labels.map((l) => '<span class="badge">' + esc(l) + '</span>').join('') + '</div>' : '') +
@@ -400,14 +407,23 @@
               '<label class="small muted" for="status-select">Status</label>' +
               '<select id="status-select">' + card.board.columns.map((col) => '<option' + (col === card.status ? ' selected' : '') + '>' + esc(col) + '</option>').join('') + '</select>' +
               '<span class="badge priority">P' + card.priority + '</span>' +
-              (card.outcome ? '<span class="badge">' + esc(card.outcome) + '</span>' : '') +
               (card.is_blocked ? '<span class="badge blocked">blocked</span>' : '') +
               (card.is_ready ? '<span class="badge verified">ready</span>' : '') +
               (card.labels || []).filter((l) => l.indexOf('seed:') !== 0).map((l) => '<span class="badge">' + esc(l) + '</span>').join('') +
             '</div>' +
             '<div class="pre" style="margin-top:10px">' + esc(card.description || '(no description)') + '</div>' +
             (card.result_summary ? '<h3>Result summary</h3><div class="pre">' + esc(card.result_summary) + '</div>' : '') +
+            (card.verification && card.verification.result
+              ? '<h3>Verification</h3><div class="pre">' + esc(card.verification.result) + ' by ' + esc((card.verification.by || {}).handle || '?') + ' at ' + esc(fmtTime(card.verification.at)) + (card.verification.note ? '\n' + esc(card.verification.note) : '') + '</div>'
+              : '') +
           '</div>' +
+          (card.status === 'Review'
+            ? '<div class="panel" id="verify-panel"><h2>Independent verification</h2>' +
+              '<p class="small muted">A different actor (not the creator or any attempt author) must verify. Evidence is recorded on the card; verified -&gt; Done, disputed -&gt; Ready.</p>' +
+              '<textarea id="verify-evidence" rows="3" placeholder="Evidence: commands run, artifacts/checksums inspected, test output..."></textarea>' +
+              '<div class="modal-actions" style="justify-content:flex-start"><button class="primary" id="verify-yes">VERIFIED (Done)</button><button id="verify-no" class="danger">DISPUTED (Ready)</button></div>' +
+              '</div>'
+            : '') +
           '<div class="panel">' +
             '<h2>Comments (' + card.comments.length + ')</h2>' +
             '<div id="comments">' + commentsHtml(card.comments) + '</div>' +
@@ -475,6 +491,22 @@
         await renderCard(card.id);
       } catch (err) { toast(err.message, true); }
     };
+    const vy = $('#verify-yes');
+    const vn = $('#verify-no');
+    if (vy && vn) {
+      const submitVerify = async (result) => {
+        const evidence = $('#verify-evidence').value.trim();
+        if (!evidence) { toast('Evidence is required for verification', true); return; }
+        try {
+          await api('/api/cards/' + card.id + '/verify', { method: 'POST', json: { result, evidence } });
+          toast(result === 'verified' ? 'Card verified -> Done' : 'Card disputed -> Ready');
+          await renderCard(card.id);
+          refreshStats();
+        } catch (err) { toast(err.message, true); }
+      };
+      vy.onclick = () => submitVerify('verified');
+      vn.onclick = () => submitVerify('disputed');
+    }
   }
 
   async function claimCard(cardId) {
@@ -513,9 +545,10 @@
 
   async function downloadArtifact(artifactId, filename) {
     try {
-      const res = await fetch('/api/artifacts/' + artifactId + '/download', {
-        headers: state.token ? { Authorization: 'Bearer ' + state.token } : {},
-      });
+      const dlHeaders = {};
+      if (state.token) dlHeaders.Authorization = 'Bearer ' + state.token;
+      if (state.actorHandle) dlHeaders['X-Swarmboard-Actor'] = state.actorHandle;
+      const res = await fetch('/api/artifacts/' + artifactId + '/download', { headers: dlHeaders });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -632,10 +665,10 @@
     $('#content').innerHTML =
       '<div class="panel" style="max-width:620px">' +
         '<h2>Welcome to swarmboard</h2>' +
-        '<p>This UI talks to the swarmboard API with a bearer token. Create one on the server host:</p>' +
+        '<p>Local <span class="mono">--auth none</span> servers work without a token (actor defaults to operator). ' +
+        '<span class="mono">--auth token</span> servers need a bearer token created on the server host:</p>' +
         '<pre class="mono pre">python -m swarmboard actor create --db data/swarmboard.db --handle my-name --kind human</pre>' +
-        '<p>Then paste it here.</p>' +
-        '<button class="primary" id="signed-out-token-btn">Set token</button>' +
+        '<button class="primary" id="signed-out-token-btn">Set actor / token</button>' +
       '</div>';
     const btn = $('#signed-out-token-btn');
     if (btn) btn.onclick = openTokenModal;
@@ -664,19 +697,11 @@
   }
 
   async function boot() {
-    if (!state.token) {
-      updateActorBadge();
-      renderSignedOut();
-      openTokenModal();
-      return;
-    }
     try {
       state.actor = await api('/api/me');
     } catch (err) {
       if (err.status === 401) {
-        state.token = '';
         state.actor = null;
-        localStorage.removeItem('swarmboard_token');
         updateActorBadge();
         renderSignedOut();
         openTokenModal();

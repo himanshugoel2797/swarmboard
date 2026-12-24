@@ -161,6 +161,39 @@ def rotate_actor_token(conn: sqlite3.Connection, handle: str) -> dict[str, Any]:
     return result
 
 
+def rotate_actor_token_api(conn: sqlite3.Connection, actor: sqlite3.Row, actor_id: int) -> dict[str, Any]:
+    if actor["kind"] != "human":
+        raise ApiError(403, "forbidden", "only human actors can rotate tokens via the API")
+    row = _get_actor_row(conn, int(actor_id))
+    if row is None:
+        raise ApiError(404, "actor_not_found", f"actor {actor_id} not found")
+    token = _new_token("sb_")
+    conn.execute("UPDATE actors SET token_hash=? WHERE id=?", (_hash_token(token), row["id"]))
+    result = _actor_public(row)
+    result["token"] = token
+    return result
+
+
+def disable_actor_api(conn: sqlite3.Connection, actor: sqlite3.Row, actor_id: int) -> dict[str, Any]:
+    if actor["kind"] != "human":
+        raise ApiError(403, "forbidden", "only human actors can disable actors via the API")
+    row = _get_actor_row(conn, int(actor_id))
+    if row is None:
+        raise ApiError(404, "actor_not_found", f"actor {actor_id} not found")
+    if row["id"] == actor["id"]:
+        raise ApiError(400, "invalid_actor", "cannot disable your own actor")
+    conn.execute("UPDATE actors SET token_hash=NULL WHERE id=?", (row["id"],))
+    return _actor_public(row)
+
+
+def disable_actor_token(conn: sqlite3.Connection, handle: str) -> dict[str, Any]:
+    row = _get_actor_by_handle(conn, (handle or "").strip().lower())
+    if row is None:
+        raise ApiError(404, "actor_not_found", f"actor '{handle}' not found")
+    conn.execute("UPDATE actors SET token_hash=NULL WHERE id=?", (row["id"],))
+    return _actor_public(row)
+
+
 def list_actors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute("SELECT * FROM actors ORDER BY id").fetchall()
     return [_actor_public(r) for r in rows]
@@ -188,15 +221,22 @@ def authenticate(conn: sqlite3.Connection, token: str | None) -> sqlite3.Row:
 
 def _validate_columns(columns: Any) -> list[str]:
     if not isinstance(columns, list) or not columns:
-        raise ApiError(400, "invalid_columns", "columns must be a non-empty list of strings")
+        raise ApiError(400, "invalid_columns", "columns must be a non-empty list of statuses")
     out: list[str] = []
     for col in columns:
-        if not isinstance(col, str) or not col.strip():
-            raise ApiError(400, "invalid_columns", "every column must be a non-empty string")
+        if not isinstance(col, str) or col not in db.STATUSES:
+            raise ApiError(400, "invalid_columns", f"column must be one of {db.STATUSES}", {"columns": db.STATUSES})
         if col in out:
             raise ApiError(400, "invalid_columns", f"duplicate column '{col}'")
         out.append(col)
     return out
+
+
+def _validate_status(status: Any, columns: list[str] | None = None) -> str:
+    status = str(status)
+    if status not in db.STATUSES:
+        raise ApiError(400, "invalid_status", f"status must be one of {db.STATUSES}", {"statuses": db.STATUSES})
+    return status
 
 
 def create_board(
@@ -299,11 +339,11 @@ def update_board(conn: sqlite3.Connection, actor: sqlite3.Row, board_id: int, fi
 def _blockers(conn: sqlite3.Connection, card_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """SELECT * FROM (
-             SELECT b.id AS id, b.title AS title, b.status AS status, b.outcome AS outcome, l.kind AS kind, 'outgoing' AS direction
+             SELECT b.id AS id, b.title AS title, b.status AS status, l.kind AS kind, 'outgoing' AS direction
              FROM card_links l JOIN cards b ON b.id = l.to_card_id
              WHERE l.from_card_id = ? AND l.kind IN ('needs','blocked_by')
              UNION ALL
-             SELECT b.id AS id, b.title AS title, b.status AS status, b.outcome AS outcome, l.kind AS kind, 'incoming' AS direction
+             SELECT b.id AS id, b.title AS title, b.status AS status, l.kind AS kind, 'incoming' AS direction
              FROM card_links l JOIN cards b ON b.id = l.from_card_id
              WHERE l.to_card_id = ? AND l.kind = 'blocks'
            ) ORDER BY id, kind""",
@@ -321,7 +361,6 @@ def _blockers(conn: sqlite3.Connection, card_id: int) -> list[dict[str, Any]]:
                 "id": r["id"],
                 "title": r["title"],
                 "status": r["status"],
-                "outcome": r["outcome"],
                 "kind": r["kind"],
                 "direction": r["direction"],
                 "done": r["status"] == "Done",
@@ -346,6 +385,8 @@ def _all_deps_done(conn: sqlite3.Connection, card_id: int) -> bool:
 def _card_public(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d.pop("claim_token_hash", None)
+    # `outcome` is legacy/ignored; status is the single lifecycle field.
+    d.pop("outcome", None)
     d["labels"] = db.json_load(d.get("labels"), [])
     owner = None
     if d.get("owner_id") is not None:
@@ -361,21 +402,55 @@ def _card_public(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     d["blockers"] = blockers
     d["is_blocked"] = any(not b["done"] for b in blockers)
     d["is_ready"] = d["status"] == "Ready" and not d["lease_active"] and not d["is_blocked"]
+    verifier = None
+    if d.get("verified_by") is not None:
+        vrow = _get_actor_row(conn, d["verified_by"])
+        if vrow is not None:
+            verifier = _actor_public(vrow)
+    d["verification"] = {
+        "result": d.get("verification_result"),
+        "by": verifier,
+        "at": d.get("verified_at"),
+        "note": d.get("verification_note"),
+    }
     return d
 
 
-def _require_write_access(actor: sqlite3.Row, card_row: sqlite3.Row) -> None:
+AGENT_STATUS_TRANSITIONS: dict[str, set[str]] = {
+    "Backlog": {"Ready", "Cancelled"},
+    "Ready": {"Backlog", "Cancelled"},
+    "In Progress": {"Ready", "Review", "Blocked", "Cancelled"},
+    "Review": {"Ready", "In Progress", "Cancelled"},
+    "Blocked": {"Ready", "Cancelled"},
+    "Done": set(),
+    "Cancelled": set(),
+}
+
+
+def _has_active_lease(card_row: sqlite3.Row) -> bool:
+    return bool(
+        card_row["owner_id"] is not None
+        and card_row["lease_expires_at"] is not None
+        and card_row["lease_expires_at"] > db.now()
+    )
+
+
+def _require_card_access(actor: sqlite3.Row, card_row: sqlite3.Row, action: str = "modify") -> None:
+    """Humans can always act; agents/runners need to be the creator or active lease holder."""
     if actor["kind"] == "human":
         return
-    owner_id = card_row["owner_id"]
-    lease = card_row["lease_expires_at"]
-    if owner_id is not None and owner_id != actor["id"] and lease and lease > db.now():
-        raise ApiError(
-            409,
-            "card_claimed",
-            "card is actively claimed by another actor",
-            {"owner_id": owner_id, "lease_expires_at": lease},
-        )
+    if _has_active_lease(card_row):
+        if card_row["owner_id"] != actor["id"]:
+            raise ApiError(
+                409,
+                "card_claimed",
+                "card is actively claimed by another actor",
+                {"owner_id": card_row["owner_id"], "lease_expires_at": card_row["lease_expires_at"]},
+            )
+        return
+    if card_row["created_by"] == actor["id"]:
+        return
+    raise ApiError(403, "forbidden", f"only the card creator, active lease holder, or a human can {action} this card")
 
 
 def _check_parent_cycle(conn: sqlite3.Connection, card_id: int | None, parent_card_id: int | None) -> None:
@@ -412,36 +487,30 @@ def create_card(
     sort_key: float | None = None,
     labels: list[str] | None = None,
     parent_card_id: int | None = None,
-    outcome: str | None = None,
     result_summary: str | None = None,
 ) -> dict[str, Any]:
-    board = _get_board_row(conn, board_id)
-    columns = db.json_load(board["columns"], db.DEFAULT_COLUMNS)
+    _get_board_row(conn, board_id)
     title = (title or "").strip()
     if not title:
         raise ApiError(400, "invalid_title", "card title is required")
-    status = status or "Backlog"
-    if status not in columns:
-        raise ApiError(400, "invalid_status", f"status '{status}' is not a column on this board", {"columns": columns})
+    status = _validate_status(status or "Backlog")
+    if actor["kind"] != "human" and status not in ("Backlog", "Ready"):
+        raise ApiError(403, "forbidden_status", "agents/runners may only create Backlog or Ready cards")
     if parent_card_id is not None:
         _check_parent_cycle(conn, None, int(parent_card_id))
     if labels is None:
         labels = []
     if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
         raise ApiError(400, "invalid_labels", "labels must be a list of non-empty strings")
-    if outcome is not None and outcome not in ("done", "blocked", "cancelled"):
-        raise ApiError(400, "invalid_outcome", "outcome must be done, blocked, cancelled, or null")
     if sort_key is None:
         row = conn.execute("SELECT COALESCE(MAX(sort_key), 0) AS m FROM cards WHERE board_id=?", (board_id,)).fetchone()
         sort_key = float(row["m"]) + 1.0
-    if status == "Done" and outcome is None:
-        outcome = "done"
     ts = db.now()
     cur = conn.execute(
         """INSERT INTO cards
            (board_id, parent_card_id, title, description, status, priority, sort_key, labels,
-            created_by, outcome, result_summary, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            created_by, result_summary, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             board_id,
             parent_card_id,
@@ -452,7 +521,6 @@ def create_card(
             float(sort_key),
             db.json_dump(labels),
             actor["id"],
-            outcome,
             result_summary,
             ts,
             ts,
@@ -467,10 +535,8 @@ def create_card(
 
 def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fields: dict[str, Any]) -> dict[str, Any]:
     row = _get_card_row(conn, card_id)
-    _require_write_access(actor, row)
-    board = _get_board_row(conn, row["board_id"])
-    columns = db.json_load(board["columns"], db.DEFAULT_COLUMNS)
-    allowed = {"title", "description", "status", "priority", "sort_key", "labels", "parent_card_id", "outcome", "result_summary"}
+    _require_card_access(actor, row, "edit")
+    allowed = {"title", "description", "status", "priority", "sort_key", "labels", "parent_card_id", "result_summary"}
     unknown = set(fields) - allowed
     if unknown:
         raise ApiError(400, "invalid_fields", f"unsupported fields: {sorted(unknown)}")
@@ -483,10 +549,7 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
     if "description" in fields:
         updates["description"] = str(fields["description"] or "")
     if "status" in fields:
-        status = str(fields["status"])
-        if status not in columns:
-            raise ApiError(400, "invalid_status", f"status '{status}' is not a column on this board", {"columns": columns})
-        updates["status"] = status
+        updates["status"] = _validate_status(fields["status"])
     if "priority" in fields:
         updates["priority"] = int(fields["priority"])
     if "sort_key" in fields:
@@ -502,21 +565,23 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
             parent = int(parent)
             _check_parent_cycle(conn, card_id, parent)
         updates["parent_card_id"] = parent
-    if "outcome" in fields:
-        outcome = fields["outcome"]
-        if outcome not in (None, "done", "blocked", "cancelled"):
-            raise ApiError(400, "invalid_outcome", "outcome must be done, blocked, cancelled, or null")
-        updates["outcome"] = outcome
     if "result_summary" in fields:
         updates["result_summary"] = fields["result_summary"]
 
     status_changed = "status" in updates and updates["status"] != row["status"]
     if status_changed:
         new_status = updates["status"]
-        if new_status == "Done" and "outcome" not in updates and row["outcome"] is None:
-            updates["outcome"] = "done"
-        if new_status != "Done" and "outcome" not in updates and row["outcome"] == "done":
-            updates["outcome"] = None
+        if actor["kind"] != "human":
+            if new_status == "Done":
+                raise ApiError(403, "verification_required", "Done requires a verify action by a different actor (or a human override)")
+            allowed_next = AGENT_STATUS_TRANSITIONS.get(row["status"], set())
+            if new_status not in allowed_next:
+                raise ApiError(
+                    409,
+                    "invalid_transition",
+                    f"cannot move card from {row['status']} to {new_status}",
+                    {"from": row["status"], "to": new_status, "allowed": sorted(allowed_next)},
+                )
 
     if not updates:
         return _card_public(conn, row)
@@ -528,12 +593,13 @@ def update_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, fiel
     if any(k in updates for k in ("title", "description", "result_summary")):
         _refresh_card_fts(conn, updated)
     if status_changed:
+        override = actor["kind"] == "human" and updated["status"] == "Done"
         _log_event(
             conn,
             card_id=card_id,
             actor_id=actor["id"],
             type_="state_change",
-            payload={"from": row["status"], "to": updated["status"]},
+            payload={"from": row["status"], "to": updated["status"], **({"override": True} if override else {})},
         )
         if updated["status"] == "Done":
             auto_promote_dependents(conn, actor["id"], card_id)
@@ -547,7 +613,7 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
     board_public = _board_public(board)
     parent = None
     if row["parent_card_id"] is not None:
-        prow = conn.execute("SELECT id, title, status, board_id, outcome FROM cards WHERE id=?", (row["parent_card_id"],)).fetchone()
+        prow = conn.execute("SELECT id, title, status, board_id FROM cards WHERE id=?", (row["parent_card_id"],)).fetchone()
         if prow is not None:
             parent = dict(prow)
     children = conn.execute(
@@ -665,7 +731,7 @@ def claim_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, lease
         raise ApiError(400, "invalid_lease", "lease_seconds must be between 10 and 604800 (7 days)")
     with db.transaction(conn):
         row = _get_card_row(conn, card_id)
-        if row["status"] in ("Done", "Cancelled") or row["outcome"] == "cancelled":
+        if row["status"] in ("Done", "Cancelled"):
             raise ApiError(409, "card_closed", f"card is {row['status'].lower()} and cannot be claimed")
         now = db.now()
         active_other = (
@@ -689,15 +755,12 @@ def claim_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, lease
         expires = now + lease_seconds
         version = int(row["claim_version"]) + 1
         new_status = row["status"]
-        new_outcome = row["outcome"]
         if new_status in ("Backlog", "Ready", "Blocked"):
             new_status = "In Progress"
-        if new_outcome == "blocked":
-            new_outcome = None
         conn.execute(
             """UPDATE cards SET owner_id=?, lease_expires_at=?, claim_token_hash=?, claim_version=?,
-                                status=?, outcome=?, updated_at=? WHERE id=?""",
-            (actor["id"], expires, _hash_token(token), version, new_status, new_outcome, now, card_id),
+                                status=?, updated_at=? WHERE id=?""",
+            (actor["id"], expires, _hash_token(token), version, new_status, now, card_id),
         )
         _log_event(
             conn,
@@ -755,7 +818,7 @@ def release_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, cla
         _verify_claim_token(row, actor, claim_token)
         now = db.now()
         new_status = row["status"]
-        if new_status == "In Progress" and row["outcome"] is None:
+        if new_status == "In Progress":
             new_status = "Ready"
         conn.execute(
             "UPDATE cards SET owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, status=?, updated_at=? WHERE id=?",
@@ -815,6 +878,7 @@ def add_link(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, to_card
         raise ApiError(400, "invalid_link_kind", f"kind must be one of {LINK_KINDS}")
     from_row = _get_card_row(conn, card_id)
     to_row = _get_card_row(conn, int(to_card_id))
+    _require_card_access(actor, from_row, "link")
     if card_id == int(to_card_id):
         raise ApiError(400, "invalid_link", "a card cannot link to itself")
     if kind in DEP_KINDS:
@@ -895,7 +959,14 @@ def _require_attempt_access(conn: sqlite3.Connection, actor: sqlite3.Row, attemp
     raise ApiError(403, "forbidden", "only the attempt owner, card owner, or a human can modify this attempt")
 
 
-def start_attempt(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, runner: str | None = None, model: str | None = None) -> dict[str, Any]:
+def start_attempt(
+    conn: sqlite3.Connection,
+    actor: sqlite3.Row,
+    card_id: int,
+    runner: str | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, Any]:
     with db.transaction(conn):
         card = _get_card_row(conn, card_id)
         now = db.now()
@@ -907,8 +978,8 @@ def start_attempt(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, ru
         ):
             raise ApiError(409, "not_claimed", "card must be actively claimed by the caller before starting an attempt")
         cur = conn.execute(
-            "INSERT INTO attempts (card_id, actor_id, runner, model, status, started_at) VALUES (?,?,?,?,?,?)",
-            (card_id, actor["id"], runner, model, "running", now),
+            "INSERT INTO attempts (card_id, actor_id, runner, model, session_id, status, started_at) VALUES (?,?,?,?,?,?,?)",
+            (card_id, actor["id"], runner, model, session_id, "running", now),
         )
         attempt_id = int(cur.lastrowid)
         _log_event(
@@ -917,7 +988,7 @@ def start_attempt(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, ru
             attempt_id=attempt_id,
             actor_id=actor["id"],
             type_="attempt_started",
-            payload={"attempt_id": attempt_id, "runner": runner, "model": model},
+            payload={"attempt_id": attempt_id, "runner": runner, "model": model, "session_id": session_id},
         )
         return _attempt_public(_get_attempt_row(conn, attempt_id))
 
@@ -1044,69 +1115,50 @@ def finish_attempt(
     attempt_id: int,
     status: str,
     summary: str | None = None,
-    outcome: str | None = None,
-    card_status: str | None = None,
     result_summary: str | None = None,
     release: bool = True,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
+    """Finish an attempt.
+
+    The attempt status controls the card transition and cannot bypass verification:
+    succeeded -> Review; failed/preempted -> Ready; cancelled -> Cancelled.
+    Done is only reachable through verify_card() by a different actor (or a recorded human override).
+    """
     if status not in FINAL_ATTEMPT_STATUSES:
         raise ApiError(400, "invalid_attempt_status", f"status must be one of {FINAL_ATTEMPT_STATUSES}")
-    if outcome is not None and outcome not in ("done", "blocked", "cancelled"):
-        raise ApiError(400, "invalid_outcome", "outcome must be done, blocked, cancelled, or null")
     with db.transaction(conn):
         attempt = _get_attempt_row(conn, attempt_id)
         if attempt["status"] != "running":
             raise ApiError(409, "attempt_finished", "attempt is already finished")
         card = _require_attempt_access(conn, actor, attempt)
-        board = _get_board_row(conn, card["board_id"])
-        columns = db.json_load(board["columns"], db.DEFAULT_COLUMNS)
         now = db.now()
-        if card_status is not None and card_status not in columns:
-            raise ApiError(400, "invalid_status", f"status '{card_status}' is not a column on this board", {"columns": columns})
-
-        if card_status is not None:
-            new_status = card_status
-        elif outcome == "done":
-            new_status = "Done"
-        elif outcome == "blocked":
-            new_status = "Blocked"
-        elif outcome == "cancelled":
-            new_status = "Cancelled"
-        elif status == "succeeded":
+        if status == "succeeded":
             new_status = "Review"
+        elif status == "cancelled":
+            new_status = "Cancelled"
         else:
-            new_status = "Ready" if card["status"] != "Done" else card["status"]
-
-        if outcome is not None:
-            new_outcome = outcome
-        elif new_status == "Done":
-            new_outcome = "done"
-        elif new_status == "Blocked":
-            new_outcome = "blocked"
-        elif new_status == "Cancelled":
-            new_outcome = "cancelled"
-        else:
-            new_outcome = None
+            new_status = "Ready" if card["status"] not in ("Done", "Cancelled") else card["status"]
 
         new_result_summary = result_summary if result_summary is not None else (summary if summary is not None else card["result_summary"])
 
         conn.execute(
-            "UPDATE attempts SET status=?, ended_at=?, summary=?, outcome_note=? WHERE id=?",
-            (status, now, summary, outcome, attempt_id),
+            "UPDATE attempts SET status=?, ended_at=?, summary=?, outcome_note=?, session_id=COALESCE(?, session_id) WHERE id=?",
+            (status, now, summary, status, session_id, attempt_id),
         )
         if summary:
             _fts_set(conn, "attempt", attempt_id, summary)
 
         if release:
             conn.execute(
-                """UPDATE cards SET status=?, outcome=?, result_summary=?, owner_id=NULL, lease_expires_at=NULL,
+                """UPDATE cards SET status=?, result_summary=?, owner_id=NULL, lease_expires_at=NULL,
                                     claim_token_hash=NULL, updated_at=? WHERE id=?""",
-                (new_status, new_outcome, new_result_summary, now, card["id"]),
+                (new_status, new_result_summary, now, card["id"]),
             )
         else:
             conn.execute(
-                "UPDATE cards SET status=?, outcome=?, result_summary=?, updated_at=? WHERE id=?",
-                (new_status, new_outcome, new_result_summary, now, card["id"]),
+                "UPDATE cards SET status=?, result_summary=?, updated_at=? WHERE id=?",
+                (new_status, new_result_summary, now, card["id"]),
             )
         _log_event(
             conn,
@@ -1117,9 +1169,9 @@ def finish_attempt(
             payload={
                 "attempt_id": attempt_id,
                 "status": status,
-                "outcome": new_outcome,
                 "card_status": new_status,
                 "summary": summary,
+                "session_id": session_id,
             },
         )
         if new_status != card["status"]:
@@ -1133,10 +1185,57 @@ def finish_attempt(
             )
         updated_card = _get_card_row(conn, card["id"])
         _refresh_card_fts(conn, updated_card)
-        if new_status == "Done":
-            auto_promote_dependents(conn, actor["id"], card["id"])
         updated_attempt = _get_attempt_row(conn, attempt_id)
         return {"attempt": _attempt_public(updated_attempt), "card": _card_public(conn, updated_card)}
+
+
+def verify_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, result: str, evidence: str) -> dict[str, Any]:
+    """Independent verification action: Review -> Done (verified) or Ready (disputed).
+
+    The verifier must be a different actor from the card creator and from every actor
+    who ran an attempt on the card. Humans can override via update_card(status=Done)
+    which is recorded as an explicit override.
+    """
+    if result not in ("verified", "disputed"):
+        raise ApiError(400, "invalid_verification_result", "result must be 'verified' or 'disputed'")
+    evidence = (evidence or "").strip()
+    if not evidence:
+        raise ApiError(400, "invalid_evidence", "evidence is required for verification")
+    with db.transaction(conn):
+        row = _get_card_row(conn, card_id)
+        if row["status"] != "Review":
+            raise ApiError(409, "not_in_review", f"card must be in Review to verify (currently {row['status']})")
+        attempt_actors = {
+            int(r["actor_id"])
+            for r in conn.execute("SELECT DISTINCT actor_id FROM attempts WHERE card_id=? AND actor_id IS NOT NULL", (card_id,)).fetchall()
+        }
+        if actor["id"] == row["created_by"] or actor["id"] in attempt_actors:
+            raise ApiError(403, "self_verification", "verifier must be a different actor from the creator and attempt authors")
+        now = db.now()
+        new_status = "Done" if result == "verified" else "Ready"
+        conn.execute(
+            """UPDATE cards SET status=?, verified_by=?, verified_at=?, verification_result=?, verification_note=?,
+                                owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, updated_at=? WHERE id=?""",
+            (new_status, actor["id"], now, result, evidence, now, card_id),
+        )
+        _log_event(
+            conn,
+            card_id=card_id,
+            actor_id=actor["id"],
+            type_="verified" if result == "verified" else "disputed",
+            payload={"result": result, "evidence": evidence, "from": "Review", "to": new_status},
+        )
+        _log_event(
+            conn,
+            card_id=card_id,
+            actor_id=actor["id"],
+            type_="state_change",
+            payload={"from": "Review", "to": new_status, "source": "verify", "result": result},
+        )
+        updated = _get_card_row(conn, card_id)
+        if new_status == "Done":
+            auto_promote_dependents(conn, actor["id"], card_id)
+        return _card_public(conn, updated)
 
 
 def get_artifact(conn: sqlite3.Connection, artifact_id: int) -> dict[str, Any]:

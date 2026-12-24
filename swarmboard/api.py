@@ -77,6 +77,9 @@ class Handler(BaseHTTPRequestHandler):
         self._handle("DELETE")
 
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if not getattr(self.server, "cors_origin", None):
+            self._send_json(405, {"error": {"code": "method_not_allowed", "message": "CORS is not enabled on this server"}})
+            return
         self._send_bytes(204, b"", "text/plain", extra={"Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS"})
 
     # -- plumbing ---------------------------------------------------------
@@ -86,6 +89,14 @@ class Handler(BaseHTTPRequestHandler):
         return self._db_conn
 
     def _auth(self) -> sqlite3.Row:
+        mode = getattr(self.server, "auth_mode", "none")
+        if mode == "none":
+            # Local single-trust-domain mode: identity is attribution via header/default actor.
+            handle = (self.headers.get("X-Swarmboard-Actor") or getattr(self.server, "default_actor", "operator") or "operator").strip().lower()
+            row = service._get_actor_by_handle(self._conn(), handle)
+            if row is None:
+                raise ApiError(401, "unknown_actor", f"actor '{handle}' does not exist")
+            return row
         header = self.headers.get("Authorization") or ""
         token = None
         if header.lower().startswith("bearer "):
@@ -100,8 +111,8 @@ class Handler(BaseHTTPRequestHandler):
             n = int(length)
         except ValueError:
             raise ApiError(400, "invalid_content_length", "Content-Length must be an integer")
-        if n < 0 or n > 100 * 1024 * 1024:
-            raise ApiError(413, "payload_too_large", "request body must be <= 100 MiB")
+        if n < 0 or n > 25 * 1024 * 1024:
+            raise ApiError(413, "payload_too_large", "request body must be <= 25 MiB")
         return self.rfile.read(n)
 
     def _json(self) -> dict[str, Any]:
@@ -117,8 +128,12 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def _cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Filename")
+        origin = getattr(self.server, "cors_origin", None)
+        if not origin:
+            return
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Filename, X-Swarmboard-Actor")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 
     def _send_bytes(self, status: int, data: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
@@ -150,13 +165,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._serve_static(path)
         except ApiError as exc:
             self._send_json(exc.status, exc.to_dict())
-        except sqlite3.Error as exc:
-            self._send_json(500, {"error": {"code": "database_error", "message": str(exc)}})
+        except sqlite3.Error:
+            traceback.print_exc()
+            self._send_json(500, {"error": {"code": "database_error", "message": "internal database error"}})
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except Exception as exc:  # pragma: no cover - defensive
+        except Exception:  # pragma: no cover - defensive
             traceback.print_exc()
-            self._send_json(500, {"error": {"code": "internal_error", "message": str(exc)}})
+            self._send_json(500, {"error": {"code": "internal_error", "message": "internal server error"}})
         finally:
             if self._db_conn is not None:
                 self._db_conn.close()
@@ -188,9 +204,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/actors":
             actor = self._auth()
             if method == "GET":
+                if actor["kind"] != "human":
+                    raise ApiError(403, "forbidden", "only human actors can list actors")
                 return self._send_json(200, {"actors": service.list_actors(conn)})
             if method == "POST":
                 return self._send_json(201, service.create_actor_from_api(conn, actor, self._json()))
+
+        m = re.match(r"^/api/actors/(\d+)/rotate$", path)
+        if m and method == "POST":
+            actor = self._auth()
+            return self._send_json(200, service.rotate_actor_token_api(conn, actor, int(m.group(1))))
+
+        m = re.match(r"^/api/actors/(\d+)/disable$", path)
+        if m and method == "POST":
+            actor = self._auth()
+            return self._send_json(200, service.disable_actor_api(conn, actor, int(m.group(1))))
 
         if path == "/api/boards":
             actor = self._auth()
@@ -247,7 +275,6 @@ class Handler(BaseHTTPRequestHandler):
                     sort_key=body.get("sort_key"),
                     labels=body.get("labels"),
                     parent_card_id=body.get("parent_card_id"),
-                    outcome=body.get("outcome"),
                     result_summary=body.get("result_summary"),
                 )
                 return self._send_json(201, card)
@@ -319,11 +346,20 @@ class Handler(BaseHTTPRequestHandler):
             self._auth()
             return self._send_json(200, {"events": service.list_events(conn, int(m.group(1)), limit=_q_int(q, "limit", 200) or 200)})
 
+        m = re.match(r"^/api/cards/(\d+)/verify$", path)
+        if m and method == "POST":
+            actor = self._auth()
+            body = self._json()
+            card = service.verify_card(conn, actor, int(m.group(1)), body.get("result", ""), body.get("evidence", ""))
+            return self._send_json(200, card)
+
         m = re.match(r"^/api/cards/(\d+)/attempts$", path)
         if m and method == "POST":
             actor = self._auth()
             body = self._json()
-            attempt = service.start_attempt(conn, actor, int(m.group(1)), runner=body.get("runner"), model=body.get("model"))
+            attempt = service.start_attempt(
+                conn, actor, int(m.group(1)), runner=body.get("runner"), model=body.get("model"), session_id=body.get("session_id")
+            )
             return self._send_json(201, attempt)
 
         m = re.match(r"^/api/attempts/(\d+)/events$", path)
@@ -359,16 +395,21 @@ class Handler(BaseHTTPRequestHandler):
         if m and method == "POST":
             actor = self._auth()
             body = self._json()
+            if "outcome" in body or "card_status" in body:
+                raise ApiError(
+                    400,
+                    "invalid_fields",
+                    "outcome/card_status are not supported; finishing an attempt moves succeeded cards to Review, and Done requires the verify endpoint",
+                )
             result = service.finish_attempt(
                 conn,
                 actor,
                 int(m.group(1)),
                 status=body.get("status", ""),
                 summary=body.get("summary"),
-                outcome=body.get("outcome"),
-                card_status=body.get("card_status"),
                 result_summary=body.get("result_summary"),
                 release=bool(body.get("release", True)),
+                session_id=body.get("session_id"),
             )
             return self._send_json(200, result)
 

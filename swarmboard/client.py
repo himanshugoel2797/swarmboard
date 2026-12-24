@@ -2,8 +2,9 @@
 
 Configuration:
   SWARMBOARD_URL         base URL (default http://127.0.0.1:8765)
-  SWARMBOARD_TOKEN       bearer token (preferred for CI/containers)
+  SWARMBOARD_TOKEN       bearer token for --auth token mode (preferred for CI/containers)
   SWARMBOARD_TOKEN_FILE  token file (default ~/.config/swarmboard/token)
+  SWARMBOARD_ACTOR       actor handle for --auth none mode (default operator)
   SWARMBOARD_CLAIMS_FILE local claim-token store (default ~/.config/swarmboard/claims.json)
 """
 
@@ -40,6 +41,7 @@ class SwarmboardClient:
         token: str | None = None,
         token_file: str | None = None,
         claims_file: str | None = None,
+        actor: str | None = None,
         timeout: float = 30.0,
     ):
         self.url = (url or os.environ.get("SWARMBOARD_URL") or DEFAULT_URL).rstrip("/")
@@ -47,6 +49,7 @@ class SwarmboardClient:
             token_file or os.environ.get("SWARMBOARD_TOKEN_FILE") or DEFAULT_TOKEN_FILE
         )
         self.token = token or os.environ.get("SWARMBOARD_TOKEN") or self._read_token_file()
+        self.actor = actor or os.environ.get("SWARMBOARD_ACTOR")
         self.claims_file = os.path.expanduser(
             claims_file or os.environ.get("SWARMBOARD_CLAIMS_FILE") or DEFAULT_CLAIMS_FILE
         )
@@ -77,9 +80,9 @@ class SwarmboardClient:
             if clean:
                 url += ("&" if "?" in url else "?") + urllib.parse.urlencode(clean)
         hdrs = dict(headers or {})
-        if auth:
-            if not self.token:
-                raise ClientError(401, "no_token", f"no bearer token (set SWARMBOARD_TOKEN or write {self.token_file})")
+        if self.actor:
+            hdrs["X-Swarmboard-Actor"] = self.actor
+        if auth and self.token:
             hdrs["Authorization"] = "Bearer " + self.token
         body = data
         if json_body is not None:
@@ -266,12 +269,23 @@ class SwarmboardClient:
             json_body={"to_card_id": int(to_card_id), "kind": kind},
         )
 
-    def start_attempt(self, card_id: int, runner: str | None = None, model: str | None = None) -> dict[str, Any]:
+    def verify(self, card_id: int, result: str, evidence: str) -> dict[str, Any]:
+        return self.request(
+            "POST",
+            f"/api/cards/{int(card_id)}/verify",
+            json_body={"result": result, "evidence": evidence},
+        )
+
+    def start_attempt(
+        self, card_id: int, runner: str | None = None, model: str | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if runner is not None:
             payload["runner"] = runner
         if model is not None:
             payload["model"] = model
+        if session_id is not None:
+            payload["session_id"] = session_id
         return self.request("POST", f"/api/cards/{int(card_id)}/attempts", json_body=payload)
 
     def attempt_event(self, attempt_id: int, type_: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -314,17 +328,15 @@ class SwarmboardClient:
         status: str,
         *,
         summary: str | None = None,
-        outcome: str | None = None,
-        card_status: str | None = None,
         result_summary: str | None = None,
         release: bool = True,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"status": status, "release": release}
         for key, value in (
             ("summary", summary),
-            ("outcome", outcome),
-            ("card_status", card_status),
             ("result_summary", result_summary),
+            ("session_id", session_id),
         ):
             if value is not None:
                 payload[key] = value

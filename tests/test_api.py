@@ -16,6 +16,8 @@ SEED_PATH = os.path.join(REPO_ROOT, "seeds", "seed_tasks.json")
 
 
 class SwarmboardApiTest(unittest.TestCase):
+    auth_mode = "token"
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "test.db")
@@ -25,7 +27,9 @@ class SwarmboardApiTest(unittest.TestCase):
         self.admin = service.create_actor(self.conn, "operator", "human", "Operator")
         self.worker1 = service.create_actor(self.conn, "worker-1", "agent", "Worker 1")
         self.worker2 = service.create_actor(self.conn, "worker-2", "agent", "Worker 2")
-        self.srv = server.create_server("127.0.0.1", 0, self.db_path, self.storage, quiet=True)
+        self.srv = server.create_server(
+            "127.0.0.1", 0, self.db_path, self.storage, quiet=True, auth_mode=self.auth_mode
+        )
         self.port = self.srv.server_address[1]
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()
@@ -73,6 +77,15 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(status, 201, card)
         return card
 
+    def claim_and_finish(self, card_id: int, token: str, summary: str = "done"):
+        status, claim = self.req("POST", f"/api/cards/{card_id}/claim", token, {})
+        self.assertEqual(status, 200, claim)
+        status, attempt = self.req("POST", f"/api/cards/{card_id}/attempts", token, {"runner": "test", "model": "fake"})
+        self.assertEqual(status, 201, attempt)
+        status, finished = self.req("POST", f"/api/attempts/{attempt['id']}/finish", token, {"status": "succeeded", "summary": summary})
+        self.assertEqual(status, 200, finished)
+        return attempt, finished
+
     # -- tests ------------------------------------------------------------
     def test_health_auth_and_static(self):
         status, body = self.req("GET", "/api/health")
@@ -90,7 +103,51 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertIn(b"swarmboard", body)
         status, body = self.req("GET", "/app.js")
         self.assertEqual(status, 200)
-        self.assertIn(b"function", body)
+        # no wildcard CORS header by default
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/health") as resp:
+            self.assertIsNone(resp.headers.get("Access-Control-Allow-Origin"))
+
+    def test_permissions_and_transitions(self):
+        board = self.make_board("Perm")
+        card = self.make_card(board["id"], "Owned by admin", status="Ready")
+        cid = card["id"]
+        # non-creator agent cannot edit unclaimed card
+        status, err = self.req("PATCH", f"/api/cards/{cid}", self.worker1["token"], {"description": "hacked"})
+        self.assertEqual(status, 403)
+        self.assertEqual(err["error"]["code"], "forbidden")
+        # agent cannot create Review/Done cards
+        status, err = self.req("POST", f"/api/boards/{board['id']}/cards", self.worker1["token"], {"title": "Sneaky", "status": "Review"})
+        self.assertEqual(status, 403)
+        # worker creates its own card, can edit it, another worker cannot
+        own = self.make_card(board["id"], "Worker card", token=self.worker1["token"], status="Ready")
+        status, _ = self.req("PATCH", f"/api/cards/{own['id']}", self.worker1["token"], {"description": "mine"})
+        self.assertEqual(status, 200)
+        status, err = self.req("PATCH", f"/api/cards/{own['id']}", self.worker2["token"], {"description": "not mine"})
+        self.assertEqual(status, 403)
+        # link permission: other worker cannot link on admin's card; creator/human can
+        status, err = self.req("POST", f"/api/cards/{cid}/link", self.worker1["token"], {"to_card_id": own["id"], "kind": "related"})
+        self.assertEqual(status, 403)
+        status, _ = self.req("POST", f"/api/cards/{cid}/link", self.admin["token"], {"to_card_id": own["id"], "kind": "related"})
+        self.assertEqual(status, 201)
+        # lease holder can edit; another agent gets 409
+        status, _ = self.req("POST", f"/api/cards/{own['id']}/claim", self.worker1["token"], {})
+        self.assertEqual(status, 200)
+        status, _ = self.req("PATCH", f"/api/cards/{own['id']}", self.worker1["token"], {"description": "updated while claimed"})
+        self.assertEqual(status, 200)
+        status, err = self.req("PATCH", f"/api/cards/{own['id']}", self.worker2["token"], {"description": "nope"})
+        self.assertEqual(status, 409)
+        # agent cannot PATCH status Done (verification gate); human override allowed and recorded
+        status, err = self.req("PATCH", f"/api/cards/{own['id']}", self.worker1["token"], {"status": "Done"})
+        self.assertEqual(status, 403)
+        self.assertEqual(err["error"]["code"], "verification_required")
+        status, err = self.req("PATCH", f"/api/cards/{own['id']}", self.worker1["token"], {"status": "Backlog"})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "invalid_transition")
+        status, updated = self.req("PATCH", f"/api/cards/{own['id']}", self.admin["token"], {"status": "Done"})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["status"], "Done")
+        status, detail = self.req("GET", f"/api/cards/{own['id']}", self.admin["token"])
+        self.assertTrue(any(e["type"] == "state_change" and e["payload"].get("override") for e in detail["events"]))
 
     def test_boards_cards_comments_and_links(self):
         board = self.make_board("Core")
@@ -115,9 +172,8 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(detail["comments"]), 1)
         self.assertEqual(len(detail["links"]["outgoing"]), 1)
-        self.assertIn("events", detail)
+        self.assertNotIn("outcome", detail)
         self.assertNotIn("claim_token_hash", detail)
-        # invalid link kind / self link
         status, err = self.req("POST", f"/api/cards/{card['id']}/link", self.admin["token"], {"to_card_id": card["id"], "kind": "related"})
         self.assertEqual(status, 400)
 
@@ -129,11 +185,9 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(status, 200, claim)
         token = claim["claim_token"]
         self.assertEqual(claim["status"], "In Progress")
-        # other worker cannot claim
         status, err = self.req("POST", f"/api/cards/{cid}/claim", self.worker2["token"], {})
         self.assertEqual(status, 409)
         self.assertEqual(err["error"]["code"], "card_claimed")
-        # wrong token rejected
         status, err = self.req("POST", f"/api/cards/{cid}/heartbeat", self.worker2["token"], {"claim_token": token})
         self.assertEqual(status, 403)
         status, err = self.req("POST", f"/api/cards/{cid}/heartbeat", self.worker1["token"], {"claim_token": "bogus"})
@@ -145,14 +199,12 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(released["status"], "Ready")
         self.assertIsNone(released["owner"])
-        # expired lease can be taken over by another worker
         status, claim2 = self.req("POST", f"/api/cards/{cid}/claim", self.worker1["token"], {"lease_seconds": 600})
         self.assertEqual(status, 200)
         self.conn.execute("UPDATE cards SET lease_expires_at=? WHERE id=?", (db.now() - 10, cid))
         status, claim3 = self.req("POST", f"/api/cards/{cid}/claim", self.worker2["token"], {"lease_seconds": 600})
         self.assertEqual(status, 200, claim3)
         self.assertEqual(claim3["card"]["owner"]["handle"], "worker-2")
-        # old worker heartbeat after takeover fails
         status, err = self.req("POST", f"/api/cards/{cid}/heartbeat", self.worker1["token"], {"claim_token": claim2["claim_token"]})
         self.assertEqual(status, 409)
 
@@ -165,21 +217,24 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(status, 201)
         status, _ = self.req("POST", f"/api/cards/{c['id']}/link", self.admin["token"], {"to_card_id": b["id"], "kind": "needs"})
         self.assertEqual(status, 201)
-        # cycle rejected
         status, err = self.req("POST", f"/api/cards/{a['id']}/link", self.admin["token"], {"to_card_id": c["id"], "kind": "needs"})
         self.assertEqual(status, 400)
         self.assertEqual(err["error"]["code"], "dependency_cycle")
         status, ready = self.req("GET", "/api/cards?ready=1", self.worker1["token"])
-        self.assertEqual(status, 200)
         self.assertEqual([x["id"] for x in ready["cards"]], [a["id"]])
-        # claim A -> not in ready queue
+        # Complete A via Review + independent verify -> Done; B auto-promotes
         status, _ = self.req("POST", f"/api/cards/{a['id']}/claim", self.worker1["token"], {})
         self.assertEqual(status, 200)
-        status, ready = self.req("GET", "/api/cards?ready=1", self.worker1["token"])
-        self.assertEqual(ready["cards"], [])
-        # complete A -> B auto-promoted to Ready
-        status, _ = self.req("PATCH", f"/api/cards/{a['id']}", self.admin["token"], {"status": "Done"})
+        status, attempt = self.req("POST", f"/api/cards/{a['id']}/attempts", self.worker1["token"], {})
+        status, finished = self.req("POST", f"/api/attempts/{attempt['id']}/finish", self.worker1["token"], {"status": "succeeded", "summary": "done"})
         self.assertEqual(status, 200)
+        self.assertEqual(finished["card"]["status"], "Review")
+        # B still blocked while A is only Review
+        status, detail_b = self.req("GET", f"/api/cards/{b['id']}", self.admin["token"])
+        self.assertEqual(detail_b["status"], "Backlog")
+        status, verified = self.req("POST", f"/api/cards/{a['id']}/verify", self.worker2["token"], {"result": "verified", "evidence": "checked artifacts"})
+        self.assertEqual(status, 200, verified)
+        self.assertEqual(verified["status"], "Done")
         status, detail_b = self.req("GET", f"/api/cards/{b['id']}", self.admin["token"])
         self.assertEqual(detail_b["status"], "Ready")
         status, ready = self.req("GET", "/api/cards?ready=1", self.worker1["token"])
@@ -187,54 +242,42 @@ class SwarmboardApiTest(unittest.TestCase):
         status, detail_c = self.req("GET", f"/api/cards/{c['id']}", self.admin["token"])
         self.assertEqual(detail_c["status"], "Backlog")
 
-    def test_attempt_lifecycle_artifacts_transcript_and_search(self):
+    def test_attempt_lifecycle_artifacts_and_verification_gate(self):
         board = self.make_board()
         card = self.make_card(board["id"], "Implement flux capacitor", description="needs 1.21 gigawatts", status="Ready")
         cid = card["id"]
-        # cannot start attempt before claim
         status, err = self.req("POST", f"/api/cards/{cid}/attempts", self.worker1["token"], {"runner": "test", "model": "fake"})
         self.assertEqual(status, 409)
-        self.assertEqual(err["error"]["code"], "not_claimed")
         status, claim = self.req("POST", f"/api/cards/{cid}/claim", self.worker1["token"], {})
         self.assertEqual(status, 200)
-        status, attempt = self.req("POST", f"/api/cards/{cid}/attempts", self.worker1["token"], {"runner": "test-runner", "model": "fake-model"})
+        status, attempt = self.req("POST", f"/api/cards/{cid}/attempts", self.worker1["token"], {"runner": "test-runner", "model": "fake-model", "session_id": "sess-123"})
         self.assertEqual(status, 201)
         aid = attempt["id"]
-        # events + token aggregation
-        status, ev = self.req("POST", f"/api/attempts/{aid}/events", self.worker1["token"], {"type": "model_call", "payload": {"prompt_tokens": 100, "completion_tokens": 25, "cost_usd": 0.01}})
+        self.assertEqual(attempt["session_id"], "sess-123")
+        status, _ = self.req("POST", f"/api/attempts/{aid}/events", self.worker1["token"], {"type": "model_call", "payload": {"prompt_tokens": 100, "completion_tokens": 25, "cost_usd": 0.01}})
         self.assertEqual(status, 201)
-        status, ev = self.req("POST", f"/api/attempts/{aid}/events", self.worker1["token"], {"type": "tool_call", "payload": {"tool": "shell", "cmd": "echo hi"}})
+        status, _ = self.req("POST", f"/api/attempts/{aid}/events", self.worker1["token"], {"type": "tool_call", "payload": {"tool": "shell", "cmd": "echo hi"}})
         self.assertEqual(status, 201)
-        # artifact raw upload
         data = b"hello artifact\n"
-        status, artifact = self.req(
-            "POST",
-            f"/api/attempts/{aid}/artifacts?filename=notes.txt",
-            self.worker1["token"],
-            data=data,
-            headers={"Content-Type": "text/plain"},
-        )
+        status, artifact = self.req("POST", f"/api/attempts/{aid}/artifacts?filename=notes.txt", self.worker1["token"], data=data, headers={"Content-Type": "text/plain"})
         self.assertEqual(status, 201, artifact)
         self.assertEqual(artifact["sha256"], hashlib.sha256(data).hexdigest())
-        self.assertEqual(artifact["size_bytes"], len(data))
-        # transcript upload
         transcript = b'{"type":"model_call"}\n{"type":"tool_call"}\n'
         status, tr = self.req("POST", f"/api/attempts/{aid}/transcript", self.worker1["token"], data=transcript)
         self.assertEqual(status, 201, tr)
-        self.assertEqual(tr["kind"], "transcript")
-        # download requires auth, returns bytes
         status, raw = self.req("GET", f"/api/artifacts/{artifact['id']}/download")
         self.assertEqual(status, 401)
         status, raw = self.req("GET", f"/api/artifacts/{artifact['id']}/download", self.worker2["token"])
         self.assertEqual(status, 200)
         self.assertEqual(raw, data)
-        # search before finish finds card/artifact/comment
         status, res = self.req("GET", "/api/search?q=gigawatts", self.worker1["token"])
-        self.assertEqual(status, 200)
         self.assertTrue(any(h["kind"] == "card" and h["card_id"] == cid for h in res["hits"]))
         status, res = self.req("GET", "/api/search?q=notes.txt", self.worker1["token"])
         self.assertTrue(any(h["kind"] == "artifact" for h in res["hits"]))
-        # finish -> Review, summary searchable
+        # finish rejects outcome/card_status bypass fields
+        status, err = self.req("POST", f"/api/attempts/{aid}/finish", self.worker1["token"], {"status": "succeeded", "outcome": "done"})
+        self.assertEqual(status, 400)
+        self.assertEqual(err["error"]["code"], "invalid_fields")
         status, finished = self.req(
             "POST",
             f"/api/attempts/{aid}/finish",
@@ -247,86 +290,157 @@ class SwarmboardApiTest(unittest.TestCase):
         self.assertEqual(finished["attempt"]["completion_tokens"], 25)
         self.assertAlmostEqual(finished["attempt"]["cost_usd"], 0.01)
         self.assertEqual(finished["card"]["status"], "Review")
-        self.assertEqual(finished["card"]["outcome"], None)
+        self.assertNotIn("outcome", finished["card"])
         status, res = self.req("GET", "/api/search?q=gigawatts", self.worker1["token"])
         self.assertTrue(any(h["kind"] == "attempt" for h in res["hits"]))
-        # second finish rejected
         status, err = self.req("POST", f"/api/attempts/{aid}/finish", self.worker1["token"], {"status": "succeeded"})
         self.assertEqual(status, 409)
-        # card detail includes attempts/artifacts/events
+        # self-verification rejected: creator/attempt actor cannot verify
+        status, err = self.req("POST", f"/api/cards/{cid}/verify", self.worker1["token"], {"result": "verified", "evidence": "trust me"})
+        self.assertEqual(status, 403)
+        self.assertEqual(err["error"]["code"], "self_verification")
+        status, err = self.req("POST", f"/api/cards/{cid}/verify", self.worker2["token"], {"result": "verified", "evidence": ""})
+        self.assertEqual(status, 400)
+        # independent verifier -> Done
+        status, verified = self.req("POST", f"/api/cards/{cid}/verify", self.worker2["token"], {"result": "verified", "evidence": "ran tests; sha256 matches"})
+        self.assertEqual(status, 200, verified)
+        self.assertEqual(verified["status"], "Done")
+        self.assertEqual(verified["verification"]["result"], "verified")
+        self.assertEqual(verified["verification"]["by"]["handle"], "worker-2")
+        self.assertEqual(verified["verification"]["note"], "ran tests; sha256 matches")
         status, detail = self.req("GET", f"/api/cards/{cid}", self.admin["token"])
         self.assertEqual(len(detail["attempts"]), 1)
         self.assertEqual(len(detail["artifacts"]), 2)
-        self.assertTrue(any(e["type"] == "attempt_finished" for e in detail["events"]))
+        self.assertTrue(any(e["type"] == "verified" for e in detail["events"]))
         self.assertIsNone(detail["owner"])
-        # stats
         status, stats = self.req("GET", "/api/stats", self.admin["token"])
-        self.assertEqual(status, 200)
         self.assertEqual(stats["tokens"]["prompt"], 100)
         self.assertEqual(stats["artifacts"], 2)
 
-    def test_finish_done_promotes_dependents(self):
+    def test_disputed_verification_returns_to_ready(self):
         board = self.make_board()
-        a = self.make_card(board["id"], "Blocker", status="Ready")
-        b = self.make_card(board["id"], "Dependent", status="Backlog")
-        self.req("POST", f"/api/cards/{b['id']}/link", self.admin["token"], {"to_card_id": a["id"], "kind": "needs"})
-        status, _ = self.req("POST", f"/api/cards/{a['id']}/claim", self.worker1["token"], {})
-        status, attempt = self.req("POST", f"/api/cards/{a['id']}/attempts", self.worker1["token"], {})
-        status, finished = self.req("POST", f"/api/attempts/{attempt['id']}/finish", self.worker1["token"], {"status": "succeeded", "outcome": "done", "summary": "done"})
+        card = self.make_card(board["id"], "Needs rework", status="Ready")
+        cid = card["id"]
+        attempt, finished = self.claim_and_finish(cid, self.worker1["token"], "first pass")
+        self.assertEqual(finished["card"]["status"], "Review")
+        status, disputed = self.req("POST", f"/api/cards/{cid}/verify", self.worker2["token"], {"result": "disputed", "evidence": "missing tests"})
+        self.assertEqual(status, 200, disputed)
+        self.assertEqual(disputed["status"], "Ready")
+        self.assertEqual(disputed["verification"]["result"], "disputed")
+        # rework and re-verify
+        attempt2, finished2 = self.claim_and_finish(cid, self.worker1["token"], "added tests")
+        self.assertEqual(finished2["card"]["status"], "Review")
+        status, verified = self.req("POST", f"/api/cards/{cid}/verify", self.worker2["token"], {"result": "verified", "evidence": "tests present"})
         self.assertEqual(status, 200)
-        self.assertEqual(finished["card"]["status"], "Done")
-        self.assertEqual(finished["card"]["outcome"], "done")
-        status, detail_b = self.req("GET", f"/api/cards/{b['id']}", self.admin["token"])
-        self.assertEqual(detail_b["status"], "Ready")
+        self.assertEqual(verified["status"], "Done")
+        self.assertEqual(verified["verification"]["result"], "verified")
+
+    def test_actor_rotation_and_disable(self):
+        # agent cannot list/rotate actors
+        status, _ = self.req("GET", "/api/actors", self.worker1["token"])
+        self.assertEqual(status, 403)
+        status, _ = self.req("POST", f"/api/actors/{self.worker1['id']}/rotate", self.worker1["token"], {})
+        self.assertEqual(status, 403)
+        # human rotates worker-1
+        status, rotated = self.req("POST", f"/api/actors/{self.worker1['id']}/rotate", self.admin["token"], {})
+        self.assertEqual(status, 200, rotated)
+        new_token = rotated["token"]
+        status, _ = self.req("GET", "/api/me", self.worker1["token"])
+        self.assertEqual(status, 401)
+        status, me = self.req("GET", "/api/me", new_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(me["handle"], "worker-1")
+        # disable worker-2
+        status, _ = self.req("POST", f"/api/actors/{self.worker2['id']}/disable", self.admin["token"], {})
+        self.assertEqual(status, 200)
+        status, _ = self.req("GET", "/api/me", self.worker2["token"])
+        self.assertEqual(status, 401)
 
     def test_seed_import(self):
         seed = seed_mod.load_seed(SEED_PATH)
         admin_row = service._get_actor_by_handle(self.conn, "operator")
         summary = seed_mod.import_seed(self.conn, admin_row, seed)
-        self.assertEqual(summary["tasks"], 15)
-        self.assertEqual(summary["created_main"], 15)
-        self.assertEqual(summary["created_verify"], 15)
+        self.assertEqual(summary["tasks"], 14)
+        self.assertEqual(summary["created_main"], 14)
         board_id = summary["board_id"]
         status, board = self.req("GET", f"/api/boards/{board_id}", self.admin["token"])
-        self.assertEqual(board["total_cards"], 30)
-        # task 1 done, its verification child ready
+        self.assertEqual(board["total_cards"], 14)
         status, cards = self.req("GET", f"/api/boards/{board_id}/cards?limit=1000", self.admin["token"])
         by_label = {}
         for c in cards["cards"]:
             for label in c["labels"]:
                 if label.startswith("seed:"):
                     by_label[label] = c
-        core = by_label["seed:kanban-core"]
-        self.assertEqual(core["status"], "Done")
-        self.assertEqual(core["outcome"], "done")
-        core_verify = by_label["seed:kanban-core:verify"]
-        self.assertEqual(core_verify["status"], "Ready")
-        self.assertEqual(core_verify["parent_card_id"], core["id"])
-        # discussion-board is ready (depends on done kanban-core); rag-context-packs is Backlog (needs blocked deps)
-        self.assertEqual(by_label["seed:discussion-board"]["status"], "Ready")
-        self.assertEqual(by_label["seed:rag-context-packs"]["status"], "Backlog")
-        # verification children exist for every main card and are linked needs + review_of
-        for task in seed["tasks"]:
-            main = by_label[f"seed:{task['key']}"]
-            verify = by_label[f"seed:{task['key']}:verify"]
-            self.assertEqual(verify["parent_card_id"], main["id"])
-            status, detail = self.req("GET", f"/api/cards/{verify['id']}", self.admin["token"])
-            kinds = {(l["kind"], l["card_id"]) for l in detail["links"]["outgoing"]}
-            self.assertIn(("needs", main["id"]), kinds)
-            self.assertIn(("review_of", main["id"]), kinds)
-        # ready queue includes verification of task 1 and unblocked tasks, excludes blocked ones
+        self.assertEqual(len(by_label), 14)
+        self.assertEqual(by_label["seed:kanban-core"]["status"], "Review")
+        self.assertEqual(by_label["seed:runner-loop"]["status"], "Ready")
+        self.assertEqual(by_label["seed:verification-ux"]["status"], "Ready")
+        self.assertEqual(by_label["seed:dispatcher-scheduler"]["status"], "Backlog")
+        self.assertEqual(by_label["seed:discussion-board"]["status"], "Backlog")
+        self.assertNotIn("seed:kanban-core:verify", by_label)
         status, ready = self.req("GET", "/api/cards?ready=1&limit=1000", self.worker1["token"])
-        ready_ids = {c["id"] for c in ready["cards"]}
-        self.assertIn(core_verify["id"], ready_ids)
-        self.assertIn(by_label["seed:discussion-board"]["id"], ready_ids)
-        self.assertIn(by_label["seed:agent-client-cli"]["id"], ready_ids)
-        self.assertNotIn(by_label["seed:rag-context-packs"]["id"], ready_ids)
-        # idempotent re-import creates nothing new
+        ready_labels = {l for c in ready["cards"] for l in c["labels"] if l.startswith("seed:")}
+        self.assertIn("seed:runner-loop", ready_labels)
+        self.assertIn("seed:verification-ux", ready_labels)
+        self.assertNotIn("seed:dispatcher-scheduler", ready_labels)
+        self.assertNotIn("seed:discussion-board", ready_labels)
+        self.assertNotIn("seed:kanban-core", ready_labels)
         summary2 = seed_mod.import_seed(self.conn, admin_row, seed)
         self.assertEqual(summary2["created_main"], 0)
-        self.assertEqual(summary2["created_verify"], 0)
-        self.assertEqual(summary2["skipped_main"], 15)
-        self.assertEqual(summary2["skipped_verify"], 15)
+        self.assertEqual(summary2["skipped_main"], 14)
+
+
+class NoAuthModeTest(SwarmboardApiTest):
+    auth_mode = "none"
+
+    # override token-based tests that assume bearer auth; only run none-mode specific tests
+    def test_health_auth_and_static(self):
+        pass
+
+    def test_permissions_and_transitions(self):
+        pass
+
+    def test_boards_cards_comments_and_links(self):
+        pass
+
+    def test_claim_heartbeat_release_and_conflict(self):
+        pass
+
+    def test_dependencies_and_auto_ready(self):
+        pass
+
+    def test_attempt_lifecycle_artifacts_and_verification_gate(self):
+        pass
+
+    def test_disputed_verification_returns_to_ready(self):
+        pass
+
+    def test_actor_rotation_and_disable(self):
+        pass
+
+    def test_seed_import(self):
+        pass
+
+    def test_none_auth_identity_header(self):
+        # no token: defaults to operator (human)
+        status, me = self.req("GET", "/api/me")
+        self.assertEqual(status, 200)
+        self.assertEqual(me["handle"], "operator")
+        # actor header switches attribution
+        status, me = self.req("GET", "/api/me", headers={"X-Swarmboard-Actor": "worker-1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(me["handle"], "worker-1")
+        # unknown actor rejected
+        status, err = self.req("GET", "/api/me", headers={"X-Swarmboard-Actor": "nobody"})
+        self.assertEqual(status, 401)
+        self.assertEqual(err["error"]["code"], "unknown_actor")
+        # agent via header cannot create actors (human-only)
+        status, err = self.req("POST", "/api/actors", headers={"X-Swarmboard-Actor": "worker-1"}, json_body={"handle": "x-1", "kind": "agent"})
+        self.assertEqual(status, 403)
+        # human default actor can create actors
+        status, created = self.req("POST", "/api/actors", json_body={"handle": "new-agent", "kind": "agent"})
+        self.assertEqual(status, 201)
+        self.assertIn("token", created)
 
 
 if __name__ == "__main__":

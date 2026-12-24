@@ -1,9 +1,9 @@
 """Seed task-queue importer.
 
-The seed file is JSON: a board definition + a topologically ordered list of
-tasks. Each task becomes a card on the board plus a nested verification child
-card (linked with `needs` + `review_of`) so independent review is part of the
-queue from day one.
+The seed file is JSON: a board definition + a topologically ordered list of tasks.
+Each task becomes one card on the board; dependencies are `needs` links. Verification is a
+state-machine action on the card (Review -> verify by a different actor -> Done), not duplicated
+child cards.
 """
 
 from __future__ import annotations
@@ -13,8 +13,7 @@ import re
 import sqlite3
 from typing import Any
 
-from . import service
-from .service import ApiError
+from . import db, service
 
 KEY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,63}$")
 
@@ -49,6 +48,8 @@ def load_seed(path: str) -> dict[str, Any]:
                 raise ValueError(f"task {key} cannot need itself")
             if dep not in seen:
                 raise ValueError(f"task {key} needs '{dep}', which must appear earlier in the seed list")
+        if task.get("status") is not None and task["status"] not in db.STATUSES:
+            raise ValueError(f"task {key} has invalid status {task['status']!r}; expected one of {db.STATUSES}")
         seen.add(key)
     return seed
 
@@ -58,55 +59,16 @@ def _task_description(task: dict[str, Any]) -> str:
     criteria = task.get("acceptance_criteria") or []
     if criteria:
         desc += "\n\n## Acceptance criteria\n" + "\n".join(f"- {c}" for c in criteria)
+    verification = (task.get("verification") or "").strip()
+    if verification:
+        desc += "\n\n## Verification notes (for the independent reviewer)\n" + verification
     return desc
-
-
-def _verification_description(task: dict[str, Any], main_id: int) -> str:
-    criteria = task.get("acceptance_criteria") or []
-    lines = [
-        f"## Verification task for card #{main_id}: {task['title']}",
-        "",
-        "Independently verify the implementation against its acceptance criteria. Do not trust the",
-        "implementation summary; inspect the repository/artifacts and run the checks yourself.",
-        "",
-        "### Specific checks",
-        (task.get("verification") or "Run the relevant tests/commands and inspect the deliverables.").strip(),
-        "",
-        "### Acceptance criteria to check",
-    ]
-    if criteria:
-        lines.extend(f"- {c}" for c in criteria)
-    else:
-        lines.append("- Confirm the deliverables and definition of done on the parent card.")
-    lines.extend(
-        [
-            "",
-            "### Procedure",
-            "1. Claim this card, start an attempt, and do the verification work.",
-            "2. Comment on this card with the commands/artifacts checked and concrete evidence.",
-            "3. Start your comment with `VERIFIED` or `DISPUTED`, then explain (with evidence) why.",
-            "4. Finish the attempt with `outcome: done` for VERIFIED, or `outcome: blocked` for DISPUTED",
-            "   (and open/attach follow-up notes for what must be fixed).",
-            "5. You must not verify a card you implemented yourself.",
-        ]
-    )
-    return "\n".join(lines)
 
 
 def _find_card_by_label(conn: sqlite3.Connection, board_id: int, label: str) -> sqlite3.Row | None:
     pattern = f'%"{label}"%'
     return conn.execute(
         "SELECT * FROM cards WHERE board_id=? AND labels LIKE ? ORDER BY id LIMIT 1", (board_id, pattern)
-    ).fetchone()
-
-
-def _find_review_child(conn: sqlite3.Connection, board_id: int, parent_id: int, label: str) -> sqlite3.Row | None:
-    found = _find_card_by_label(conn, board_id, label)
-    if found is not None:
-        return found
-    return conn.execute(
-        "SELECT * FROM cards WHERE board_id=? AND parent_card_id=? AND title LIKE 'Verify:%' ORDER BY id LIMIT 1",
-        (board_id, parent_id),
     ).fetchone()
 
 
@@ -131,8 +93,6 @@ def import_seed(conn: sqlite3.Connection, actor: sqlite3.Row, seed: dict[str, An
     key_to_card: dict[str, sqlite3.Row] = {}
     created_main = 0
     skipped_main = 0
-    created_verify = 0
-    skipped_verify = 0
 
     for task in seed["tasks"]:
         key = task["key"]
@@ -145,10 +105,7 @@ def import_seed(conn: sqlite3.Connection, actor: sqlite3.Row, seed: dict[str, An
             needs = task.get("needs") or []
             deps_done = all(key_to_card[d]["status"] == "Done" for d in needs)
             explicit_status = task.get("status")
-            if explicit_status:
-                status = explicit_status
-            else:
-                status = "Ready" if deps_done else "Backlog"
+            status = explicit_status if explicit_status else ("Ready" if deps_done else "Backlog")
             labels = list(task.get("labels") or [])
             if main_label not in labels:
                 labels.append(main_label)
@@ -161,43 +118,14 @@ def import_seed(conn: sqlite3.Connection, actor: sqlite3.Row, seed: dict[str, An
                 status=status,
                 priority=int(task.get("priority", 0)),
                 labels=labels,
-                outcome=task.get("outcome"),
                 result_summary=task.get("result_summary"),
             )
             card_row = conn.execute("SELECT * FROM cards WHERE id=?", (int(card["id"]),)).fetchone()
             created_main += 1
         key_to_card[key] = card_row
-
-        # dependency links
         for dep in task.get("needs") or []:
             dep_row = key_to_card[dep]
             service.add_link(conn, actor, int(card_row["id"]), int(dep_row["id"]), "needs")
-
-        # nested verification child
-        verify_label = f"seed:{key}:verify"
-        verify_title = f"Verify: {task['title']}"
-        verify_existing = _find_review_child(conn, board_id, int(card_row["id"]), verify_label)
-        if verify_existing is not None:
-            verify_row = verify_existing
-            skipped_verify += 1
-        else:
-            v_labels = ["verification", verify_label]
-            v_status = "Ready" if card_row["status"] == "Done" else "Backlog"
-            verify_card = service.create_card(
-                conn,
-                actor,
-                board_id,
-                title=verify_title,
-                description=_verification_description(task, int(card_row["id"])),
-                status=v_status,
-                priority=int(task.get("priority", 0)),
-                labels=v_labels,
-                parent_card_id=int(card_row["id"]),
-            )
-            verify_row = conn.execute("SELECT * FROM cards WHERE id=?", (int(verify_card["id"]),)).fetchone()
-            created_verify += 1
-        service.add_link(conn, actor, int(verify_row["id"]), int(card_row["id"]), "needs")
-        service.add_link(conn, actor, int(verify_row["id"]), int(card_row["id"]), "review_of")
 
     return {
         "board_id": board_id,
@@ -205,6 +133,4 @@ def import_seed(conn: sqlite3.Connection, actor: sqlite3.Row, seed: dict[str, An
         "tasks": len(seed["tasks"]),
         "created_main": created_main,
         "skipped_main": skipped_main,
-        "created_verify": created_verify,
-        "skipped_verify": skipped_verify,
     }

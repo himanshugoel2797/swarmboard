@@ -4,29 +4,29 @@ Status: seed kit implemented (task 1 of the seed queue). Scope: kanban + discuss
 boards/tasks + attempts/logs attached to tasks. Agent loop/harness and scheduler are separate clients
 of this API. RAG is a derived index on top (not source of truth).
 
-## Implementation status (base vs seed queue)
+## Implementation status (v0.2 redesign)
 
 Implemented in the base seed kit (`swarmboard/`):
-- Schema for all objects below (actors, boards, cards, card_links, comments, channels/messages tables,
-  attempts, events, artifacts, FTS5).
-- REST API for auth/me, boards, cards, atomic claim/heartbeat/release, comments, links, dependency
-  readiness + auto-ready promotion, attempts/events/artifacts/transcript/finish, basic FTS search, stats.
-- Minimal vanilla-JS UI: kanban board, card detail (comments, attempts, artifacts, timeline), search,
-  ready queue, stats, token login.
-- Seed importer + `seeds/seed_tasks.json`: 15 main cards + 15 nested verification child cards, deps,
-  initial Ready/Backlog states; task 1 is pre-completed.
-- Admin CLI (`init`, `bootstrap`, `actor create/rotate/list`, `seed import`, `serve`), minimal
-  stdlib API client + CLI (`client claim-next/brief/attempt/...`), and unit tests.
-- Fresh-install script `deploy/install.sh` wiring service, monitor, backups, seed and tokens.
-- Per-actor bearer-token auth (hashed at rest, token files mode 0600, rotation); justified in README
-  "Authentication model". Worker protocol in `docs/AGENT_PROTOCOL.md`.
+- Schema for all objects below plus verification fields on cards and `session_id` on attempts.
+- REST API: boards/cards, atomic claims/leases, comments/links, dependency readiness + auto-ready,
+  attempts/events/artifacts/transcript, FTS search, stats.
+- **Verification gate**: canonical statuses, finish(succeeded) -> Review only, `POST /api/cards/{id}/verify`
+  by a different actor (not creator/attempt author) -> Done/Ready with recorded evidence; human override
+  logged; permissions/transition enforcement; no verification-child cards.
+- **Auth modes**: default local `--auth none` bound to 127.0.0.1 with `X-Swarmboard-Actor`; opt-in
+  `--auth token` with hashed tokens, rotation/disable, token files; no wildcard CORS; monitor uses
+  read-only DB stats (no admin token).
+- Minimal UI (kanban, card detail with verification actions, search, ready queue, stats).
+- Reference worker adapter (`worker --exec mock|CMD`) + `demo`; stdlib client + CLI (`client ...`);
+  backup/restore including artifacts; `deploy/install.sh` (safe local default demo card, LAN flags),
+  Dockerfile/compose, CI workflow, generic opt-in monitor; fleet specifics under `deploy/fleet/`.
+- Seed importer + `seeds/seed_tasks.json`: 14 tasks (seed kit card Review; v1 runtime/observability
+  Ready; deferred v2 Backlog), no duplicated verification children.
 
-Built by the seed queue (tasks 2–15): full discussion board API/UI, nested kanban UI/rollup/WIP,
-threaded comments/mentions/notifications, rich log viewer/metrics/retention, hardened FTS/reindex,
-RAG/context packs, agent client + CLI, runner loop, dispatcher/scheduler, automatic verification
-workflow, monitoring dashboard, human-priority gateway, planner/capability map, self-hosting test.
-The seed cards in the board are the source of truth for task acceptance criteria; the endpoint list
-below is the target contract (some endpoints are intentionally left for those tasks).
+Built by the seed queue: production runner/harness integration, verification UX, attempts/logs UX,
+client hardening, FTS hardening, dispatcher/scheduler, monitoring dashboard, human-priority gateway,
+and deferred v2 items (RAG, discussion board, nested kanban, planner, self-hosting test). The seed
+cards in the board are the source of truth for task acceptance criteria.
 
 ## 1. Core tables (SQLite; JSON REST API)
 
