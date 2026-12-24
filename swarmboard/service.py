@@ -7,6 +7,7 @@ expected client errors. The HTTP layer in api.py is a thin translation layer.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -1385,10 +1386,12 @@ def upload_artifact(
             payload={"artifact_id": artifact_id, "filename": safe, "sha256": sha, "size_bytes": len(data), "kind": kind},
         )
         if kind == "transcript":
+            t_summary = summarize_transcript(data)
             conn.execute(
-                "UPDATE attempts SET transcript_path=?, transcript_sha256=? WHERE id=?",
-                (rel, sha, attempt_id),
+                "UPDATE attempts SET transcript_path=?, transcript_sha256=?, transcript_artifact_id=?, transcript_summary=? WHERE id=?",
+                (rel, sha, artifact_id, t_summary, attempt_id),
             )
+            _fts_set(conn, "attempt", attempt_id, f"{attempt['summary'] or ''} {t_summary}".strip())
         row = conn.execute("SELECT * FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
         return _artifact_public(row)
 
@@ -1444,7 +1447,8 @@ def finish_attempt(
             (status, now, summary, status, session_id, steps, attempt_id),
         )
         if summary:
-            _fts_set(conn, "attempt", attempt_id, summary)
+            existing_ts = attempt["transcript_summary"] if "transcript_summary" in attempt.keys() else None
+            _fts_set(conn, "attempt", attempt_id, f"{summary} {existing_ts or ''}".strip())
 
         if card_touchable:
             if release:
@@ -1616,6 +1620,336 @@ def artifact_file(conn: sqlite3.Connection, artifact_id: int, storage_dir: str) 
     if not os.path.isfile(full):
         raise ApiError(404, "artifact_file_missing", "artifact file is missing from storage")
     return _artifact_public(row), full
+
+
+# ---------------------------------------------------------------------------
+# transcript summaries, log preview, metrics, retention
+
+
+def _transcript_entries(data: bytes) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for raw in data.decode("utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            obj = {"type": "raw", "line": raw}
+        entries.append(obj if isinstance(obj, dict) else {"type": "raw", "value": obj})
+    return entries
+
+
+def summarize_transcript(data: bytes) -> str:
+    """Heuristic, rebuildable one-line summary of a JSONL attempt transcript."""
+    entries = _transcript_entries(data)
+    stdout = stderr = 0
+    exit_code: Any = None
+    result: dict[str, Any] = {}
+    errors: list[str] = []
+    for e in entries:
+        t = str(e.get("type") or "unknown")
+        if t == "stdout":
+            stdout += 1
+        elif t == "stderr":
+            stderr += 1
+            line = str(e.get("line") or "").strip()
+            if line:
+                errors.append(line)
+        elif t == "exit":
+            exit_code = e.get("code")
+        elif t == "result" and isinstance(e.get("result"), dict):
+            result = e["result"]
+    parts = [f"{len(entries)} lines", f"stdout={stdout}", f"stderr={stderr}"]
+    if exit_code is not None:
+        parts.append(f"exit={exit_code}")
+    if result:
+        if result.get("status"):
+            parts.append(f"status={result['status']}")
+        if result.get("session_id"):
+            parts.append(f"session={result['session_id']}")
+        if result.get("steps") is not None:
+            parts.append(f"steps={result['steps']}")
+        try:
+            pt = int(result.get("prompt_tokens") or 0)
+            ct = int(result.get("completion_tokens") or 0)
+        except (TypeError, ValueError):
+            pt = ct = 0
+        if pt or ct:
+            parts.append(f"tokens={pt}+{ct}")
+        if result.get("summary"):
+            parts.append("result: " + str(result["summary"])[:160].replace("\n", " "))
+    if errors:
+        parts.append("stderr: " + " | ".join(errors[-2:])[:200])
+    return "; ".join(parts)[:1000]
+
+
+def _transcript_artifact_row(conn: sqlite3.Connection, attempt: sqlite3.Row) -> sqlite3.Row | None:
+    aid = attempt["transcript_artifact_id"] if "transcript_artifact_id" in attempt.keys() else None
+    if aid is not None:
+        row = conn.execute("SELECT * FROM artifacts WHERE id=?", (int(aid),)).fetchone()
+        if row is not None:
+            return row
+    return conn.execute(
+        "SELECT * FROM artifacts WHERE attempt_id=? AND kind='transcript' ORDER BY id DESC LIMIT 1",
+        (int(attempt["id"]),),
+    ).fetchone()
+
+
+def rebuild_transcript_summary(conn: sqlite3.Connection, attempt_id: int, storage_dir: str) -> dict[str, Any]:
+    attempt = _get_attempt_row(conn, attempt_id)
+    art = _transcript_artifact_row(conn, attempt)
+    if art is None:
+        raise ApiError(404, "transcript_not_found", f"attempt {attempt_id} has no transcript artifact")
+    with db.transaction(conn):
+        _, full = artifact_file(conn, int(art["id"]), storage_dir)
+        with open(full, "rb") as fh:
+            data = fh.read()
+        summary = summarize_transcript(data)
+        sha = hashlib.sha256(data).hexdigest()
+        conn.execute(
+            "UPDATE attempts SET transcript_path=?, transcript_sha256=?, transcript_artifact_id=?, transcript_summary=? WHERE id=?",
+            (art["storage_path"], sha, int(art["id"]), summary, attempt_id),
+        )
+        _fts_set(conn, "attempt", attempt_id, f"{attempt['summary'] or ''} {summary}".strip())
+        _log_event(
+            conn,
+            card_id=int(attempt["card_id"]),
+            attempt_id=attempt_id,
+            actor_id=None,
+            type_="transcript_summary_rebuilt",
+            payload={"artifact_id": int(art["id"]), "sha256": sha, "summary": summary},
+        )
+        return _attempt_public(_get_attempt_row(conn, attempt_id))
+
+
+def transcript_preview(conn: sqlite3.Connection, attempt_id: int, storage_dir: str, limit: int = 200) -> dict[str, Any]:
+    attempt = _get_attempt_row(conn, attempt_id)
+    art = _transcript_artifact_row(conn, attempt)
+    if art is None:
+        raise ApiError(404, "transcript_not_found", f"attempt {attempt_id} has no transcript artifact")
+    meta, full = artifact_file(conn, int(art["id"]), storage_dir)
+    with open(full, "rb") as fh:
+        data = fh.read()
+    entries = _transcript_entries(data)
+    limit = max(1, min(int(limit), 2000))
+    clipped: list[dict[str, Any]] = []
+    for e in entries[:limit]:
+        item = dict(e)
+        if isinstance(item.get("line"), str) and len(item["line"]) > 2000:
+            item["line"] = item["line"][:2000] + "..."
+        clipped.append(item)
+    return {
+        "attempt_id": attempt_id,
+        "artifact_id": int(art["id"]),
+        "filename": art["filename"],
+        "sha256": meta.get("sha256"),
+        "size_bytes": meta.get("size_bytes"),
+        "summary": attempt["transcript_summary"] if "transcript_summary" in attempt.keys() else None,
+        "total_lines": len(entries),
+        "lines": clipped,
+    }
+
+
+def _attempt_duration(a: sqlite3.Row | dict[str, Any]) -> float | None:
+    started = a["started_at"] if not isinstance(a, dict) else a.get("started_at")
+    ended = a["ended_at"] if not isinstance(a, dict) else a.get("ended_at")
+    if started is None or ended is None:
+        return None
+    try:
+        return max(0.0, float(ended) - float(started))
+    except (TypeError, ValueError):
+        return None
+
+
+def _aggregate_metrics(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    by_status: dict[str, int] = {}
+    tokens_prompt = tokens_completion = 0
+    cost = 0.0
+    durations: list[float] = []
+    by_runner: dict[str, dict[str, Any]] = {}
+    by_model: dict[str, dict[str, Any]] = {}
+
+    def _bucket(table: dict[str, dict[str, Any]], key: str) -> dict[str, Any]:
+        if key not in table:
+            table[key] = {
+                "attempts": 0,
+                "by_status": {},
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost_usd": 0.0,
+                "total_seconds": 0.0,
+                "duration_count": 0,
+                "avg_seconds": None,
+            }
+        return table[key]
+
+    for r in rows:
+        status = str(r["status"] or "unknown")
+        by_status[status] = by_status.get(status, 0) + 1
+        pt = int(r["prompt_tokens"] or 0)
+        ct = int(r["completion_tokens"] or 0)
+        c = float(r["cost_usd"] or 0.0)
+        tokens_prompt += pt
+        tokens_completion += ct
+        cost += c
+        d = _attempt_duration(r)
+        if d is not None:
+            durations.append(d)
+        for table, raw_key in ((by_runner, r["runner"]), (by_model, r["model"])):
+            key = str(raw_key) if raw_key else "(unset)"
+            b = _bucket(table, key)
+            b["attempts"] += 1
+            b["by_status"][status] = b["by_status"].get(status, 0) + 1
+            b["prompt_tokens"] += pt
+            b["completion_tokens"] += ct
+            b["cost_usd"] += c
+            if d is not None:
+                b["total_seconds"] += d
+                b["duration_count"] += 1
+    for table in (by_runner, by_model):
+        for b in table.values():
+            if b["duration_count"]:
+                b["avg_seconds"] = b["total_seconds"] / b["duration_count"]
+    return {
+        "attempts_total": len(rows),
+        "attempts_by_status": by_status,
+        "running_attempts": by_status.get("running", 0),
+        "tokens": {"prompt": tokens_prompt, "completion": tokens_completion, "total": tokens_prompt + tokens_completion},
+        "cost_usd": cost,
+        "latency_seconds": {
+            "count": len(durations),
+            "total": sum(durations),
+            "avg": (sum(durations) / len(durations)) if durations else None,
+            "max": max(durations) if durations else None,
+        },
+        "by_runner": by_runner,
+        "by_model": by_model,
+    }
+
+
+def get_metrics(conn: sqlite3.Connection, board_id: int | None = None) -> dict[str, Any]:
+    if board_id is not None:
+        _get_board_row(conn, int(board_id))
+        rows = conn.execute(
+            """SELECT a.* FROM attempts a JOIN cards c ON c.id=a.card_id
+               WHERE c.board_id=? ORDER BY a.id""",
+            (int(board_id),),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM attempts ORDER BY id").fetchall()
+    out = _aggregate_metrics(rows)
+    out["scope"] = {"board_id": int(board_id) if board_id is not None else None}
+    return out
+
+
+def get_card_metrics(conn: sqlite3.Connection, card_id: int) -> dict[str, Any]:
+    _get_card_row(conn, card_id)
+    rows = conn.execute("SELECT * FROM attempts WHERE card_id=? ORDER BY id", (int(card_id),)).fetchall()
+    agg = _aggregate_metrics(rows)
+    attempts = []
+    for r in rows:
+        d = _attempt_duration(r)
+        attempts.append(
+            {
+                "attempt_id": int(r["id"]),
+                "status": r["status"],
+                "runner": r["runner"],
+                "model": r["model"],
+                "session_id": r["session_id"],
+                "started_at": r["started_at"],
+                "ended_at": r["ended_at"],
+                "duration_seconds": d,
+                "prompt_tokens": int(r["prompt_tokens"] or 0),
+                "completion_tokens": int(r["completion_tokens"] or 0),
+                "cost_usd": float(r["cost_usd"] or 0.0),
+                "steps": r["steps"] if "steps" in r.keys() else None,
+                "summary": r["summary"],
+                "transcript_summary": r["transcript_summary"] if "transcript_summary" in r.keys() else None,
+            }
+        )
+    out = {"card_id": int(card_id), "attempts": attempts}
+    out.update(agg)
+    return out
+
+
+def cleanup_artifacts(
+    conn: sqlite3.Connection,
+    storage_dir: str,
+    older_than_days: float,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Retention cleanup: delete artifact files/rows older than the cutoff (raw transcripts included).
+
+    Attempt summaries/checksums and events are kept; only the artifact file + row are removed.
+    Transcript artifact refs on attempts are cleared but transcript_sha256/transcript_summary stay.
+    """
+    try:
+        days = float(older_than_days)
+    except (TypeError, ValueError):
+        raise ApiError(400, "invalid_retention", "older_than_days must be a number")
+    if days <= 0:
+        raise ApiError(400, "invalid_retention", "older_than_days must be > 0")
+    cutoff = db.now() - days * 86400.0
+    rows = conn.execute("SELECT * FROM artifacts WHERE created_at < ? ORDER BY id", (cutoff,)).fetchall()
+    base = os.path.realpath(storage_dir)
+    removed: list[dict[str, Any]] = []
+    total_bytes = 0
+    with db.transaction(conn):
+        for row in rows:
+            full = os.path.realpath(os.path.join(base, row["storage_path"]))
+            if os.path.commonpath([base, full]) != base:
+                continue
+            if not dry_run:
+                try:
+                    if os.path.isfile(full):
+                        os.unlink(full)
+                except OSError:
+                    pass
+                conn.execute("DELETE FROM artifacts WHERE id=?", (int(row["id"]),))
+                _fts_set(conn, "artifact", int(row["id"]), "")
+                if row["kind"] == "transcript":
+                    conn.execute(
+                        "UPDATE attempts SET transcript_artifact_id=NULL, transcript_path=NULL WHERE transcript_artifact_id=?",
+                        (int(row["id"]),),
+                    )
+                if row["card_id"] is not None:
+                    _log_event(
+                        conn,
+                        card_id=int(row["card_id"]),
+                        attempt_id=row["attempt_id"],
+                        actor_id=None,
+                        type_="artifact_pruned",
+                        payload={
+                            "artifact_id": int(row["id"]),
+                            "filename": row["filename"],
+                            "kind": row["kind"],
+                            "sha256": row["sha256"],
+                            "size_bytes": row["size_bytes"],
+                        },
+                    )
+            total_bytes += int(row["size_bytes"] or 0)
+            removed.append(
+                {
+                    "id": int(row["id"]),
+                    "card_id": row["card_id"],
+                    "attempt_id": row["attempt_id"],
+                    "filename": row["filename"],
+                    "kind": row["kind"],
+                    "size_bytes": row["size_bytes"],
+                    "sha256": row["sha256"],
+                    "created_at": row["created_at"],
+                }
+            )
+    return {
+        "older_than_days": days,
+        "cutoff": cutoff,
+        "dry_run": bool(dry_run),
+        "count": len(removed),
+        "bytes": total_bytes,
+        "artifacts": removed,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1795,4 +2129,5 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
             "in_review": in_review,
             "avg_time_in_review_seconds": avg_review_age,
         },
+        "metrics": get_metrics(conn),
     }

@@ -328,19 +328,37 @@
 
   function attemptsHtml(card) {
     if (!card.attempts || !card.attempts.length) return '<div class="muted small">No attempts yet.</div>';
+    const allEvents = card.events || [];
     return card.attempts.map((a) => {
       const transcript = (card.artifacts || []).find((ar) => ar.attempt_id === a.id && ar.kind === 'transcript');
       const duration = a.ended_at ? Math.round(a.ended_at - a.started_at) + 's' : 'running';
+      const evs = allEvents.filter((ev) => ev.attempt_id === a.id);
+      const evHtml = evs.length
+        ? evs.slice().reverse().map((ev) => '<div class="event-row"><span class="event-time">' + esc(fmtTime(ev.created_at)) + '</span><span class="event-type">' + esc(ev.type) + '</span><span class="event-payload">' + esc(JSON.stringify(ev.payload)) + '</span></div>').join('')
+        : '<div class="muted small">No events recorded.</div>';
+      const tokens = (a.prompt_tokens || 0) + '+' + (a.completion_tokens || 0);
       return '<div class="attempt">' +
         '<div class="attempt-head">' +
           '<b>#' + a.id + '</b>' +
           '<span class="badge">' + esc(a.status) + '</span>' +
-          '<span class="muted small">' + esc(a.runner || 'runner') + (a.model ? ' · ' + esc(a.model) : '') + ' · ' + duration + '</span>' +
-          '<span class="badge">' + a.prompt_tokens + '+' + a.completion_tokens + ' tok</span>' +
+          '<span class="muted small">' + esc(a.runner || 'runner') + (a.model ? ' / ' + esc(a.model) : '') + ' / ' + duration + '</span>' +
+          '<span class="badge">' + tokens + ' tok</span>' +
           (a.cost_usd ? '<span class="badge">$' + Number(a.cost_usd).toFixed(4) + '</span>' : '') +
-          (transcript ? '<button class="ghost small" data-download-artifact="' + transcript.id + '" data-filename="' + esc(transcript.filename) + '">transcript</button>' : '') +
+          (a.steps != null ? '<span class="badge">' + a.steps + ' steps</span>' : '') +
+          (transcript ? '<button class="ghost small" data-download-artifact="' + transcript.id + '" data-filename="' + esc(transcript.filename) + '">transcript download</button>' : '') +
+        '</div>' +
+        '<div class="muted small">' +
+          (a.session_id ? 'session: <span class="mono">' + esc(a.session_id) + '</span> / ' : '') +
+          'started ' + esc(fmtTime(a.started_at)) + (a.ended_at ? ' / ended ' + esc(fmtTime(a.ended_at)) : '') +
+          (a.budget_seconds != null ? ' / budget ' + esc(fmtDuration(a.budget_seconds)) : '') +
+          (a.max_steps != null ? ' / max steps ' + a.max_steps : '') +
         '</div>' +
         (a.summary ? '<div class="attempt-summary">' + esc(a.summary) + '</div>' : '') +
+        (a.transcript_summary ? '<div class="muted small">Transcript summary: ' + esc(a.transcript_summary) + '</div>' : '') +
+        '<details class="attempt-logs" style="margin-top:6px"><summary class="small">Events (' + evs.length + ')' + (transcript ? ' + transcript preview' : '') + '</summary>' +
+          '<div style="margin-top:6px">' + evHtml + '</div>' +
+          (transcript ? '<div style="margin-top:6px"><button class="ghost small" data-transcript-preview="' + a.id + '">Load transcript preview</button><pre class="pre" id="transcript-preview-' + a.id + '" style="max-height:260px;overflow:auto;margin-top:6px"></pre></div>' : '') +
+        '</details>' +
         '</div>';
     }).join('');
   }
@@ -350,8 +368,8 @@
     return card.artifacts.map((ar) =>
       '<div class="list-row">' +
         '<div class="grow">' +
-          '<div><b>' + esc(ar.filename) + '</b> <span class="badge">' + esc(ar.kind) + '</span> <span class="muted small">' + fmtBytes(ar.size_bytes) + '</span></div>' +
-          '<div class="mono muted">sha256 ' + esc((ar.sha256 || '').slice(0, 24)) + '…' + (ar.attempt_id ? ' · attempt #' + ar.attempt_id : '') + '</div>' +
+          '<div><b>' + esc(ar.filename) + '</b> <span class="badge">' + esc(ar.kind) + '</span> <span class="muted small">' + fmtBytes(ar.size_bytes) + '</span>' + (ar.attempt_id ? ' <span class="muted small">attempt #' + ar.attempt_id + '</span>' : '') + '</div>' +
+          '<div class="mono muted" title="' + esc(ar.sha256 || '') + '">sha256 ' + esc((ar.sha256 || '').slice(0, 32)) + (ar.sha256 && ar.sha256.length > 32 ? '...' : '') + '</div>' +
         '</div>' +
         '<button class="ghost small" data-download-artifact="' + ar.id + '" data-filename="' + esc(ar.filename) + '">download</button>' +
       '</div>'
@@ -459,7 +477,7 @@
             '</form>' +
           '</div>' +
           '<div class="panel"><h2>Attempts (' + card.attempts.length + ')</h2>' + attemptsHtml(card) + '</div>' +
-          '<div class="panel"><h2>Artifacts (' + card.artifacts.length + ')</h2>' + artifactsHtml(card) + '</div>' +
+          '<div class="panel"><h2>Artifact manifest (' + card.artifacts.length + ')</h2>' + artifactsHtml(card) + '</div>' +
         '</div>' +
         '<div>' +
           '<div class="panel"><h2>Details</h2>' +
@@ -664,18 +682,31 @@
     state.view = { type: 'stats' };
     renderBoardList();
     const content = $('#content');
-    content.innerHTML = '<div class="muted">Loading stats…</div>';
+    content.innerHTML = '<div class="muted">Loading stats.</div>';
     try {
       const s = await api('/api/stats');
       state.stats = s;
       renderSidebarStats(s);
       const statusRows = Object.keys(s.cards_by_status || {}).map((k) => '<tr><td>' + esc(k) + '</td><td>' + s.cards_by_status[k] + '</td></tr>').join('');
       const attemptRows = Object.keys(s.attempts_by_status || {}).map((k) => '<tr><td>' + esc(k) + '</td><td>' + s.attempts_by_status[k] + '</td></tr>').join('');
+      const m = s.metrics || {};
+      const metricTable = (title, rows) => '<div class="panel"><h2>' + title + '</h2><table class="kv"><thead><tr><th>name</th><th>attempts</th><th>ok/fail</th><th>tokens</th><th>cost</th><th>avg dur</th></tr></thead><tbody>' +
+        (Object.keys(rows || {}).length
+          ? Object.keys(rows).sort().map((k) => {
+              const b = rows[k];
+              const ok = (b.by_status || {}).succeeded || 0;
+              const fail = b.attempts - ok;
+              return '<tr><td>' + esc(k) + '</td><td>' + b.attempts + '</td><td>' + ok + '/' + fail + '</td><td>' + (b.prompt_tokens || 0) + '+' + (b.completion_tokens || 0) + '</td><td>$' + Number(b.cost_usd || 0).toFixed(4) + '</td><td>' + esc(fmtDuration(b.avg_seconds)) + '</td></tr>';
+            }).join('')
+          : '<tr><td class="muted" colspan="6">No attempts</td></tr>') + '</tbody></table></div>';
+      const lat = m.latency_seconds || {};
       content.innerHTML =
         '<div class="view-header"><div><h1>Stats</h1><div class="sub">Derived from the ledger (cards, claims, attempts, events, artifacts).</div></div></div>' +
         '<div class="grid-2"><div>' +
           '<div class="panel"><h2>Cards by status</h2><table class="kv"><tbody>' + (statusRows || '<tr><td class="muted">No cards</td></tr>') + '</tbody></table></div>' +
           '<div class="panel"><h2>Attempts by status</h2><table class="kv"><tbody>' + (attemptRows || '<tr><td class="muted">No attempts</td></tr>') + '</tbody></table></div>' +
+          metricTable('Metrics by runner', m.by_runner) +
+          metricTable('Metrics by model', m.by_model) +
         '</div><div>' +
           '<div class="panel"><h2>Overview</h2><dl class="kv">' +
             '<dt>Boards</dt><dd>' + s.boards + '</dd>' +
@@ -687,6 +718,8 @@
             '<dt>Prompt tokens</dt><dd>' + (s.tokens.prompt || 0) + '</dd>' +
             '<dt>Completion tokens</dt><dd>' + (s.tokens.completion || 0) + '</dd>' +
             '<dt>Cost (USD)</dt><dd>$' + Number(s.tokens.cost_usd || 0).toFixed(4) + '</dd>' +
+            '<dt>Avg attempt duration</dt><dd>' + esc(fmtDuration(lat.avg)) + '</dd>' +
+            '<dt>Max attempt duration</dt><dd>' + esc(fmtDuration(lat.max)) + '</dd>' +
             '<dt>Comments</dt><dd>' + s.comments + '</dd>' +
             '<dt>Events</dt><dd>' + s.events + '</dd>' +
             '<dt>Artifacts</dt><dd>' + s.artifacts + '</dd>' +
@@ -818,9 +851,30 @@
         else if (btn.dataset.view === 'stats') openStats();
       });
     });
-    $('#content').addEventListener('click', (e) => {
+    $('#content').addEventListener('click', async (e) => {
       const dlBtn = e.target.closest('[data-download-artifact]');
       if (dlBtn) { e.preventDefault(); downloadArtifact(Number(dlBtn.dataset.downloadArtifact), dlBtn.dataset.filename); return; }
+      const tpBtn = e.target.closest('[data-transcript-preview]');
+      if (tpBtn) {
+        e.preventDefault();
+        const aid = Number(tpBtn.dataset.transcriptPreview);
+        const pre = document.getElementById('transcript-preview-' + aid);
+        if (!pre) return;
+        pre.textContent = 'Loading transcript...';
+        try {
+          const data = await api('/api/attempts/' + aid + '/transcript/preview?limit=200');
+          const lines = (data.lines || []).map((entry) => {
+            if (entry.line !== undefined) return '[' + (entry.type || 'log') + '] ' + entry.line;
+            if (entry.type === 'exit') return '[exit] code=' + entry.code;
+            if (entry.type === 'result') return '[result] ' + JSON.stringify(entry.result || {});
+            return JSON.stringify(entry);
+          });
+          pre.textContent = (data.summary ? 'Summary: ' + data.summary + '\n' : '') + (lines.length ? lines.join('\n') : '(empty transcript)');
+        } catch (err) {
+          pre.textContent = 'error: ' + err.message;
+        }
+        return;
+      }
       const openCardBtn = e.target.closest('[data-open-card]');
       if (openCardBtn) { e.preventDefault(); openCard(Number(openCardBtn.dataset.openCard)); return; }
       const addBtn = e.target.closest('[data-add-status]');

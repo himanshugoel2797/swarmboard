@@ -362,6 +362,11 @@ class Handler(BaseHTTPRequestHandler):
             self._auth()
             return self._send_json(200, {"events": service.list_events(conn, int(m.group(1)), limit=_q_int(q, "limit", 200) or 200)})
 
+        m = re.match(r"^/api/cards/(\d+)/metrics$", path)
+        if m and method == "GET":
+            self._auth()
+            return self._send_json(200, service.get_card_metrics(conn, int(m.group(1))))
+
         m = re.match(r"^/api/cards/(\d+)/verify$", path)
         if m and method == "POST":
             actor = self._auth()
@@ -413,6 +418,21 @@ class Handler(BaseHTTPRequestHandler):
                 conn, actor, attempt_id, filename, "application/x-ndjson", data, self.server.storage_dir, kind="transcript"
             )
             return self._send_json(201, artifact)
+
+        m = re.match(r"^/api/attempts/(\d+)/transcript/preview$", path)
+        if m and method == "GET":
+            self._auth()
+            return self._send_json(
+                200,
+                service.transcript_preview(
+                    conn, int(m.group(1)), self.server.storage_dir, limit=_q_int(q, "limit", 200) or 200
+                ),
+            )
+
+        m = re.match(r"^/api/attempts/(\d+)/summary/rebuild$", path)
+        if m and method == "POST":
+            self._auth()
+            return self._send_json(200, service.rebuild_transcript_summary(conn, int(m.group(1)), self.server.storage_dir))
 
         m = re.match(r"^/api/attempts/(\d+)/finish$", path)
         if m and method == "POST":
@@ -477,5 +497,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats" and method == "GET":
             self._auth()
             return self._send_json(200, service.get_stats(conn))
+
+        if path == "/api/metrics" and method == "GET":
+            self._auth()
+            return self._send_json(200, service.get_metrics(conn, board_id=_q_int(q, "board")))
 
         raise ApiError(404, "not_found", f"no API route for {method} {path}")
