@@ -819,6 +819,8 @@
       });
     });
     $('#content').addEventListener('click', (e) => {
+      const dlBtn = e.target.closest('[data-download-artifact]');
+      if (dlBtn) { e.preventDefault(); downloadArtifact(Number(dlBtn.dataset.downloadArtifact), dlBtn.dataset.filename); return; }
       const openCardBtn = e.target.closest('[data-open-card]');
       if (openCardBtn) { e.preventDefault(); openCard(Number(openCardBtn.dataset.openCard)); return; }
       const addBtn = e.target.closest('[data-add-status]');
@@ -826,8 +828,6 @@
       if (e.target.closest('#new-card-top')) { openNewCardModal(state.currentBoard.id, state.currentBoard.columns[0] || 'Backlog'); return; }
       const subBtn = e.target.closest('[data-subboard]');
       if (subBtn) { openBoard(Number(subBtn.dataset.subboard)); return; }
-      const dlBtn = e.target.closest('[data-download-artifact]');
-      if (dlBtn) { e.preventDefault(); downloadArtifact(Number(dlBtn.dataset.downloadArtifact), dlBtn.dataset.filename); return; }
       if (e.target.closest('#back-btn')) {
         const boardId = (state.cardDetail && state.cardDetail.board && state.cardDetail.board.id) || state.view.boardId;
         if (boardId) openBoard(boardId);
