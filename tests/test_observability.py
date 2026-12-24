@@ -195,5 +195,19 @@ class ObservabilityTest(unittest.TestCase):
         self.assertIn("would delete 0 artifact", buf.getvalue())
 
 
+    def test_reindex_keeps_transcript_summary_searchable(self):
+        card = self.admin_c.create_card(self.board["id"], "Transcript summary card", status="Ready")
+        self.worker_c.claim(card["id"])
+        attempt = self.worker_c.start_attempt(card["id"], runner="test")
+        transcript = b'{"type":"stderr","line":"uniquetranscriptterm"}\n{"type":"exit","code":0}\n'
+        self.worker_c.upload_transcript(attempt["id"], transcript)
+        self.worker_c.finish_attempt(attempt["id"], "succeeded", summary="plain summary")
+        self.assertTrue(any(h["kind"] == "attempt" for h in self.admin_c.search("uniquetranscriptterm")))
+        # rebuild from source tables must keep transcript_summary in the attempt FTS body
+        counts = service.reindex_fts(self.conn)
+        self.assertGreaterEqual(counts["attempt"], 1)
+        self.assertTrue(any(h["kind"] == "attempt" for h in self.admin_c.search("uniquetranscriptterm")))
+
+
 if __name__ == "__main__":
     unittest.main()

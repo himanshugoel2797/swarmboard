@@ -2074,9 +2074,9 @@ def reindex_fts(conn: sqlite3.Connection) -> dict[str, int]:
             if body.strip():
                 conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('comment',?,?)", (row["id"], body))
                 counts["comment"] += 1
-        for row in conn.execute("SELECT id, summary FROM attempts ORDER BY id").fetchall():
-            body = row["summary"] or ""
-            if body.strip():
+        for row in conn.execute("SELECT id, summary, transcript_summary FROM attempts ORDER BY id").fetchall():
+            body = f"{row['summary'] or ''} {row['transcript_summary'] or ''}".strip()
+            if body:
                 conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('attempt',?,?)", (row["id"], body))
                 counts["attempt"] += 1
         for row in conn.execute("SELECT id, filename, kind FROM artifacts ORDER BY id").fetchall():
