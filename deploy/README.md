@@ -10,7 +10,7 @@ sudo ./deploy/install.sh --host 0.0.0.0 --port 8765 --auth token \
 
 Creates:
 - `/opt/swarmboard` (code), `/var/lib/swarmboard/{swarmboard.db,storage,workspaces,tokens}`, `/var/backups/swarmboard`
-- `/etc/swarmboard/config.json` (640 root:swarmboard), `/etc/swarmboard/operator.token` (640 root:swarmboard)
+- `/etc/swarmboard/config.json` (600 root:root), `/etc/swarmboard/operator.token` (600 root:root)
 - systemd `swarmboard.service` (API/UI + proxy + agents) and `swarmboard-backup.timer` (daily backup, keep 14)
 
 Worker identities: `builder-*.token` / `reviewer-*.token` in `/var/lib/swarmboard/tokens/`, registered in config `agents.workers`.

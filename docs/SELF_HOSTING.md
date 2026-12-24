@@ -13,7 +13,7 @@ Worker tokens are written next to the operator token (`builder-N.token`, `review
 
 ## Fleet/LXC install
 
-`deploy/install.sh` (as root) installs code to `/opt/swarmboard`, user `swarmboard`, data `/var/lib/swarmboard` (DB, storage, workspaces, tokens), config `/etc/swarmboard/config.json`, operator token `/etc/swarmboard/operator.token` (640 root:swarmboard), systemd `swarmboard.service` (API/UI + proxy + agents), and `swarmboard-backup.timer` (daily 03:15, keeps 14). Example:
+`deploy/install.sh` (as root) installs code to `/opt/swarmboard`, user `swarmboard`, data `/var/lib/swarmboard` (DB, storage, workspaces, tokens), config `/etc/swarmboard/config.json`, operator token `/etc/swarmboard/operator.token` (600 root:root), systemd `swarmboard.service` (API/UI + proxy + agents), and `swarmboard-backup.timer` (daily 03:15, keeps 14). Example:
 
 ```bash
 sudo ./deploy/install.sh --host 0.0.0.0 --port 8765 --auth token \

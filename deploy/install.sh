@@ -141,10 +141,10 @@ INIT_ARGS=(init --config "$CONFIG" --operator-token-file "$OP_TOKEN_TMP" --creat
 [ "$DEMO_DATA" = "1" ] && INIT_ARGS+=(--demo-data)
 runuser -u "$SERVICE_USER" -- sh -c "cd '$INSTALL_DIR' && python3 -m swarmboard ${INIT_ARGS[*]}" >/dev/null
 if [ -f "$OP_TOKEN_TMP" ]; then
-  install -o root -g "$SERVICE_USER" -m 640 "$OP_TOKEN_TMP" "$OP_TOKEN"
+  install -o root -g root -m 600 "$OP_TOKEN_TMP" "$OP_TOKEN"
   rm -f "$OP_TOKEN_TMP"
 fi
-if [ -f "$OP_TOKEN" ]; then chown root:"$SERVICE_USER" "$OP_TOKEN"; chmod 640 "$OP_TOKEN"; fi
+if [ -f "$OP_TOKEN" ]; then chown root:root "$OP_TOKEN"; chmod 600 "$OP_TOKEN"; fi
 # move worker/reviewer token files into $DATA_DIR/tokens
 if [ -d "$ETC_DIR" ]; then
   for f in "$ETC_DIR"/builder-*.token "$ETC_DIR"/reviewer-*.token "$ETC_DIR"/planner-*.token; do
@@ -225,7 +225,7 @@ swarmboard v7 is installed and healthy.
   Config:         $CONFIG
   Database:       $DB_PATH
   Proxy:          $URL_HOST/v1 -> $UPSTREAM
-  Operator token: $OP_TOKEN (mode 640 root:$SERVICE_USER — deliver privately, then consider rotating)
+  Operator token: $OP_TOKEN (mode 600 root:root — deliver privately, then consider rotating)
   Worker tokens:  $DATA_DIR/tokens/ (builder-*.token, reviewer-*.token, planner-*.token)
   Service:        systemctl status swarmboard.service
   Backups:        systemctl list-timers | grep swarmboard ; ls $BACKUP_DIR

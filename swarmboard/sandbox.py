@@ -178,11 +178,14 @@ def build_bwrap_argv(bwrap: str, command: str, workspace: str, config: SandboxCo
     if config.workspace_root:
         root = os.path.realpath(config.workspace_root)
         if root not in ("/", "/tmp", "/proc", "/dev") and (ws == root or ws.startswith(root + os.sep)):
-            # mask the whole workspace root so sibling workspaces/attempts/storage are not readable
-            argv += ["--tmpfs", root]
-            rel_parent = os.path.relpath(os.path.dirname(ws), root)
+            # Mask the data directory that contains the workspace root (e.g. /var/lib/swarmboard:
+            # DB, artifact storage, tokens, sibling workspaces/attempts) so the sandbox only sees its workspace.
+            parent = os.path.dirname(root)
+            mask = parent if parent not in ("/", "", "/tmp", "/proc", "/dev") else root
+            argv += ["--tmpfs", mask]
+            rel_parent = os.path.relpath(os.path.dirname(ws), mask)
             if rel_parent not in (".", ""):
-                cur = root
+                cur = mask
                 for part in rel_parent.split(os.sep):
                     cur = os.path.join(cur, part)
                     argv += ["--dir", cur]
@@ -190,6 +193,8 @@ def build_bwrap_argv(bwrap: str, command: str, workspace: str, config: SandboxCo
             bound = True
     if not bound:
         argv += ["--bind", ws, ws]
+    if os.path.isdir("/etc/swarmboard"):
+        argv += ["--tmpfs", "/etc/swarmboard"]
     argv += ["--chdir", ws]
     if config.network == "none":
         argv.append("--unshare-net")
