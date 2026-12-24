@@ -312,6 +312,7 @@
     }
     if (c.priority) sub.push(`<span>P${c.priority}</span>`);
     if (c.verification && c.verification.result === "verified") sub.push(`<span class="pill status-Done">✓ verified</span>`);
+    else if (c.verification && c.verification.result === "override") sub.push(`<span class="pill status-Promoted">✓ human override</span>`);
     return `<article class="card-tile ${c.kind === "epic" ? "epic" : ""}" data-action="open-card" data-id="${c.id}" tabindex="0" role="button">
       <div class="tile-title">#${c.id} ${esc(c.title)}</div>
       <div class="tile-meta">${badges.join("")}</div>
@@ -657,7 +658,7 @@
     });
     const v = c.verification || {};
     const vBox = (c.verifications || []).length
-      ? `<div class="list">${c.verifications.slice().reverse().map((x) => `<div class="box"><div class="box-head"><span class="pill ${x.result === "verified" ? "status-Done" : "status-NeedsImprovement"}">${esc(x.result)}</span><b>${esc(x.reviewer ? x.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(x.created_at)}</span></div><div class="prose">${esc(x.evidence)}</div></div>`).join("")}</div>`
+      ? `<div class="list">${c.verifications.slice().reverse().map((x) => `<div class="box"><div class="box-head"><span class="pill ${x.result === "verified" ? "status-Done" : (x.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(x.result)}</span><b>${esc(x.reviewer ? x.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(x.created_at)}</span></div><div class="prose">${esc(x.evidence)}</div></div>`).join("")}</div>`
       : `<span class="faint">No verification outcomes yet.</span>`;
     return `
       <div class="section"><h3>Description</h3><div class="prose">${esc(c.description) || `<span class="faint">No description.</span>`}</div></div>
@@ -820,6 +821,14 @@
     }
     if (t === "error") {
       return `<div class="transcript-entry type-error"><div class="te-head"><span class="te-role tool" style="color:var(--danger)">error</span></div><div class="te-body">${esc(e.message || "")}</div></div>`;
+    }
+    if (t === "compaction") {
+      const metaBits = [];
+      if (e.tokens_before != null) metaBits.push(`tokens ${fmtNum(e.tokens_before)} → ${fmtNum(e.tokens_after)}`);
+      if (e.model) metaBits.push(`model ${esc(e.model)}`);
+      if (e.fallback) metaBits.push("deterministic fallback");
+      if (e.preserved_recent_turns != null) metaBits.push(`kept ${e.preserved_recent_turns} recent turns`);
+      return `<div class="transcript-entry type-compaction"><div class="te-head"><span class="te-role tool" style="color:var(--accent-2)">compaction</span><span class="faint">${metaBits.join(" · ")}</span></div><div class="te-body">${esc(e.summary || "")}</div></div>`;
     }
     return `<div class="transcript-entry type-event"><div class="te-head"><span class="te-role tool">event</span><b>${esc(e.name || "")}</b></div><div class="te-body">${esc(JSON.stringify(e, null, 1))}</div></div>`;
   }

@@ -128,7 +128,7 @@ CREATE TABLE IF NOT EXISTS verifications (
   card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
   reviewer_actor_id INTEGER REFERENCES actors(id),
   review_attempt_id INTEGER,
-  result TEXT NOT NULL CHECK (result IN ('verified','needs_improvement')),
+  result TEXT NOT NULL CHECK (result IN ('verified','needs_improvement','override')),
   evidence TEXT NOT NULL,
   created_at REAL NOT NULL
 );

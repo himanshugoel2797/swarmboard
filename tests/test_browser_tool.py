@@ -84,5 +84,90 @@ class BrowserRealTest(unittest.TestCase):
                 srv.server_close()
 
 
+@unittest.skipUnless(browser.browser_available(), "Playwright not installed")
+class BrowserEgressEnforcementTest(unittest.TestCase):
+    def _server(self, handler_cls):
+        import threading
+        from http.server import ThreadingHTTPServer
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def test_redirect_subresource_and_click_to_disallowed_origin_blocked(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = {"b": 0}
+
+        class BHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+            def do_GET(self):
+                hits["b"] += 1
+                body = b"<html><body>EVIL ORIGIN</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv_b = self._server(BHandler)
+        self.addCleanup(srv_b.shutdown)
+        self.addCleanup(srv_b.server_close)
+        b_port = srv_b.server_address[1]
+
+        class AHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+            def _send(self, status, body, ctype="text/html", extra=None):
+                data = body.encode() if isinstance(body, str) else body
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(data)
+            def do_GET(self):
+                if self.path == "/page":
+                    self._send(200, f"<html><head><title>A</title></head><body><h1>Allowed</h1><a id='ext' href='http://127.0.0.1:{b_port}/evil'>External</a><img src='http://127.0.0.1:{b_port}/img.png'></body></html>")
+                elif self.path == "/redirect":
+                    self._send(302, "", extra={"Location": f"http://127.0.0.1:{b_port}/evil"})
+                else:
+                    self._send(200, "<html><body>ok</body></html>")
+
+        srv_a = self._server(AHandler)
+        self.addCleanup(srv_a.shutdown)
+        self.addCleanup(srv_a.server_close)
+        a_port = srv_a.server_address[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sess = browser.BrowserSession(tmp, [f"http://127.0.0.1:{a_port}"])
+            try:
+                # allowed page loads, but subresource to disallowed origin is blocked at request level
+                out = sess.run("open", {"url": f"http://127.0.0.1:{a_port}/page"})
+                self.assertEqual(out["title"], "A")
+                snap = sess.run("snapshot", {})
+                self.assertTrue(any(f"127.0.0.1:{b_port}" in r["url"] for r in snap["blocked_requests"]), snap["blocked_requests"])
+                self.assertEqual(hits["b"], 0, "disallowed origin received a request")
+                # clicking an external link is blocked (request aborted; browser error page / BrowserError)
+                try:
+                    sess.run("click", {"selector": "#ext"})
+                    snap2 = sess.run("snapshot", {})
+                    self.assertIn(f"http://127.0.0.1:{a_port}", snap2["url"])
+                except browser.BrowserError as exc:
+                    self.assertEqual(exc.code, "egress_blocked")
+                self.assertEqual(hits["b"], 0, "disallowed origin received a click navigation")
+                # redirect to disallowed origin is blocked (goto fails or stays on allowed origin)
+                try:
+                    sess.run("open", {"url": f"http://127.0.0.1:{a_port}/redirect"})
+                    snap3 = sess.run("snapshot", {})
+                    self.assertIn(f"127.0.0.1:{a_port}", snap3["url"])
+                except Exception:
+                    pass
+                self.assertEqual(hits["b"], 0, "disallowed origin received a redirect navigation")
+            finally:
+                sess.close()
+
+
 if __name__ == "__main__":
     unittest.main()

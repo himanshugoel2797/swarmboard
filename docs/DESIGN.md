@@ -62,8 +62,8 @@ Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`
 ## Workspaces, sandbox, protected paths
 
 - Each attempt runs in a fresh workspace under `storage.workspace_root` (for project repo: worktree/branch per attempt).
-- `sandbox.py`: bubblewrap strong isolation when available (ro-bind `/`, rw workspace, unshare net unless allowlisted, cap-drop ALL, env allowlist, rlimits); otherwise explicit unprivileged-workspace fallback (`strong_isolation=false`, `network_isolated=false`) surfaced in tool status.
-- Protected paths (project `protected_paths` + defaults: verification/acceptance tests, auth/security, budgets/guardrails, CI/config, migrations) require human/maintainer approval to change; the agent loop/tool layer refuses edits to protected paths and flags them for review.
+- `sandbox.py`: bubblewrap strong isolation when available (ro-bind `/`, rw workspace, unshare net unless allowlisted, cap-drop ALL, env allowlist, rlimits); otherwise explicit unprivileged-workspace fallback (`mode="unprivileged"`, `strong_isolation=false`, `network_isolated=false`, notes FALLBACK) surfaced in tool status.
+- Protected paths: base defaults (`.github/workflows/`, `.forgejo/workflows/`) + project `protected_paths` (trusted acceptance/verification tests, auth/security, budgets/guardrails, migrations — configured per project by humans). Enforced in `ToolRegistry`: `write_file`/`edit_file` to protected paths are rejected (`protected_path`); `run_shell` snapshots protected files before the command and reverts any create/modify/delete after (`protected_path_violation`). Protected-path changes go through the human/maintainer merge gate.
 - Browser tool egress allowlist includes the local UI URL; external hosts must be allowlisted.
 
 ## Self-hosting loop (capability, not seed data)

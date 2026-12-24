@@ -306,6 +306,7 @@ class AgentRuntime:
         detail = service.get_card_detail(self.conn, card_id)
         workspace = self._make_workspace(detail, attempt_id)
         role_for_tools = "reviewer" if mode == "review" else "builder"
+        project_info = detail.get("project") or {}
         registry = tools.ToolRegistry(
             self.conn,
             self.actor,
@@ -313,6 +314,7 @@ class AgentRuntime:
             role=role_for_tools,
             sandbox_config=self.cfg.sandbox,
             browser_allowlist=self.cfg.browser_allowlist,
+            protected_paths=list(project_info.get("protected_paths") or []),
         )
         if mode == "review":
             self._materialize_artifacts(detail, workspace)
@@ -369,7 +371,11 @@ class AgentRuntime:
                     )
                     if comp["compacted"]:
                         ev = dict(comp["event"] or {})
-                        ev_entry = {"type": "event", "name": "compaction", **{k: v for k, v in ev.items() if k != "type"}}
+                        ev_entry = {"type": "compaction", **{k: v for k, v in ev.items() if k != "type"}}
+                        if not ev_entry.get("summary"):
+                            ev_entry["summary"] = str(comp.get("summary") or "compacted context")
+                        ev_entry["tokens_before"] = int(ev_entry.get("tokens_before", comp.get("tokens_before", 0)) or 0)
+                        ev_entry["tokens_after"] = int(ev_entry.get("tokens_after", comp.get("tokens_after", 0)) or 0)
                         raw_entries.append(ev_entry)
                         context_entries = comp["entries"]
                         messages = compaction.context_messages(comp)

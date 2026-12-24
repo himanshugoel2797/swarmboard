@@ -19,6 +19,7 @@ import os
 import re
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 
 class BrowserError(Exception):
@@ -75,6 +76,7 @@ class BrowserSession:
         self.console: list[dict[str, str]] = []
         self.page_errors: list[str] = []
         self.screenshots: list[str] = []
+        self.blocked_requests: list[dict[str, str]] = []
 
     # -- lifecycle --------------------------------------------------------
     def _ensure(self) -> None:
@@ -111,9 +113,73 @@ class BrowserSession:
         }
         self._context = self._browser.new_context(**ctx_kwargs)
         self._context.set_default_timeout(self.timeout_ms)
+        # Enforce the egress allowlist on every request (navigations, redirects, subresources, fetch/XHR).
+        self._context.route("**/*", self._route_request)
         self._page = self._context.new_page()
         self._page.on("console", lambda msg: self.console.append({"type": msg.type, "text": msg.text}))
         self._page.on("pageerror", lambda exc: self.page_errors.append(str(exc)))
+
+    def _route_request(self, route: Any) -> None:
+        req = route.request
+        url = req.url
+        try:
+            check_egress(url, self.allowlist)
+        except BrowserError:
+            self.blocked_requests.append({"url": url, "reason": "egress_blocked"})
+            try:
+                route.abort("blockedbyclient")
+            except Exception:
+                pass
+            return
+        # For document navigations, fetch manually (no auto-redirects) so redirect targets can be
+        # checked against the allowlist BEFORE any request is sent to them.
+        if req.is_navigation_request() and req.resource_type == "document":
+            try:
+                resp = route.fetch(max_redirects=0)
+            except Exception:
+                try:
+                    route.abort("failed")
+                except Exception:
+                    pass
+                return
+            status = int(resp.status)
+            if status in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location") or resp.headers.get("Location") or ""
+                target = urljoin(url, loc)
+                try:
+                    check_egress(target, self.allowlist)
+                except BrowserError:
+                    self.blocked_requests.append({"url": target, "reason": "redirect_blocked"})
+                    try:
+                        route.abort("blockedbyclient")
+                    except Exception:
+                        pass
+                    return
+            try:
+                route.fulfill(response=resp)
+            except Exception:
+                try:
+                    route.abort("failed")
+                except Exception:
+                    pass
+            return
+        try:
+            route.continue_()
+        except Exception:
+            pass
+
+    def _verify_page_url(self) -> None:
+        if self._page is None:
+            return
+        url = self._page.url
+        if not url or url.startswith("about:"):
+            return
+        if url.startswith("chrome-error://"):
+            raise BrowserError("navigation was blocked by the browser egress allowlist", "egress_blocked")
+        try:
+            check_egress(url, self.allowlist)
+        except BrowserError:
+            raise BrowserError(f"navigation left egress allowlist: {url}", "egress_blocked")
 
     def close(self) -> None:
         for obj, meth in ((self._context, "close"), (self._browser, "close"), (self._pw, "stop")):
@@ -143,7 +209,8 @@ class BrowserSession:
             self._new_context(viewport, width, height)
         self._page.goto(url, wait_until=wait_until, timeout=self.timeout_ms)
         self._page.wait_for_timeout(150)
-        return {"url": self._page.url, "title": self._page.title(), "viewport": viewport, "size": self._page.viewport_size}
+        self._verify_page_url()
+        return {"url": self._page.url, "title": self._page.title(), "viewport": viewport, "size": self._page.viewport_size, "blocked_requests": list(self.blocked_requests[-20:])}
 
     def snapshot(self, *, max_chars: int = 12000, include_a11y: bool = True) -> dict[str, Any]:
         self._ensure()
@@ -182,6 +249,7 @@ class BrowserSession:
             "accessibility": a11y,
             "console_errors": [c["text"] for c in self.console if c.get("type") == "error"][:40],
             "page_errors": list(self.page_errors)[:20],
+            "blocked_requests": list(self.blocked_requests[-20:]),
             "scroll_width": page.evaluate("document.documentElement.scrollWidth"),
             "client_width": page.evaluate("document.documentElement.clientWidth"),
         }
@@ -196,6 +264,7 @@ class BrowserSession:
         else:
             raise BrowserError("selector or text is required", "invalid_arguments")
         self._page.wait_for_timeout(120)
+        self._verify_page_url()
         return {"ok": True, "url": self._page.url}
 
     def fill(self, selector: str, value: str, *, press_enter: bool = False) -> dict[str, Any]:
@@ -230,6 +299,7 @@ class BrowserSession:
             self._page.get_by_text(text, exact=False).first.wait_for(timeout=t)
         else:
             self._page.wait_for_timeout(200)
+        self._verify_page_url()
         return {"ok": True}
 
     def screenshot(self, name: str = "page", *, full_page: bool = True) -> dict[str, Any]:

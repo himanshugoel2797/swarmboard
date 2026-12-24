@@ -237,6 +237,14 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(un["status"], "Pending")
         service.cancel_card(self.conn, self.op, t2["id"], "not needed")
         self.assertEqual(service._get_card_row(self.conn, t2["id"])["status"], "Cancelled")
+        # human override to Done records an audited override verification entry (never silent)
+        ov_done = service.override_status(self.conn, self.op, t2["id"], "Done", "manually verified out of band")
+        self.assertEqual(ov_done["status"], "Done")
+        self.assertEqual(ov_done["verification_result"], "override")
+        d2 = service.get_card_detail(self.conn, t2["id"])
+        self.assertEqual(d2["verifications"][-1]["result"], "override")
+        self.assertIn("manually verified out of band", d2["verifications"][-1]["evidence"])
+        self.assertEqual(d2["verification"]["result"], "override")
 
     def test_transcript_validation_and_artifact_upload(self):
         task = self._pending_task()
@@ -309,17 +317,18 @@ class TranscriptValidatorTest(unittest.TestCase):
         self.assertIn("tool_calls=1", parsed["summary"])
 
     def test_rejections(self):
+        M = b'{"type":"meta","schema_version":1,"producer":"test"}'
         cases = {
             "missing_meta": b'{"type":"message","role":"user","content":"hi"}\n',
-            "duplicate_meta": b'{"type":"meta","schema_version":1}\n{"type":"meta","schema_version":1}\n',
-            "unsupported_schema_version": b'{"type":"meta","schema_version":2}\n',
-            "invalid_message": b'{"type":"meta","schema_version":1}\n{"type":"message","role":"tool","content":"x"}\n',
-            "embedded_tool_calls": b'{"type":"meta","schema_version":1}\n{"type":"message","role":"assistant","content":"x","tool_calls":[]}\n',
-            "orphan_tool_result": b'{"type":"meta","schema_version":1}\n{"type":"tool_result","tool_call_id":"nope","ok":true}\n',
-            "duplicate_tool_call_id": b'{"type":"meta","schema_version":1}\n{"type":"tool_call","id":"a","name":"x","arguments":{}}\n{"type":"tool_call","id":"a","name":"y","arguments":{}}\n',
-            "invalid_entry_type": b'{"type":"meta","schema_version":1}\n{"type":"bogus"}\n',
-            "invalid_compaction": b'{"type":"meta","schema_version":1}\n{"type":"compaction"}\n',
-            "meta_mismatch": b'{"type":"meta","schema_version":1,"attempt_id":99}\n',
+            "duplicate_meta": M + b'\n' + M + b'\n',
+            "unsupported_schema_version": b'{"type":"meta","schema_version":2,"producer":"test"}\n',
+            "invalid_message": M + b'\n{"type":"message","role":"tool","content":"x"}\n',
+            "embedded_tool_calls": M + b'\n{"type":"message","role":"assistant","content":"x","tool_calls":[]}\n',
+            "orphan_tool_result": M + b'\n{"type":"tool_result","tool_call_id":"nope","ok":true}\n',
+            "duplicate_tool_call": M + b'\n{"type":"tool_call","id":"a","name":"x","arguments":{}}\n{"type":"tool_call","id":"a","name":"y","arguments":{}}\n',
+            "unknown_entry_type": M + b'\n{"type":"bogus"}\n',
+            "invalid_compaction": M + b'\n{"type":"compaction"}\n',
+            "meta_mismatch": b'{"type":"meta","schema_version":1,"producer":"test","attempt_id":99}\n',
         }
         for code, data in cases.items():
             with self.subTest(code=code):
@@ -330,7 +339,7 @@ class TranscriptValidatorTest(unittest.TestCase):
     def test_inline_output_limit_and_artifact_ref(self):
         big = "y" * (transcript.MAX_INLINE_OUTPUT + 10)
         data = (
-            '{"type":"meta","schema_version":1}\n'
+            '{"type":"meta","schema_version":1,"producer":"test"}\n'
             '{"type":"tool_call","id":"c","name":"shell","arguments":{}}\n'
             + json.dumps({"type": "tool_result", "tool_call_id": "c", "ok": True, "output": big})
             + "\n"
@@ -339,15 +348,15 @@ class TranscriptValidatorTest(unittest.TestCase):
             transcript.validate_transcript(data)
         self.assertEqual(ctx.exception.code, "inline_output_too_large")
         data2 = (
-            '{"type":"meta","schema_version":1}\n'
+            '{"type":"meta","schema_version":1,"producer":"test"}\n'
             '{"type":"tool_call","id":"c","name":"shell","arguments":{}}\n'
             '{"type":"tool_result","tool_call_id":"c","ok":true,"output":"truncated","truncated":true,"output_artifact":"../escape"}\n'
         ).encode()
         with self.assertRaises(transcript.TranscriptError) as ctx:
             transcript.validate_transcript(data2, artifact_filenames={"ok.log"})
-        self.assertEqual(ctx.exception.code, "invalid_output_artifact")
+        self.assertEqual(ctx.exception.code, "invalid_artifact_ref")
         data3 = (
-            '{"type":"meta","schema_version":1}\n'
+            '{"type":"meta","schema_version":1,"producer":"test"}\n'
             '{"type":"tool_call","id":"c","name":"shell","arguments":{}}\n'
             '{"type":"tool_result","tool_call_id":"c","ok":true,"output":"truncated","truncated":true,"output_artifact":"out.log"}\n'
         ).encode()

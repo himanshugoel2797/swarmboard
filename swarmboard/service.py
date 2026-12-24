@@ -993,11 +993,28 @@ def override_status(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, 
         raise ApiError(400, "invalid_status", f"status must be one of {db.STATUSES}")
     row = _get_card_row(conn, card_id)
     now = db.now()
-    conn.execute(
-        "UPDATE cards SET status=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
-        (status, now, card_id),
-    )
-    _log_event(conn, card_id=card_id, actor_id=actor["id"], type_="state_change", payload={"from": row["status"], "to": status, "override": True, "reason": reason})
+    verification_id = None
+    if status == "Done":
+        cur = conn.execute(
+            "INSERT INTO verifications (card_id, reviewer_actor_id, review_attempt_id, result, evidence, created_at) VALUES (?,?,?,?,?,?)",
+            (card_id, actor["id"], None, "override", f"Human override by {actor['handle']}: {reason}", now),
+        )
+        verification_id = int(cur.lastrowid)
+        _edge_add(conn, "verification", verification_id, "card", card_id, "verification_of", actor["id"])
+        _edge_add(conn, "actor", actor["id"], "verification", verification_id, "verified_by", actor["id"])
+        conn.execute(
+            "UPDATE cards SET status=?, verified_by=?, verified_at=?, verification_result='override', verification_note=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+            (status, actor["id"], now, f"override: {reason}", now, card_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE cards SET status=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+            (status, now, card_id),
+        )
+    payload = {"from": row["status"], "to": status, "override": True, "reason": reason}
+    if verification_id:
+        payload["verification_id"] = verification_id
+    _log_event(conn, card_id=card_id, actor_id=actor["id"], type_="state_change", payload=payload)
     _rollup_epic(conn, row["parent_card_id"], actor["id"])
     return _card_public(conn, _get_card_row(conn, card_id))
 
@@ -1367,7 +1384,22 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
     board = _get_board_row(conn, row["board_id"])
     project = _get_project_row(conn, board["project_id"])
     card["board"] = {"id": board["id"], "name": board["name"], "slug": board["slug"], "columns": db.json_load(board["columns"], db.DEFAULT_COLUMNS), "project_id": board["project_id"]}
-    card["project"] = {"id": project["id"], "name": project["name"], "slug": project["slug"], "repo_path": project["repo_path"], "repo_url": project["repo_url"], "base_branch": project["base_branch"]}
+    card["project"] = {
+        "id": project["id"],
+        "name": project["name"],
+        "slug": project["slug"],
+        "description": project["description"],
+        "repo_path": project["repo_path"],
+        "repo_url": project["repo_url"],
+        "base_branch": project["base_branch"],
+        "setup_command": project["setup_command"],
+        "test_command": project["test_command"],
+        "lint_command": project["lint_command"],
+        "protected_paths": db.json_load(project["protected_paths"], []),
+        "merge_target": project["merge_target"],
+        "default_model": project["default_model"],
+        "default_tools": db.json_load(project["default_tools"], []),
+    }
     parent = None
     if row["parent_card_id"] is not None:
         prow = conn.execute("SELECT id, title, status, kind, board_id FROM cards WHERE id=?", (row["parent_card_id"],)).fetchone()

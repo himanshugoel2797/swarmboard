@@ -148,6 +148,8 @@ def validate_transcript(
         t = e.get("type")
         if not isinstance(t, str) or not t:
             raise _err("entry missing type", line=idx)
+        if t == "meta":
+            raise _err("only one meta entry is allowed (must be first)", code="duplicate_meta", line=idx)
         if t == "message":
             role = e.get("role")
             if role not in MESSAGE_ROLES:
@@ -185,6 +187,12 @@ def validate_transcript(
             err = e.get("error")
             if output is not None and not isinstance(output, str):
                 raise _err("tool_result.output must be a string", code="invalid_tool_result", line=idx)
+            if isinstance(output, str) and len(output.encode("utf-8")) > INLINE_TOOL_OUTPUT_LIMIT:
+                raise _err(
+                    f"inline tool_result.output exceeds {INLINE_TOOL_OUTPUT_LIMIT} bytes; upload it as an artifact and set output_artifact",
+                    code="inline_output_too_large",
+                    line=idx,
+                )
             if err is not None and not isinstance(err, str):
                 raise _err("tool_result.error must be a string", code="invalid_tool_result", line=idx)
             if not e["ok"] and not (err or output):

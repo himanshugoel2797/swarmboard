@@ -38,6 +38,7 @@ def _lifecycle_data(db_path: str, storage: str) -> dict:
             {"type": "tool_call", "id": "c1", "name": "shell", "arguments": {"command": "pytest -q"}},
             {"type": "tool_result", "tool_call_id": "c1", "ok": True, "output": "3 passed"},
             {"type": "message", "role": "assistant", "content": "Implemented and tested."},
+            {"type": "compaction", "summary": "older turns summarized for context", "tokens_before": 120000, "tokens_after": 18000, "fallback": False},
             {"type": "result", "result": {"summary": "implemented", "prompt_tokens": 120, "completion_tokens": 30}},
         ]) + "\n"
         service.upload_transcript(conn, b2r, att, tr.encode(), storage)
@@ -147,6 +148,9 @@ class UiPlaywrightTest(unittest.TestCase):
         self.assertIn("pytest -q", snap["text"])
         self.assertIn("3 passed", snap["text"])
         self.assertIn("Implemented and tested.", snap["text"])
+        self.assertIn("older turns summarized for context", snap["text"])
+        self.assertIn("compaction", snap["text"].lower())
+        self.assertIn("tokens 120,000", snap["text"])
         sess.screenshot("desktop-transcript")
         sess.click('[data-action="close-modal"]')
 

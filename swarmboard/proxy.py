@@ -1651,34 +1651,8 @@ class ProxyApp:
                         completion_tokens = int(usage.get("completion_tokens") or 0)
                         cost_usd = self._compute_cost(info, prompt_tokens, completion_tokens, usage)
                     ttft_ms = ((first_byte_time - arrival) * 1000.0) if first_byte_time is not None else None
-                    duration_ms = (time.monotonic() - arrival) * 1000.0
                     status = stream_status
                     error = stream_error
-                    self.policy.record_request(
-                        cls,
-                        model=upstream_model,
-                        status=status,
-                        ttft_ms=ttft_ms,
-                        duration_ms=duration_ms,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        cost_usd=cost_usd,
-                        error=error,
-                        streamed=True,
-                    )
-                    self._emit_usage(
-                        cls=cls,
-                        model=upstream_model,
-                        status=status,
-                        ttft_ms=ttft_ms,
-                        duration_ms=duration_ms,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        cost_usd=cost_usd,
-                        error=error,
-                        streamed=True,
-                    )
-                    self.policy.release(lease)
                 return
             data = resp.read()
             if data:
@@ -1711,10 +1685,12 @@ class ProxyApp:
                     upstream_conn.close()
                 except Exception:
                     pass
-            if not streamed:
-                duration_ms = (time.monotonic() - arrival) * 1000.0
-                if ttft_ms is None and status < 400 and error is None:
-                    ttft_ms = duration_ms
+            # Always record metrics and release the concurrency lease exactly once,
+            # for streaming, non-streaming, upstream-error and connection-error paths.
+            duration_ms = (time.monotonic() - arrival) * 1000.0
+            if ttft_ms is None and status < 400 and error is None:
+                ttft_ms = duration_ms
+            try:
                 self.policy.record_request(
                     cls,
                     model=upstream_model,
@@ -1725,7 +1701,7 @@ class ProxyApp:
                     completion_tokens=completion_tokens,
                     cost_usd=cost_usd,
                     error=error,
-                    streamed=False,
+                    streamed=streamed,
                 )
                 self._emit_usage(
                     cls=cls,
@@ -1737,8 +1713,9 @@ class ProxyApp:
                     completion_tokens=completion_tokens,
                     cost_usd=cost_usd,
                     error=error,
-                    streamed=False,
+                    streamed=streamed,
                 )
+            finally:
                 self.policy.release(lease)
 
 

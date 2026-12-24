@@ -17,9 +17,13 @@
 - Terminal cards (`Done`, `Cancelled`, `Promoted`) are immutable to non-humans; humans can override only with an audited reason.
 - Acceptance criteria / verification instructions / parent are human-maintainer-only fields.
 
-## Protected paths
+## Protected paths (enforced in the tool layer)
 
-Project `protected_paths` plus base defaults: acceptance/verification tests, auth/security code, budgets/guardrails, CI/config, schema migrations. The tool layer refuses writes/edits/patches touching protected paths (git apply/diff checked; shell commands checked) and the reviewer verifies protected paths were not modified without maintainer approval.
+Effective protected paths = base defaults (`.github/workflows/`, `.forgejo/workflows/`) + project `protected_paths` (set by humans when creating/updating a project; list trusted acceptance/verification tests, auth/security code, budgets/guardrails, schema migrations, etc. here). Enforcement in `ToolRegistry`:
+- `write_file` / `edit_file` to a protected path (exact file or directory prefix) is rejected with tool error `protected_path` before any write.
+- `run_shell` snapshots all protected-path files before the command and compares afterwards; if the command creates/modifies/deletes anything under protected paths (including via `git apply`, redirects, sed, mv, rm), the snapshot is restored (new files removed, changed/deleted files restored) and the tool returns `protected_path_violation`.
+- Read-only access and `search_files` remain allowed. Maintainers/humans change protected files directly (merge gate / project config), not through agent tools.
+- Reviewers are expected to check the diff does not touch protected paths; trusted acceptance tests from base/main are run in a fresh worktree.
 
 ## Threat model (summary)
 
@@ -37,7 +41,7 @@ Project `protected_paths` plus base defaults: acceptance/verification tests, aut
 
 ## Sandbox honesty
 
-`sandbox.sandbox_info()` reports the active mode: `bubblewrap` (`strong_isolation=true`, `network_isolated=true` unless `network=host`) vs `fallback` (`strong_isolation=false`, `network_isolated=false`). The fallback is an unprivileged workspace + env scrub + rlimits, not a security boundary; deployments needing strong isolation should install bubblewrap/rootless container support. No host-level pip/apt installs by agents (workspace-local only).
+`sandbox.sandbox_info()` reports the active mode: `mode="bubblewrap"` (`strong_isolation=true`, `network_isolated=true` unless `network=host`) vs `mode="unprivileged"` (`strong_isolation=false`, `network_isolated=false`, notes `FALLBACK weaker isolation: ...`). The unprivileged fallback is an unprivileged workspace + env scrub + rlimits, not a security boundary; deployments needing strong isolation should install bubblewrap/rootless container support. No host-level pip/apt installs by agents (workspace-local only).
 
 ## Human proxy logging
 
