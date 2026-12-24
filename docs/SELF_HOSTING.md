@@ -25,6 +25,24 @@ sudo ./deploy/install.sh --host 0.0.0.0 --port 8765 --auth token \
 
 Defaults for the local deployment: proxy mounted at `/v1` on the main port, upstream `http://llm.internal/v1`, proxy auto-discovers all models, `total_concurrency 16`, `swarm_concurrency 14`, `human_idle_seconds 60`.
 
+## Optional: browser tool (Playwright)
+
+The built-in browser tool needs Playwright importable by the service Python. On Debian/Ubuntu LXC/host:
+
+```bash
+apt-get install -y python3-venv libatomic1
+python3 -m venv /opt/swarmboard-venv
+/opt/swarmboard-venv/bin/pip install playwright
+/opt/swarmboard-venv/bin/playwright install-deps chromium
+runuser -u swarmboard -- /opt/swarmboard-venv/bin/playwright install chromium
+# run the service with the venv python:
+mkdir -p /etc/systemd/system/swarmboard.service.d
+printf '[Service]\nExecStart=\nExecStart=/opt/swarmboard-venv/bin/python -m swarmboard serve --config /etc/swarmboard/config.json\n' > /etc/systemd/system/swarmboard.service.d/playwright.conf
+systemctl daemon-reload && systemctl restart swarmboard
+```
+
+Without Playwright the browser tool returns a clear `browser_unavailable` tool error (agents fall back to HTTP/shell checks). Browser egress is restricted to `sandbox.browser_egress_allowlist` plus the local board URL.
+
 ## Config
 
 See `docs/config.example.json`. Keys:
