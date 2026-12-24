@@ -743,24 +743,49 @@
     return escaped.replace(/\[([^\]]*)\]/g, '<mark>$1</mark>');
   }
 
-  async function openSearch(query) {
-    state.view = { type: 'search', query };
+  async function openSearch(query, filters) {
+    filters = filters || {};
+    state.view = { type: 'search', query, filters };
     renderBoardList();
     const content = $('#content');
     content.innerHTML = '<div class="muted">Searching…</div>';
+    const params = new URLSearchParams({ q: query, limit: '100' });
+    if (filters.status) params.set('status', filters.status);
+    if (filters.label) params.set('label', filters.label);
+    if (filters.card) params.set('card', filters.card);
     try {
-      const data = await api('/api/search?q=' + encodeURIComponent(query) + '&limit=100');
+      const data = await api('/api/search?' + params.toString());
       const hits = data.hits || [];
+      const statuses = ['', 'Backlog', 'Ready', 'In Progress', 'Review', 'Blocked', 'Done', 'Cancelled'];
       content.innerHTML =
-        '<div class="view-header"><div><h1>Search: ' + esc(query) + '</h1><div class="sub">' + hits.length + ' hit(s) across cards, comments, attempts, and artifacts.</div></div></div>' +
+        '<div class="view-header"><div><h1>Search: ' + esc(query) + '</h1><div class="sub">' +
+          hits.length + ' hit(s)' + (data.total != null ? ' of ' + data.total : '') +
+          ' (mode=' + esc(data.mode || '-') + ') across cards, comments, attempts, and artifacts.</div></div></div>' +
+        '<form id="search-filters" class="panel toolbar">' +
+          '<label class="small muted">Status</label><select id="sf-status">' + statuses.map((s) => '<option value="' + esc(s) + '"' + ((filters.status || '') === s ? ' selected' : '') + '>' + esc(s || 'any') + '</option>').join('') + '</select>' +
+          '<label class="small muted">Label</label><input id="sf-label" value="' + esc(filters.label || '') + '" placeholder="label" style="width:130px">' +
+          '<label class="small muted">Card</label><input id="sf-card" type="number" min="1" value="' + esc(filters.card || '') + '" placeholder="id" style="width:80px">' +
+          '<button type="submit">Apply filters</button>' +
+        '</form>' +
         (hits.length ? hits.map((h) =>
           '<div class="search-hit">' +
             '<div><span class="badge kind">' + esc(h.kind) + '</span> ' +
             '<span class="hit-title" data-open-card="' + h.card_id + '">' + esc(h.title) + '</span></div>' +
-            '<div class="muted small">' + esc(h.board_name || '') + (h.status ? ' · ' + esc(h.status) : '') + (h.author ? ' · ' + esc(h.author) : '') + '</div>' +
+            '<div class="muted small">' + esc(h.board_name || '') + (h.status ? ' · ' + esc(h.status) : '') + (h.author ? ' · ' + esc(h.author) : '') + (h.labels && h.labels.length ? ' · ' + h.labels.map(esc).join(', ') : '') + '</div>' +
             '<div class="small" style="margin-top:4px">' + highlightSnippet(h.snippet) + '</div>' +
           '</div>'
         ).join('') : '<div class="panel muted">No results.</div>');
+      const form = $('#search-filters');
+      if (form) {
+        form.onsubmit = (e) => {
+          e.preventDefault();
+          openSearch(query, {
+            status: $('#sf-status').value,
+            label: $('#sf-label').value.trim(),
+            card: $('#sf-card').value.trim(),
+          });
+        };
+      }
     } catch (err) {
       content.innerHTML = '<div class="panel">' + esc(err.message) + '</div>';
     }
@@ -794,7 +819,7 @@
     } else if (state.view.type === 'card') {
       await renderCard(state.view.cardId);
     } else if (state.view.type === 'search') {
-      await openSearch(state.view.query);
+      await openSearch(state.view.query, state.view.filters);
     } else if (state.view.type === 'ready') {
       await openReady();
     } else if (state.view.type === 'review') {

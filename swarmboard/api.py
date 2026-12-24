@@ -484,15 +484,24 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/search" and method == "GET":
             self._auth()
-            query = _q_str(q, "q", "") or ""
-            hits = service.search(
+            result = service.search_query(
                 conn,
-                query,
+                _q_str(q, "q", "") or "",
                 kind=_q_str(q, "kind"),
                 board_id=_q_int(q, "board"),
                 limit=_q_int(q, "limit", 50) or 50,
+                status=_q_str(q, "status"),
+                label=_q_str(q, "label"),
+                card_id=_q_int(q, "card"),
+                offset=_q_int(q, "offset", 0) or 0,
             )
-            return self._send_json(200, {"query": query, "hits": hits})
+            return self._send_json(200, result)
+
+        if path == "/api/reindex" and method == "POST":
+            actor = self._auth()
+            if actor["kind"] != "human":
+                raise ApiError(403, "forbidden", "only human actors can trigger reindex via the API")
+            return self._send_json(200, {"reindexed": service.reindex_fts(conn)})
 
         if path == "/api/stats" and method == "GET":
             self._auth()

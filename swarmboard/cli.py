@@ -252,6 +252,19 @@ def cmd_seed_import(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_reindex(args: argparse.Namespace) -> int:
+    conn = _connect(args.db)
+    try:
+        counts = service.reindex_fts(conn)
+        print("reindexed FTS: " + " ".join(f"{k}={v}" for k, v in counts.items()))
+    except (ApiError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     conn = _connect(args.db)
     try:
@@ -535,15 +548,36 @@ def _client_verify(args: argparse.Namespace) -> int:
 
 
 def _client_search(args: argparse.Namespace) -> int:
-    hits = _make_client(args).search(args.query, kind=args.kind, board_id=args.board, limit=args.limit)
+    res = _make_client(args).search_full(
+        args.query,
+        kind=args.kind,
+        board_id=args.board,
+        limit=args.limit,
+        status=args.status,
+        label=args.label,
+        card_id=args.card,
+        offset=args.offset,
+    )
+    hits = res.get("hits", [])
     if args.json_output:
         _emit_json(hits)
     elif not hits:
         print("no results")
     else:
+        print(f"{len(hits)} hit(s) of {res.get('total', len(hits))} (mode={res.get('mode')}, offset={res.get('offset', 0)})")
         for h in hits:
-            print(f"[{h['kind']}] {h['title']}  (card #{h.get('card_id')}, board {h.get('board_name')})")
+            print(f"[{h['kind']}] {h['title']}  (card #{h.get('card_id')}, board {h.get('board_name')}, status {h.get('status')})")
             print(f"    {h.get('snippet', '')}")
+    return 0
+
+
+def _client_reindex(args: argparse.Namespace) -> int:
+    result = _make_client(args).reindex()
+    if args.json_output:
+        _emit_json(result)
+    else:
+        counts = result.get("reindexed", {})
+        print("reindexed FTS: " + " ".join(f"{k}={v}" for k, v in counts.items()))
     return 0
 
 
@@ -961,6 +995,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_si.add_argument("--actor", default="operator", help="actor handle recorded as creator")
     p_si.set_defaults(func=cmd_seed_import)
 
+    p_reindex = sub.add_parser("reindex", help="rebuild the derived FTS index from source tables")
+    p_reindex.add_argument("--db", required=True)
+    p_reindex.set_defaults(func=cmd_reindex)
+
     p_serve = sub.add_parser("serve", help="run the HTTP API + UI server")
     p_serve.add_argument("--db", required=True)
     p_serve.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1; use 0.0.0.0 for LAN with --auth token)")
@@ -1102,8 +1140,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("query")
     sp.add_argument("--kind", default=None)
     sp.add_argument("--board", type=int, default=None)
+    sp.add_argument("--status", default=None)
+    sp.add_argument("--label", default=None)
+    sp.add_argument("--card", type=int, default=None)
     sp.add_argument("--limit", type=int, default=50)
+    sp.add_argument("--offset", type=int, default=0)
 
+    add_client("reindex", "rebuild the derived FTS index (human actor)", _client_reindex)
     add_client("stats", "show ledger stats", _client_stats)
 
     sp = add_client("metrics", "show attempt metrics (tokens/cost/latency by runner/model)", _client_metrics)

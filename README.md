@@ -186,7 +186,8 @@ Configure with `SWARMBOARD_URL` and either `SWARMBOARD_ACTOR` (none-auth) or
 | `client attempt event <attempt> <type> [--payload JSON]` | structured event (`model_call`, `tool_call`, ...) |
 | `client attempt artifact <attempt> <file>` / `transcript <attempt> <file>` | upload artifacts/transcript |
 | `client attempt finish <attempt> --status succeeded\|failed\|cancelled\|preempted [--summary ...]` | finish (succeeded → Review only) |
-| `client search <q>` | FTS search |
+| `client search <q> [--kind K] [--board ID] [--status S] [--label L] [--card ID] [--limit N] [--offset N]` | FTS search with filters/pagination (AND first, OR fallback; quoted phrases) |
+| `client reindex` | rebuild the derived FTS index (human actor) |
 | `client metrics [--board ID]` | attempt metrics: tokens/cost/latency totals + by runner/model |
 | `client transcript <attempt-id> [--limit N]` | preview an attempt's JSONL transcript + summary |
 
@@ -199,7 +200,8 @@ with stable `--json` output across commands.
 ### Admin/ops CLI
 
 `init [--demo]`, `bootstrap --seed FILE`, `actor create/rotate/disable/list`, `seed import`,
-`serve [--auth none|token] [--host] [--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `runner` / `worker`,
+`reindex --db PATH` (rebuild derived FTS from source tables), `serve [--auth none|token] [--host]
+[--port] [--default-actor] [--cors-origin] [--notify-webhook URL]`, `runner` / `worker`,
 `demo`, `backup`, `restore`, `cleanup --db ... --older-than-days N [--dry-run] [--json]` (artifact/transcript retention).
 
 ## REST API (base)
@@ -232,7 +234,8 @@ Auth depends on mode: `--auth none` uses `X-Swarmboard-Actor` (default operator)
 | GET | `/api/artifacts/{id}` / `/download` | metadata / authenticated download (sha256 in metadata) |
 | GET | `/api/metrics` | global attempt metrics (`board` filter): tokens/cost/latency totals + by runner/model |
 | GET | `/api/review` | review queue (`board`, `label`, `limit`, `offset`): Review cards with creator/attempt authors, artifacts/transcripts, reviewer assignment, time in review, eligible reviewers |
-| GET | `/api/search` | FTS5 search with snippets |
+| GET | `/api/search` | FTS5 search: `q` (phrases supported, AND→OR fallback), `kind`, `board`, `status`, `label`, `card`, `limit`, `offset`; returns mode/total/hits with snippets+links |
+| POST | `/api/reindex` | rebuild derived FTS index from source tables (human-only) |
 | GET | `/api/stats` | derived ledger metrics (incl. `verification`: verified/disputed/pass_rate/dispute_rate/in_review/avg_time_in_review_seconds) |
 
 ## Review workflow

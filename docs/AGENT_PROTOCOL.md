@@ -136,6 +136,13 @@ python -m swarmboard client verify <card_id> --result verified --evidence "ran t
   `dispatcher-scheduler` launches attempts under the concurrency budget; `human-priority-gateway`
   protects human requests. All use the same API/client/claim protocol.
 
+## 5b. Search
+
+`client search <query>` supports quoted phrases and multi-term queries (AND first, OR fallback),
+filters (`--kind/--board/--status/--label/--card`), and pagination (`--limit/--offset`). The FTS index
+is derived and rebuildable: `swarmboard reindex --db ...` (admin on host) or `POST /api/reindex`
+(human actor).
+
 ## 6. Guardrails
 
 - Do not weaken budgets, verification, logging, security, or retention rules without explicit
