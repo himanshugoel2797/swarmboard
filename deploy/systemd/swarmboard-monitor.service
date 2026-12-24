@@ -1,0 +1,11 @@
+[Unit]
+Description=swarmboard health monitor (health endpoint, service, disk, stats snapshot)
+After=network-online.target swarmboard.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 /opt/swarmboard/deploy/swarmboard-monitor.py
+Environment=SWARMBOARD_STATE_DIR=/var/lib/swarmboard/monitor
+Environment=SWARMBOARD_TOKEN_FILE=/etc/swarmboard/monitor.token
