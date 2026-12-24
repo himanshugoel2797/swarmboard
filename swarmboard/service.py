@@ -150,6 +150,17 @@ def create_actor_from_api(conn: sqlite3.Connection, actor: sqlite3.Row, payload:
     return create_actor(conn, payload.get("handle", ""), payload.get("kind", "agent"), payload.get("display_name"))
 
 
+def rotate_actor_token(conn: sqlite3.Connection, handle: str) -> dict[str, Any]:
+    row = _get_actor_by_handle(conn, (handle or "").strip().lower())
+    if row is None:
+        raise ApiError(404, "actor_not_found", f"actor '{handle}' not found")
+    token = _new_token("sb_")
+    conn.execute("UPDATE actors SET token_hash=? WHERE id=?", (_hash_token(token), row["id"]))
+    result = _actor_public(row)
+    result["token"] = token
+    return result
+
+
 def list_actors(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute("SELECT * FROM actors ORDER BY id").fetchall()
     return [_actor_public(r) for r in rows]

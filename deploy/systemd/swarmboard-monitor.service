@@ -9,3 +9,6 @@ User=root
 ExecStart=/usr/bin/python3 /opt/swarmboard/deploy/swarmboard-monitor.py
 Environment=SWARMBOARD_STATE_DIR=/var/lib/swarmboard/monitor
 Environment=SWARMBOARD_TOKEN_FILE=/etc/swarmboard/monitor.token
+Environment=SWARMBOARD_HEALTH_URL=http://127.0.0.1:80/api/health
+Environment=SWARMBOARD_STATS_URL=http://127.0.0.1:80/api/stats
+Environment=SWARMBOARD_DISK_PATHS=/var/lib/swarmboard,/

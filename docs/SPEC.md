@@ -15,7 +15,11 @@ Implemented in the base seed kit (`swarmboard/`):
   ready queue, stats, token login.
 - Seed importer + `seeds/seed_tasks.json`: 15 main cards + 15 nested verification child cards, deps,
   initial Ready/Backlog states; task 1 is pre-completed.
-- Admin CLI (`init`, `bootstrap`, `actor create/list`, `seed import`, `serve`) and unit tests.
+- Admin CLI (`init`, `bootstrap`, `actor create/rotate/list`, `seed import`, `serve`), minimal
+  stdlib API client + CLI (`client claim-next/brief/attempt/...`), and unit tests.
+- Fresh-install script `deploy/install.sh` wiring service, monitor, backups, seed and tokens.
+- Per-actor bearer-token auth (hashed at rest, token files mode 0600, rotation); justified in README
+  "Authentication model". Worker protocol in `docs/AGENT_PROTOCOL.md`.
 
 Built by the seed queue (tasks 2–15): full discussion board API/UI, nested kanban UI/rollup/WIP,
 threaded comments/mentions/notifications, rich log viewer/metrics/retention, hardened FTS/reindex,

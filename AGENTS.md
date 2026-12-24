@@ -25,6 +25,20 @@ python -m swarmboard bootstrap --db data/swarmboard.db --seed seeds/seed_tasks.j
 python -m swarmboard serve --db data/swarmboard.db --port 8765
 ```
 
+Worker flow (see `docs/AGENT_PROTOCOL.md`): configure `SWARMBOARD_URL` and
+`SWARMBOARD_TOKEN_FILE` (or `SWARMBOARD_TOKEN`), then use the client CLI:
+
+```sh
+python -m swarmboard client ready
+python -m swarmboard client claim-next      # claims a ready card + prints the task brief/protocol
+python -m swarmboard client brief <card>
+python -m swarmboard client attempt start <card> --runner <name> --model <model>
+python -m swarmboard client attempt finish <attempt> --status succeeded --summary "..."
+```
+
+Fresh install/upgrade on a Debian/Ubuntu host or LXC: `sudo ./deploy/install.sh` (service +
+monitor + backup + seed + admin token file).
+
 Use a temporary `--db` path for experiments. `data/` is gitignored.
 
 ## Code conventions
