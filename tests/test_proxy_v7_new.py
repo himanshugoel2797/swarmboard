@@ -590,6 +590,9 @@ class ProxyPreemptionTest(ProxyTestBase):
         self.assertEqual(data["error"]["code"], "human_busy")
         t1.join(timeout=5)
         t2.join(timeout=5)
+        deadline = time.time() + 1.0
+        while time.time() < deadline and srv.policy.status()["human_active"]:
+            time.sleep(0.01)
         self.assertFalse(srv.policy.status()["human_active"])
 
     def test_options_not_found_and_unknown_paths(self):
