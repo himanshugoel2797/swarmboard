@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, monitoring as monitoring_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
+from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, monitoring as monitoring_mod, planner as planner_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
 from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_duration, fmt_time
 from .service import ApiError
@@ -453,6 +453,69 @@ def _client_alerts(args: argparse.Namespace) -> int:
 
 def _client_prometheus(args: argparse.Namespace) -> int:
     print(_make_client(args).prometheus(max_slots=args.max_slots, human_reserve=args.human_reserve), end="")
+    return 0
+
+
+def cmd_capabilities(args: argparse.Namespace) -> int:
+    if args.json_output:
+        _emit_json({"capabilities": planner_mod.CAPABILITY_MAP})
+    else:
+        print(planner_mod.capability_map_markdown(), end="")
+    return 0
+
+
+def cmd_planner(args: argparse.Namespace) -> int:
+    client = _make_client(args)
+    planner = planner_mod.Planner(
+        client,
+        max_new_cards=args.max_new_cards,
+        min_ready_threshold=args.min_ready_threshold,
+        dedupe_similarity=args.dedupe_similarity,
+        default_board_id=args.board,
+        dry_run=args.dry_run,
+    )
+    try:
+        if args.context:
+            context = planner.collect_context()
+            _emit_json(context)
+            return 0
+        if args.proposals:
+            with open(args.proposals, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        elif args.proposals_cmd:
+            import subprocess
+
+            proc = subprocess.run(args.proposals_cmd, shell=True, capture_output=True, text=True, timeout=120)
+            if proc.returncode != 0:
+                print(f"error: proposals command failed ({proc.returncode}): {proc.stderr.strip()}", file=sys.stderr)
+                return 2
+            text = proc.stdout
+        else:
+            print("error: planner requires --proposals FILE, --proposals-cmd CMD, or --context", file=sys.stderr)
+            return 2
+        proposals = planner_mod.parse_planner_output(text)
+        report = planner.apply(proposals, force=args.force)
+    except (planner_mod.PlannerError, ApiError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.json_output:
+        _emit_json(report)
+        return 0
+    print(
+        f"planner: proposals={report['proposals_total']} created={report.get('created_count', 0)} "
+        f"skipped={report.get('skipped_count', 0)} rejected={report.get('rejected_count', 0)} "
+        f"dry_run={report['dry_run']} ready={report.get('ready_count')} threshold={report['min_ready_threshold']}"
+    )
+    if report.get("queue_skipped"):
+        print("  skipped: queue above threshold")
+    for c in report.get("created", []):
+        deps = ",".join(str(d) for d in c.get("depends_on") or []) or "-"
+        print(f"  created #{c['card_id']} [{c['status']}] P{c['priority']} {c['title']} (deps={deps})")
+    for s in report.get("skipped", []):
+        extra = f" of #{s['duplicate_of_card_id']} {s['duplicate_of_title']}" if s.get("duplicate_of_card_id") else ""
+        print(f"  skipped '{s['title']}': {s['reason']}{extra}")
+    for r in report.get("rejected", []):
+        print(f"  rejected '{r['title']}': {'; '.join(r['reasons'])}")
     return 0
 
 
@@ -1349,6 +1412,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_monitor.add_argument("--interval", type=float, default=60.0, help="loop interval seconds (default 60)")
     p_monitor.set_defaults(func=cmd_monitor)
 
+    p_caps = sub.add_parser("capabilities", help="print the living capability map (markdown or --json)")
+    p_caps.add_argument("--json", dest="json_output", action="store_true")
+    p_caps.set_defaults(func=cmd_capabilities)
+
     p_serve = sub.add_parser("serve", help="run the HTTP API + UI server")
     p_serve.add_argument("--db", required=True)
     p_serve.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1; use 0.0.0.0 for LAN with --auth token)")
@@ -1430,6 +1497,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_dispatch.add_argument("--once", action="store_true", help="run a single dispatch tick and exit")
     p_dispatch.add_argument("--max-ticks", type=int, default=None, help="stop after N ticks")
     p_dispatch.set_defaults(func=cmd_dispatch)
+
+    p_plan = sub.add_parser("planner", parents=[client_common], help="planner role: consume capability map/board state and apply deduped, guardrailed proposals within limits")
+    p_plan.add_argument("--context", action="store_true", help="print planner context JSON (capability map, stats, open questions, failures, successors, existing cards)")
+    p_plan.add_argument("--proposals", default=None, help="JSON file with planner proposals (list or {\"proposals\": [...]})")
+    p_plan.add_argument("--proposals-cmd", default=None, help="external command printing planner proposals JSON (no LLM calls in swarmboard itself)")
+    p_plan.add_argument("--dry-run", action="store_true", help="validate/dedupe/limit without creating cards")
+    p_plan.add_argument("--force", action="store_true", help="apply even when the ready queue is at/above --min-ready-threshold")
+    p_plan.add_argument("--max-new-cards", type=int, default=3, help="max cards created per run (default 3)")
+    p_plan.add_argument("--min-ready-threshold", type=int, default=3, help="skip when ready queue >= this (default 3)")
+    p_plan.add_argument("--dedupe-similarity", type=float, default=0.6, help="title token Jaccard threshold for duplicates (default 0.6)")
+    p_plan.add_argument("--board", type=int, default=None, help="default board id for proposals without a board")
+    p_plan.set_defaults(func=cmd_planner)
 
     p_demo = sub.add_parser("demo", help="run a self-contained demo: temp DB + server + mock worker + independent verification")
     p_demo.add_argument("--dir", default=None, help="demo directory (default: temp dir)")

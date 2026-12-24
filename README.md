@@ -211,6 +211,7 @@ with stable `--json` output across commands.
 `demo`, `backup`, `restore`, `cleanup --db ... --older-than-days N [--dry-run] [--json]` (artifact/transcript retention),
 `retrieval rebuild|status|eval --db ...` (derived retrieval index + context packs),
 `monitor --db ... [--once] [--interval 60] [--prometheus] [--json] [--alert-webhook URL]` (dashboard/alerts loop),
+`capabilities [--json]`, `planner --context|--proposals FILE|--proposals-cmd CMD [--dry-run --force --max-new-cards 3 --min-ready-threshold 3 --dedupe-similarity 0.6]` (capability map + planner role),
 `dispatch --workers-file FILE [--max-slots 16 --human-reserve 2 --max-attempts 3 --backoff-seconds 30 --planner-threshold 3 --planner-cmd CMD --pause-file PATH --once]` (dispatcher/scheduler).
 
 ## REST API (base)
@@ -372,6 +373,36 @@ busy without doing any model work:
   or `/api/dashboard` query params. `tests/test_monitoring.py` covers synthetic metrics calculations,
   every alert rule + overrides, webhook cooldown/dedupe/failure retry, Prometheus output, API auth and
   CLI commands.
+
+## Capability map + planner role (v2)
+
+- **Living capability map:** `CAPABILITY_MAP` in `swarmboard/planner.py` lists each component
+  (kanban/API, auth, verification gate, review UX, attempts/logs/retention, FTS search, retrieval
+  context packs, runner/adapter, dispatcher, gateway, monitoring, backup, CLI, planner, nested
+  kanban partial, self-hosting planned) with interfaces, status, gaps and metrics. Mirrored in
+  `docs/CAPABILITY_MAP.md` (`swarmboard capabilities` prints markdown, `--json` for machines; a
+  test keeps the doc in sync).
+- **Planner role:** `swarmboard/planner.py` consumes capability map + ledger stats + open
+  questions (`question` labels) + failed/disputed cards + Done-card successor candidates
+  (`swarmboard planner --context`), and applies proposals produced by an external command/JSON
+  (`--proposals FILE` / `--proposals-cmd CMD`; swarmboard itself makes no LLM calls).
+- **Well-formed cards:** proposals require title, description, acceptance criteria and rationale;
+  created cards get description + acceptance criteria + rationale, the `planner` label, optional
+  priority/labels/board, `needs` links for `depends_on` (ids or titles), and `successor_of` for
+  Done cards (adds `successor` label, `related` link, and a successor-capture comment on the Done
+  card). Only `Backlog`/`Ready` statuses are allowed.
+- **Dedupe & limits:** normalized exact title or token Jaccard >= `--dedupe-similarity` (0.6)
+  against existing cards and earlier proposals is skipped as duplicate; max `--max-new-cards` (3)
+  per run; no-op when ready queue >= `--min-ready-threshold` (3) unless `--force`; `--dry-run`.
+- **Guardrails:** rejects proposals that weaken verification/review, auth/audit/logging/token
+  safety, budgets/limits or retention/backup/monitoring safeguards, protected labels, or
+  non-Backlog/Ready statuses. Full charter/guardrail list: `docs/PLANNER_CHARTER.md`.
+- **Dispatcher trigger:** `swarmboard dispatch` already invokes `planner_hook` / `--planner-cmd`
+  when ready queue < `--planner-threshold` (cooldown 300s, skipped while paused), passing
+  `SWARMBOARD_PLANNER_*` env; tests cover dispatcher-triggered apply with fake planner output.
+- **Tests:** `tests/test_planner.py` covers capability map/doc sync, output parsing (list/object/
+  fenced JSON/invalid), validation, guardrails, dedupe, limits, dependencies, successor capture,
+  queue threshold/force, dry-run, dispatcher trigger integration and CLI `planner`/`capabilities`.
 
 ## Retrieval & context packs (derived, v2)
 
