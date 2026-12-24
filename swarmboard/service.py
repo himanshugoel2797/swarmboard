@@ -1622,39 +1622,135 @@ def artifact_file(conn: sqlite3.Connection, artifact_id: int, storage_dir: str) 
 # search & stats
 
 
-def _fts_match_query(q: str) -> str:
-    tokens = [t for t in re.split(r"\s+", (q or "").strip()) if t]
-    quoted = ['"' + t.replace('"', '""') + '"' for t in tokens]
-    return " AND ".join(quoted)
-
-
-def search(conn: sqlite3.Connection, q: str, kind: str | None = None, board_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
-    match = _fts_match_query(q)
-    if not match:
+def _parse_search_terms(q: str) -> list[str]:
+    """Split a query into terms and quoted phrases; reject unbalanced quotes."""
+    q = (q or "").strip()
+    if not q:
         return []
+    terms: list[str] = []
+    i = 0
+    while i < len(q):
+        if q[i].isspace():
+            i += 1
+            continue
+        if q[i] == '"':
+            j = q.find('"', i + 1)
+            if j == -1:
+                raise ApiError(400, "invalid_query", "unbalanced quote in search query")
+            phrase = q[i + 1 : j].strip()
+            if phrase:
+                terms.append(phrase)
+            i = j + 1
+        else:
+            j = i
+            while j < len(q) and not q[j].isspace() and q[j] != '"':
+                j += 1
+            tok = q[i:j].strip()
+            if tok:
+                terms.append(tok)
+            i = j
+    return terms
+
+
+def _fts_quote(term: str) -> str:
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _fts_match_query(q: str, mode: str = "and") -> str:
+    terms = _parse_search_terms(q)
+    if not terms:
+        return ""
+    op = " OR " if mode == "or" else " AND "
+    return op.join(_fts_quote(t) for t in terms)
+
+
+def search_query(
+    conn: sqlite3.Connection,
+    q: str,
+    kind: str | None = None,
+    board_id: int | None = None,
+    limit: int = 50,
+    *,
+    status: str | None = None,
+    label: str | None = None,
+    card_id: int | None = None,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Search FTS with filters/pagination; AND first, then OR fallback for multi-term queries."""
+    terms = _parse_search_terms(q)
+    if not terms:
+        return {"query": q, "mode": None, "hits": [], "count": 0, "total": 0, "limit": 0, "offset": 0}
     limit = max(1, min(int(limit), 200))
-    sql = "SELECT kind, ref_id, snippet(fts, 2, '[', ']', '…', 16) AS snippet, rank FROM fts WHERE fts MATCH ?"
-    params: list[Any] = [match]
-    if kind:
-        sql += " AND kind = ?"
-        params.append(kind)
-    sql += " ORDER BY rank LIMIT ?"
-    params.append(limit * 5)
-    try:
-        rows = conn.execute(sql, params).fetchall()
-    except sqlite3.OperationalError as exc:
-        raise ApiError(400, "invalid_query", f"invalid search query: {exc}")
-    hits: list[dict[str, Any]] = []
-    for r in rows:
-        hit = _enrich_hit(conn, r)
-        if hit is None:
-            continue
-        if board_id is not None and hit.get("board_id") != int(board_id):
-            continue
-        hits.append(hit)
-        if len(hits) >= limit:
-            break
-    return hits
+    offset = max(0, int(offset))
+
+    def run(mode: str) -> list[dict[str, Any]]:
+        match = _fts_match_query(q, mode)
+        sql = "SELECT kind, ref_id, snippet(fts, 2, '[', ']', '…', 16) AS snippet, rank FROM fts WHERE fts MATCH ?"
+        params: list[Any] = [match]
+        if kind:
+            sql += " AND kind = ?"
+            params.append(kind)
+        sql += " ORDER BY rank, kind, ref_id"
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise ApiError(400, "invalid_query", f"invalid search query: {exc}")
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            hit = _enrich_hit(conn, r)
+            if hit is None:
+                continue
+            if board_id is not None and hit.get("board_id") != int(board_id):
+                continue
+            if status is not None and hit.get("status") != status:
+                continue
+            if label is not None and label not in (hit.get("labels") or []):
+                continue
+            if card_id is not None and hit.get("card_id") != int(card_id):
+                continue
+            out.append(hit)
+        return out
+
+    mode = "and"
+    hits = run("and")
+    if not hits and len(terms) > 1:
+        mode = "or"
+        hits = run("or")
+    total = len(hits)
+    page = hits[offset : offset + limit]
+    return {"query": q, "mode": mode, "hits": page, "count": len(page), "total": total, "limit": limit, "offset": offset}
+
+
+def search(conn: sqlite3.Connection, q: str, kind: str | None = None, board_id: int | None = None, limit: int = 50, **kwargs: Any) -> list[dict[str, Any]]:
+    return search_query(conn, q, kind=kind, board_id=board_id, limit=limit, **kwargs)["hits"]
+
+
+def reindex_fts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Rebuild the derived FTS index from the source tables (cards/comments/attempts/artifacts)."""
+    counts = {"card": 0, "comment": 0, "attempt": 0, "artifact": 0}
+    with db.transaction(conn):
+        conn.execute("DELETE FROM fts")
+        for row in conn.execute("SELECT id, title, description, result_summary FROM cards ORDER BY id").fetchall():
+            body = _card_fts_body(row["title"], row["description"], row["result_summary"])
+            if body.strip():
+                conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('card',?,?)", (row["id"], body))
+                counts["card"] += 1
+        for row in conn.execute("SELECT id, body FROM comments ORDER BY id").fetchall():
+            body = row["body"] or ""
+            if body.strip():
+                conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('comment',?,?)", (row["id"], body))
+                counts["comment"] += 1
+        for row in conn.execute("SELECT id, summary FROM attempts ORDER BY id").fetchall():
+            body = row["summary"] or ""
+            if body.strip():
+                conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('attempt',?,?)", (row["id"], body))
+                counts["attempt"] += 1
+        for row in conn.execute("SELECT id, filename, kind FROM artifacts ORDER BY id").fetchall():
+            body = f"{row['filename']} {row['kind']}".strip()
+            if body:
+                conn.execute("INSERT INTO fts (kind, ref_id, body) VALUES ('artifact',?,?)", (row["id"], body))
+                counts["artifact"] += 1
+    return counts
 
 
 def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | None:
@@ -1662,7 +1758,10 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
     ref_id = int(r["ref_id"])
     base = {"kind": kind, "ref_id": ref_id, "snippet": r["snippet"], "rank": r["rank"]}
     if kind == "card":
-        card = conn.execute("SELECT c.id, c.title, c.status, c.board_id, b.name AS board_name, b.slug AS board_slug FROM cards c JOIN boards b ON b.id=c.board_id WHERE c.id=?", (ref_id,)).fetchone()
+        card = conn.execute(
+            "SELECT c.id, c.title, c.status, c.labels, c.board_id, b.name AS board_name, b.slug AS board_slug FROM cards c JOIN boards b ON b.id=c.board_id WHERE c.id=?",
+            (ref_id,),
+        ).fetchone()
         if card is None:
             return None
         base.update(
@@ -1673,12 +1772,14 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
                 "board_name": card["board_name"],
                 "board_slug": card["board_slug"],
                 "status": card["status"],
+                "labels": db.json_load(card["labels"], []),
             }
         )
         return base
     if kind == "comment":
         cm = conn.execute(
-            """SELECT cm.id, cm.card_id, c.title AS card_title, c.board_id, b.name AS board_name, b.slug AS board_slug, a.handle AS author
+            """SELECT cm.id, cm.card_id, c.title AS card_title, c.status AS status, c.labels AS labels, c.board_id,
+                      b.name AS board_name, b.slug AS board_slug, a.handle AS author
                FROM comments cm JOIN cards c ON c.id=cm.card_id JOIN boards b ON b.id=c.board_id
                LEFT JOIN actors a ON a.id=cm.author_id WHERE cm.id=?""",
             (ref_id,),
@@ -1692,6 +1793,8 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
                 "board_id": cm["board_id"],
                 "board_name": cm["board_name"],
                 "board_slug": cm["board_slug"],
+                "status": cm["status"],
+                "labels": db.json_load(cm["labels"], []),
                 "comment_id": cm["id"],
                 "author": cm["author"],
             }
@@ -1699,7 +1802,8 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
         return base
     if kind == "attempt":
         at = conn.execute(
-            """SELECT a.id, a.card_id, a.status AS attempt_status, c.title AS card_title, c.board_id, b.name AS board_name, b.slug AS board_slug
+            """SELECT a.id, a.card_id, a.status AS attempt_status, c.title AS card_title, c.status AS status, c.labels AS labels,
+                      c.board_id, b.name AS board_name, b.slug AS board_slug
                FROM attempts a JOIN cards c ON c.id=a.card_id JOIN boards b ON b.id=c.board_id WHERE a.id=?""",
             (ref_id,),
         ).fetchone()
@@ -1712,13 +1816,17 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
                 "board_id": at["board_id"],
                 "board_name": at["board_name"],
                 "board_slug": at["board_slug"],
+                "status": at["status"],
+                "labels": db.json_load(at["labels"], []),
                 "attempt_id": at["id"],
+                "attempt_status": at["attempt_status"],
             }
         )
         return base
     if kind == "artifact":
         ar = conn.execute(
-            """SELECT ar.id, ar.card_id, ar.filename, c.title AS card_title, c.board_id, b.name AS board_name, b.slug AS board_slug
+            """SELECT ar.id, ar.card_id, ar.filename, c.title AS card_title, c.status AS status, c.labels AS labels,
+                      c.board_id, b.name AS board_name, b.slug AS board_slug
                FROM artifacts ar JOIN cards c ON c.id=ar.card_id JOIN boards b ON b.id=c.board_id WHERE ar.id=?""",
             (ref_id,),
         ).fetchone()
@@ -1731,7 +1839,10 @@ def _enrich_hit(conn: sqlite3.Connection, r: sqlite3.Row) -> dict[str, Any] | No
                 "board_id": ar["board_id"],
                 "board_name": ar["board_name"],
                 "board_slug": ar["board_slug"],
+                "status": ar["status"],
+                "labels": db.json_load(ar["labels"], []),
                 "artifact_id": ar["id"],
+                "download_url": f"/api/artifacts/{ar['id']}/download",
             }
         )
         return base

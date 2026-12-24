@@ -437,11 +437,59 @@ class SwarmboardClient:
             self.clear_claim(result["card"]["id"])
         return result
 
-    def search(self, query: str, *, kind: str | None = None, board_id: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        data = self.request(
-            "GET", "/api/search", query={"q": query, "kind": kind, "board": board_id, "limit": limit}
+    def search_full(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        board_id: int | None = None,
+        limit: int = 50,
+        status: str | None = None,
+        label: str | None = None,
+        card_id: int | None = None,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        return self.request(
+            "GET",
+            "/api/search",
+            query={
+                "q": query,
+                "kind": kind,
+                "board": board_id,
+                "limit": limit,
+                "status": status,
+                "label": label,
+                "card": card_id,
+                "offset": offset,
+            },
+        )
+
+    def search(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        board_id: int | None = None,
+        limit: int = 50,
+        status: str | None = None,
+        label: str | None = None,
+        card_id: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        data = self.search_full(
+            query,
+            kind=kind,
+            board_id=board_id,
+            limit=limit,
+            status=status,
+            label=label,
+            card_id=card_id,
+            offset=offset,
         )
         return data.get("hits", [])
+
+    def reindex(self) -> dict[str, Any]:
+        return self.request("POST", "/api/reindex", json_body={})
 
     def stats(self) -> dict[str, Any]:
         return self.request("GET", "/api/stats")
