@@ -94,9 +94,14 @@ def backup(db_path: str, storage_dir: str, backup_dir: str, keep: int = 14) -> d
         },
         "integrity_check": integrity,
     }
-    with open(os.path.join(tmp, "manifest.json"), "w", encoding="utf-8") as fh:
+    manifest_path = os.path.join(tmp, "manifest.json")
+    with open(manifest_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2, sort_keys=True)
         fh.write("\n")
+    try:
+        os.chmod(manifest_path, 0o600)
+    except OSError:
+        pass
     os.replace(tmp, dest)
 
     # Retention: keep the newest `keep` backup directories.
