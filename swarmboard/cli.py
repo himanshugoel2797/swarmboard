@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Any
 
-from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, monitoring as monitoring_mod, planner as planner_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
+from . import __version__, backup as backup_mod, client as client_mod, db, dispatcher as dispatcher_mod, gateway as gateway_mod, monitoring as monitoring_mod, planner as planner_mod, retrieval as retrieval_mod, seed as seed_mod, server as server_mod, service, worker as worker_mod
 from .client import ClientError, SwarmboardClient
 from .formatting import WORKER_PROTOCOL, fmt_card_brief, fmt_card_line, fmt_duration, fmt_time
 from .service import ApiError
@@ -1240,6 +1240,32 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gateway(args: argparse.Namespace) -> int:
+    human_keys = list(args.human_key or []) + [k.strip() for k in os.environ.get("SWARMBOARD_GATEWAY_HUMAN_KEYS", "").split(",") if k.strip()]
+    swarm_keys = list(args.swarm_key or []) + [k.strip() for k in os.environ.get("SWARMBOARD_GATEWAY_SWARM_KEYS", "").split(",") if k.strip()]
+    policy = gateway_mod.GatewayPolicy(
+        total_slots=args.total_slots,
+        human_reserve=args.human_reserve,
+        swarm_throttle_target=args.swarm_throttle_target,
+        human_active_window_seconds=args.human_active_window,
+        admission_timeout_seconds=args.admission_timeout,
+        preempt_inflight=args.preempt_inflight,
+        pause_file=args.pause_file,
+        human_keys=human_keys,
+        swarm_keys=swarm_keys,
+        default_class=args.default_class,
+    )
+    gateway_mod.run_gateway(
+        args.listen_host,
+        args.listen_port,
+        args.upstream,
+        policy,
+        upstream_timeout=args.upstream_timeout,
+        quiet=not args.verbose,
+    )
+    return 0
+
+
 def cmd_demo(args: argparse.Namespace) -> int:
     base_dir = os.path.abspath(args.dir) if args.dir else tempfile.mkdtemp(prefix="swarmboard-demo-")
     os.makedirs(base_dir, exist_ok=True)
@@ -1509,6 +1535,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--dedupe-similarity", type=float, default=0.6, help="title token Jaccard threshold for duplicates (default 0.6)")
     p_plan.add_argument("--board", type=int, default=None, help="default board id for proposals without a board")
     p_plan.set_defaults(func=cmd_planner)
+
+    p_gateway = sub.add_parser("gateway", help="human-priority gateway in front of dsfront/OpenAI-compatible upstream (slot reserve, human-active throttle, preemption, pause file, TTFT metrics)")
+    p_gateway.add_argument("--listen-host", default="127.0.0.1")
+    p_gateway.add_argument("--listen-port", type=int, default=8088)
+    p_gateway.add_argument("--upstream", required=True, help="upstream base URL, e.g. http://spark0:8888")
+    p_gateway.add_argument("--total-slots", type=int, default=16)
+    p_gateway.add_argument("--human-reserve", type=int, default=2)
+    p_gateway.add_argument("--swarm-throttle-target", type=int, default=2, help="in-flight swarm requests to keep when a human becomes active (0-4 typical)")
+    p_gateway.add_argument("--human-active-window", type=float, default=30.0, help="seconds after human activity before swarm admissions resume")
+    p_gateway.add_argument("--admission-timeout", type=float, default=10.0, help="max seconds a request waits for a slot before 429")
+    p_gateway.add_argument("--upstream-timeout", type=float, default=300.0)
+    p_gateway.add_argument("--preempt-inflight", action=argparse.BooleanOptionalAction, default=True, help="cancel excess in-flight swarm streams when a human becomes active")
+    p_gateway.add_argument("--pause-file", default=None, help="pause file published while human-active (point dispatcher --pause-file here)")
+    p_gateway.add_argument("--human-key", action="append", default=[], help="API key classified as human (repeatable; or SWARMBOARD_GATEWAY_HUMAN_KEYS)")
+    p_gateway.add_argument("--swarm-key", action="append", default=[], help="API key classified as swarm (repeatable; or SWARMBOARD_GATEWAY_SWARM_KEYS)")
+    p_gateway.add_argument("--default-class", choices=["human", "swarm"], default="swarm", help="classification when no header/key matches (default: swarm)")
+    p_gateway.add_argument("--verbose", action="store_true", help="log method/path/status (never headers or keys)")
+    p_gateway.set_defaults(func=cmd_gateway)
 
     p_demo = sub.add_parser("demo", help="run a self-contained demo: temp DB + server + mock worker + independent verification")
     p_demo.add_argument("--dir", default=None, help="demo directory (default: temp dir)")

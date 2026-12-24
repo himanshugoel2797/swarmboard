@@ -212,7 +212,8 @@ with stable `--json` output across commands.
 `retrieval rebuild|status|eval --db ...` (derived retrieval index + context packs),
 `monitor --db ... [--once] [--interval 60] [--prometheus] [--json] [--alert-webhook URL]` (dashboard/alerts loop),
 `capabilities [--json]`, `planner --context|--proposals FILE|--proposals-cmd CMD [--dry-run --force --max-new-cards 3 --min-ready-threshold 3 --dedupe-similarity 0.6]` (capability map + planner role),
-`dispatch --workers-file FILE [--max-slots 16 --human-reserve 2 --max-attempts 3 --backoff-seconds 30 --planner-threshold 3 --planner-cmd CMD --pause-file PATH --once]` (dispatcher/scheduler).
+`dispatch --workers-file FILE [--max-slots 16 --human-reserve 2 --max-attempts 3 --backoff-seconds 30 --planner-threshold 3 --planner-cmd CMD --pause-file PATH --once]` (dispatcher/scheduler),
+`gateway --upstream URL [--total-slots 16 --human-reserve 2 --swarm-throttle-target 2 --human-active-window 30 --preempt-inflight/--no-preempt-inflight --pause-file PATH --human-key KEY --swarm-key KEY]` (human-priority proxy).
 
 ## REST API (base)
 
@@ -403,6 +404,35 @@ busy without doing any model work:
 - **Tests:** `tests/test_planner.py` covers capability map/doc sync, output parsing (list/object/
   fenced JSON/invalid), validation, guardrails, dedupe, limits, dependencies, successor capture,
   queue threshold/force, dry-run, dispatcher trigger integration and CLI `planner`/`capabilities`.
+
+## Human-priority gateway
+
+`swarmboard gateway --upstream http://spark0:8888` is a thin stdlib HTTP proxy in front of dsfront /
+an OpenAI-compatible upstream that protects human requests under swarm load (`swarmboard/gateway.py`):
+
+- **Classification:** `X-Swarmboard-Priority: human|swarm` (or `X-Swarmboard-Class`) header, or API
+  keys in `--human-key` / `--swarm-key` (or `SWARMBOARD_GATEWAY_HUMAN_KEYS` / `SWARMBOARD_GATEWAY_SWARM_KEYS`);
+  unmatched requests use `--default-class` (default `swarm`).
+- **Slot budget:** `--total-slots 16 --human-reserve 2` → swarm budget 14; humans can use any slot
+  including the reserved two. Requests wait up to `--admission-timeout` then get `429` with
+  `Retry-After` (`swarm_busy` / `swarm_throttled` / `human_busy`).
+- **Human-active throttle:** any human request marks human-active for `--human-active-window` (default
+  30s): new swarm admissions are refused/throttled, and with `--preempt-inflight` (default on) excess
+  in-flight swarm streams above `--swarm-throttle-target` (default 2; 0-4 typical) are cancelled at the
+  next stream-chunk boundary and return/close as preempted; swarm admissions resume after the idle
+  window. `--no-preempt-inflight` lets in-flight swarm requests finish naturally.
+- **Dispatcher cooperation:** `--pause-file PATH` is created while human-active and removed after idle;
+  run the dispatcher with `--pause-file PATH` so it stops launching new workers too.
+- **Observability:** `GET /gateway/stats` returns active counts, admitted/rejected/throttled/preempted
+  counts, human/swarm TTFT (count/avg/max), durations, human-active events and pause-file state.
+- **Failure modes / token safety:** gateway binds `127.0.0.1` by default; bind a tailnet/LAN address
+  only behind TLS/reverse-proxy auth. Upstream connection failures return `502 upstream_unavailable`
+  without leaking details; logs never include headers/keys (`--verbose` logs method/path/status only);
+  API keys are supplied via env/args and never written to stats. Upstream streaming responses are
+  relayed; `preempt_inflight` closes the upstream connection at the next chunk boundary.
+- **Tests / load test:** `tests/test_gateway.py` runs a fake upstream engine measuring max concurrent
+  swarm vs human requests, human TTFT under 3-swarm saturation, human-active throttling + pause file +
+  resume after idle, mid-stream swarm preemption, classification and 502 failure handling.
 
 ## Retrieval & context packs (derived, v2)
 
