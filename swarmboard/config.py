@@ -58,6 +58,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "sandbox": {
         "mode": "auto",
+        "allow_weak_fallback": False,
         "allowed_env": ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SWARMBOARD_TOKEN_FILE"],
         "command_timeout_seconds": 600,
         "max_output_bytes": 65536,

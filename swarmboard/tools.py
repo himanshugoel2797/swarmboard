@@ -256,11 +256,12 @@ def _restore_protected(workspace: str, before: dict[str, tuple[bytes, int]], aft
             pass
         touched.append(rel)
     for rel in sorted(set(before) & set(after)):
-        if before[rel][0] != after[rel][0]:
+        if before[rel][0] != after[rel][0] or before[rel][1] != after[rel][1]:
             data, mode = before[rel]
             full = os.path.join(ws, rel)
-            with open(full, "wb") as fh:
-                fh.write(data)
+            if before[rel][0] != after[rel][0]:
+                with open(full, "wb") as fh:
+                    fh.write(data)
             try:
                 os.chmod(full, mode)
             except OSError:
@@ -462,7 +463,7 @@ class ToolRegistry:
         result = sandbox.run_shell(str(a["command"]), self.workspace, timeout=float(timeout) if timeout is not None else None, config=self.sb_cfg)
         if self.protected_paths:
             after = _protected_snapshot(self.workspace, self.protected_paths)
-            if set(after) != set(before) or any(after[k][0] != before[k][0] for k in set(before) & set(after)):
+            if set(after) != set(before) or any(after[k][0] != before[k][0] or after[k][1] != before[k][1] for k in set(before) & set(after)):
                 restored = _restore_protected(self.workspace, before, after)
                 raise ToolError(f"shell command modified protected paths (reverted): {', '.join(restored[:10])}", "protected_path_violation")
         return result

@@ -1393,7 +1393,7 @@ def override_status(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, 
         )
     else:
         conn.execute(
-            "UPDATE cards SET status=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+            "UPDATE cards SET status=?, verified_by=NULL, verified_at=NULL, verification_result=NULL, verification_note=NULL, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
             (status, now, card_id),
         )
     payload = {"from": row["status"], "to": status, "override": True, "reason": reason}
@@ -1426,6 +1426,53 @@ def _expire_running_attempts(conn: sqlite3.Connection, card_id: int, kinds: tupl
         (now, card_id, *kinds),
     )
 
+
+MAX_WORK_ATTEMPTS = 5
+
+
+def _reap_card_expired_work_lease(conn: sqlite3.Connection, row: sqlite3.Row, now: float) -> bool:
+    """If a card is In Progress with an expired owner lease, release it back to Pending and fail the stale attempt."""
+    if row["status"] != "In Progress" or row["owner_id"] is None:
+        return False
+    lease = row["lease_expires_at"]
+    if lease is not None and lease > now:
+        return False
+    _expire_running_attempts(conn, int(row["id"]), ("work", "improvement"), now)
+    conn.execute(
+        "UPDATE cards SET status='Pending', owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+        (now, int(row["id"])),
+    )
+    _log_event(conn, card_id=int(row["id"]), actor_id=row["owner_id"], type_="lease_expired", payload={"previous_status": "In Progress", "to": "Pending"})
+    _log_event(conn, card_id=int(row["id"]), actor_id=row["owner_id"], type_="state_change", payload={"from": "In Progress", "to": "Pending", "source": "lease_expired"})
+    _rollup_epic(conn, row["parent_card_id"], row["owner_id"])
+    return True
+
+
+def reap_expired_claims(conn: sqlite3.Connection) -> dict[str, int]:
+    """Release cards whose work/review leases expired (dead workers / crashed attempts). Safe to call periodically."""
+    now = db.now()
+    released_work = 0
+    released_review = 0
+    with db.transaction(conn):
+        rows = conn.execute("SELECT * FROM cards WHERE status='In Progress' AND owner_id IS NOT NULL").fetchall()
+        for row in rows:
+            if _reap_card_expired_work_lease(conn, row, now):
+                released_work += 1
+        review_rows = conn.execute("SELECT * FROM cards WHERE status='Pending Review' AND review_owner_id IS NOT NULL").fetchall()
+        for row in review_rows:
+            lease = row["review_lease_expires_at"]
+            if lease is not None and lease > now:
+                continue
+            _expire_running_attempts(conn, int(row["id"]), ("review",), now)
+            conn.execute(
+                "UPDATE cards SET review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+                (now, int(row["id"])),
+            )
+            _log_event(conn, card_id=int(row["id"]), actor_id=row["review_owner_id"], type_="review_release", payload={"source": "lease_expired"})
+            released_review += 1
+    return {"released_work": released_work, "released_review": released_review}
+
+
 def claim_card(
     conn: sqlite3.Connection,
     actor: sqlite3.Row,
@@ -1439,6 +1486,10 @@ def claim_card(
     lease = _validate_lease(lease_seconds)
     with db.transaction(conn):
         row = _get_card_row(conn, card_id)
+        if row["status"] == "In Progress" and row["owner_id"] is not None:
+            # expired work lease: reap and allow the claim to proceed
+            if _reap_card_expired_work_lease(conn, row, db.now()):
+                row = _get_card_row(conn, card_id)
         if row["status"] != "Pending":
             raise ApiError(409, "invalid_transition", f"only Pending tasks can be claimed (currently {row['status']})")
         if row["kind"] == "plan":
@@ -1469,6 +1520,9 @@ def claim_card(
                 if int(prior_succeeded) > 0:
                     raise ApiError(403, "not_fresh_builder", "builder already completed a work attempt on this card")
         board = _get_board_row(conn, row["board_id"])
+        project = _get_project_row(conn, int(board["project_id"]))
+        if int(project["paused"] or 0) == 1:
+            raise ApiError(409, "project_paused", f"project '{project['name']}' is paused; resume it before claiming work")
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
         _expire_running_attempts(conn, card_id, ("work",), now)
         token = _new_token("sbclaim_")
@@ -1885,7 +1939,9 @@ def list_cards(
         params.append(int(parent_card_id))
     if ready_only:
         where.append("c.status='Pending' AND c.kind IN ('task','bug') AND c.parent_card_id IS NOT NULL OR c.status='Pending' AND c.kind IN ('task','bug')")
-    sql = "SELECT c.* FROM cards c JOIN boards b ON b.id=c.board_id"
+    sql = "SELECT c.* FROM cards c JOIN boards b ON b.id=c.board_id JOIN projects p ON p.id=b.project_id"
+    if ready_only:
+        where.append("COALESCE(p.paused,0)=0")
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY c.priority DESC, c.sort_key ASC, c.id ASC"
@@ -2118,6 +2174,15 @@ def finish_attempt(
             if card["status"] != "In Progress":
                 raise ApiError(409, "invalid_transition", f"card is not In Progress (currently {card['status']})")
             new_status = "Pending Review" if status == "succeeded" else "Pending"
+            quarantined = False
+            if status != "succeeded":
+                failed_count = int(conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status IN ('failed','cancelled','preempted')",
+                    (card["id"],),
+                ).fetchone()[0]) + 1  # include the current failure (attempt row not yet updated)
+                if failed_count >= MAX_WORK_ATTEMPTS:
+                    new_status = "Blocked"
+                    quarantined = True
             new_verification = None
             conn.execute(
                 """UPDATE attempts SET status=?, ended_at=?, summary=COALESCE(?, summary), error=?, session_id=COALESCE(?, session_id),
@@ -2133,6 +2198,8 @@ def finish_attempt(
                 (new_status, summary, actor["id"], session_id or attempt["session_id"], new_status, now, now, card["id"]),
             )
             _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="attempt_finished", payload={"attempt_id": attempt_id, "kind": kind, "status": status, "card_status": new_status, "summary": summary, "error": error})
+            if quarantined:
+                _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="quarantined", payload={"failed_attempts": int(failed_count), "max_attempts": MAX_WORK_ATTEMPTS, "reason": "repeated failures - needs human attention"})
             if new_status != card["status"]:
                 _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="state_change", payload={"from": card["status"], "to": new_status, "source": "attempt_finished"})
             if summary:
@@ -2417,6 +2484,12 @@ def get_stats(conn: sqlite3.Connection) -> dict[str, Any]:
             "dismissed": int(conn.execute("SELECT COUNT(*) FROM ideas WHERE status='Dismissed'").fetchone()[0]),
         },
         "plan_cards": int(conn.execute("SELECT COUNT(*) FROM cards WHERE kind='plan'").fetchone()[0]),
+        "proxy_usage": {
+            "requests": int(conn.execute("SELECT COUNT(*) FROM proxy_usage").fetchone()[0]),
+            "prompt_tokens": int(conn.execute("SELECT COALESCE(SUM(prompt_tokens),0) FROM proxy_usage").fetchone()[0]),
+            "completion_tokens": int(conn.execute("SELECT COALESCE(SUM(completion_tokens),0) FROM proxy_usage").fetchone()[0]),
+            "cost_usd": float(conn.execute("SELECT COALESCE(SUM(cost_usd),0) FROM proxy_usage").fetchone()[0]),
+        },
     }
 
 
@@ -2472,3 +2545,100 @@ def create_demo_data(conn: sqlite3.Connection, actor: sqlite3.Row) -> dict[str, 
         status="Pending",
     )
     return {"project": project, "boards": [board], "epic": epic, "idea": idea, "task": task, "created": True}
+
+# ---------------------------------------------------------------------------
+# human controls, attention, proxy usage
+
+
+def set_project_paused(conn: sqlite3.Connection, actor: sqlite3.Row, project_id: int, paused: bool) -> dict[str, Any]:
+    _require_human_or_planner(actor)
+    row = _get_project_row(conn, int(project_id))
+    conn.execute("UPDATE projects SET paused=?, updated_at=? WHERE id=?", (1 if paused else 0, db.now(), int(project_id)))
+    _log_event(conn, actor_id=actor["id"], type_="project_paused" if paused else "project_resumed", payload={"project_id": int(project_id)})
+    return _project_public(_get_project_row(conn, int(project_id)))
+
+
+def get_attention(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Human attention inbox: blocked/quarantined cards, needs-improvement cards, stalled reviews, paused projects, pending plans."""
+    now = db.now()
+    items: list[dict[str, Any]] = []
+    rows = conn.execute(
+        """SELECT c.*, b.name AS board_name, b.project_id AS project_id, p.name AS project_name FROM cards c
+           JOIN boards b ON b.id=c.board_id JOIN projects p ON p.id=b.project_id
+           WHERE c.status='Blocked' ORDER BY c.updated_at DESC LIMIT 100"""
+    ).fetchall()
+    for r in rows:
+        q = conn.execute("SELECT payload FROM events WHERE card_id=? AND type='quarantined' ORDER BY id DESC LIMIT 1", (int(r["id"]),)).fetchone()
+        detail = "blocked"
+        if q is not None:
+            try:
+                payload = db.json_load(q["payload"], {})
+                detail = f"quarantined after {payload.get('failed_attempts')} failed attempts"
+            except Exception:
+                pass
+        items.append({"type": "blocked_card", "severity": "high", "card_id": int(r["id"]), "project_id": int(r["project_id"]), "title": r["title"], "detail": detail, "updated_at": r["updated_at"]})
+    rows = conn.execute(
+        """SELECT c.*, b.name AS board_name, b.project_id AS project_id, p.name AS project_name FROM cards c
+           JOIN boards b ON b.id=c.board_id JOIN projects p ON p.id=b.project_id
+           WHERE c.status='Needs Improvement' ORDER BY c.updated_at DESC LIMIT 100"""
+    ).fetchall()
+    for r in rows:
+        items.append({"type": "needs_improvement", "severity": "medium", "card_id": int(r["id"]), "project_id": int(r["project_id"]), "title": r["title"], "detail": "reviewer requested improvements; builder resume pending", "updated_at": r["updated_at"]})
+    rows = conn.execute(
+        """SELECT c.*, b.name AS board_name, b.project_id AS project_id, p.name AS project_name FROM cards c
+           JOIN boards b ON b.id=c.board_id JOIN projects p ON p.id=b.project_id
+           WHERE c.status='Pending Review' AND c.review_owner_id IS NULL AND COALESCE(c.review_entered_at, c.updated_at) < ? ORDER BY c.updated_at DESC LIMIT 100""",
+        (now - 300,),
+    ).fetchall()
+    for r in rows:
+        items.append({"type": "review_waiting", "severity": "medium", "card_id": int(r["id"]), "project_id": int(r["project_id"]), "title": r["title"], "detail": "Pending Review with no reviewer for >5 minutes", "updated_at": r["updated_at"]})
+    rows = conn.execute(
+        """SELECT c.*, b.name AS board_name, b.project_id AS project_id, p.name AS project_name FROM cards c
+           JOIN boards b ON b.id=c.board_id JOIN projects p ON p.id=b.project_id
+           WHERE c.kind='plan' AND c.status='Pending' ORDER BY c.updated_at DESC LIMIT 50"""
+    ).fetchall()
+    for r in rows:
+        items.append({"type": "plan_requested", "severity": "low", "card_id": int(r["id"]), "project_id": int(r["project_id"]), "title": r["title"], "detail": "plan requested; waiting for a planner agent", "updated_at": r["updated_at"]})
+    rows = conn.execute("SELECT * FROM projects WHERE COALESCE(paused,0)=1 ORDER BY updated_at DESC").fetchall()
+    for r in rows:
+        items.append({"type": "project_paused", "severity": "low", "project_id": int(r["id"]), "title": r["name"], "detail": "project paused by human", "updated_at": r["updated_at"]})
+    return {"count": len(items), "items": items, "generated_at": now}
+
+
+def record_proxy_usage(conn: sqlite3.Connection, record: dict[str, Any]) -> int:
+    """Persist proxy request metadata/usage only (never prompt/response content)."""
+    cur = conn.execute(
+        """INSERT INTO proxy_usage (ts, actor_id, actor_handle, class, model, status, prompt_tokens, completion_tokens, cost_usd, ttft_ms, duration_ms, streamed, error)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            db.now(),
+            record.get("actor_id"),
+            record.get("actor_handle"),
+            str(record.get("class") or record.get("cls") or ""),
+            str(record.get("model") or ""),
+            int(record.get("status") or 0),
+            int(record.get("prompt_tokens") or 0),
+            int(record.get("completion_tokens") or 0),
+            float(record.get("cost_usd") or 0.0),
+            record.get("ttft_ms"),
+            record.get("duration_ms"),
+            1 if record.get("streamed") else 0,
+            record.get("error"),
+        ),
+    )
+    return int(cur.lastrowid)
+
+
+def list_proxy_usage(conn: sqlite3.Connection, limit: int = 100) -> dict[str, Any]:
+    limit = max(1, min(int(limit), 1000))
+    rows = conn.execute("SELECT * FROM proxy_usage ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    agg = conn.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(prompt_tokens),0) AS p, COALESCE(SUM(completion_tokens),0) AS c, COALESCE(SUM(cost_usd),0) AS cost FROM proxy_usage"
+    ).fetchone()
+    by_class = conn.execute("SELECT COALESCE(class,'') AS class, COUNT(*) AS n, COALESCE(SUM(prompt_tokens),0) AS p, COALESCE(SUM(completion_tokens),0) AS c FROM proxy_usage GROUP BY class").fetchall()
+    return {
+        "totals": {"requests": int(agg["n"]), "prompt_tokens": int(agg["p"]), "completion_tokens": int(agg["c"]), "cost_usd": float(agg["cost"])},
+        "by_class": {r["class"] or "unknown": {"requests": int(r["n"]), "prompt_tokens": int(r["p"]), "completion_tokens": int(r["c"])} for r in by_class},
+        "items": [dict(r) for r in rows],
+    }
+

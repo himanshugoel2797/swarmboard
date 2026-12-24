@@ -51,6 +51,14 @@ Statuses: `Backlog`, `Pending`, `In Progress`, `Pending Review`, `Needs Improvem
 
 Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`, or `parent_card_id`; they may only edit cards they actively hold `In Progress` (title/description/result_summary/priority/labels).
 
+## Controls, failure handling, observability
+
+- Projects can be paused/resumed by humans/planners (`paused` flag); workers skip paused projects and claims return `project_paused`. Card cancellation/override makes in-flight agent loops stop at the next step (ownership check before each model call) and mark the attempt cancelled.
+- Lease expiry: `service.reap_expired_claims` runs periodically (dispatcher reaper thread) and on claim; expired In Progress work leases release the card to Pending and mark running attempts `lease_expired`; expired review leases clear review ownership. Agents run a background heartbeat thread per attempt.
+- Repeated work failures (>= 5 failed work/improvement attempts) quarantine the card to `Blocked` (`quarantined` event); `GET /api/attention` lists blocked/quarantined cards, Needs Improvement, stalled Pending Review, pending plan requests, paused projects.
+- Reviewers get project `test_command`/`lint_command` run automatically in their materialized workspace (trusted checks injected into the prompt); builder workspace files are captured as `workspace-files.tar.gz` and `workspace.diff` artifacts and materialized into reviewer/improvement workspaces.
+- Proxy requests persist metadata/usage only to `proxy_usage` (no content); `/api/proxy/usage` + `/api/stats` + UI show totals. Workers register status (`/api/workers`) and are supervised (errors are caught, backoff, thread restart inside loop).
+
 ## Attempts, verifications, artifacts
 
 - `attempts`: `kind` ∈ `work`, `improvement`, `review`; status `running` → `succeeded|failed|cancelled|preempted` (work/improvement) or `verified|needs_improvement` (review); actor, session_id, parent_attempt_id (resume), model, runner, tokens, cost, steps, summary, error, transcript artifact ref, workspace ref.

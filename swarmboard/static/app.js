@@ -274,8 +274,10 @@
         <span class="muted" style="font-size:12.5px">${esc(board.project ? board.project.name : "")}</span>
         <span class="spacer"></span>
         ${projectDetail && projectDetail.plan_status && projectDetail.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(projectDetail.plan_status)}</span>` : ""}
+        ${projectDetail && projectDetail.paused ? `<span class="pill status-Blocked">paused</span>` : ""}
         <button class="btn btn-sm btn-ghost" data-action="refresh-board">Refresh</button>
         ${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-sm btn-ghost" data-action="plan-project">Plan project</button>` : ""}
+        ${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-sm btn-ghost" data-action="${projectDetail && projectDetail.paused ? "resume-project" : "pause-project"}">${projectDetail && projectDetail.paused ? "Resume project" : "Pause project"}</button>` : ""}
         <button class="btn btn-sm" data-action="new-card">New card</button>
       </div>
       <div class="board-columns">
@@ -589,10 +591,13 @@ function openPromoteIdeaProjectForm() {
   // ------------------------------------------------------------------ status view
   async function renderStatus() {
     const main = $("#main");
-    let stats = null, proxy = null, events = [];
+    let stats = null, proxy = null, events = [], attention = null, workers = [], usage = null;
     try { stats = await api("GET", "/api/stats"); } catch (e) {}
     if (state.meta && state.meta.proxy_enabled) { try { proxy = await api("GET", "/api/proxy/status"); } catch (e) {} }
     try { events = (await api("GET", "/api/events?limit=40")).events || []; } catch (e) {}
+    try { attention = await api("GET", "/api/attention"); } catch (e) {}
+    try { workers = (await api("GET", "/api/workers")).workers || []; } catch (e) {}
+    try { usage = await api("GET", "/api/proxy/usage?limit=20"); } catch (e) {}
     if (!stats) { main.innerHTML = `<div class="empty">Stats unavailable.</div>`; return; }
     const statuses = stats.cards_by_status || {};
     const maxStatus = Math.max(1, ...Object.values(statuses));
@@ -611,14 +616,30 @@ function openPromoteIdeaProjectForm() {
         ${STATUSES.filter((s) => s !== "Promoted" || statuses[s]).map((s) => `<div class="bar-row"><span class="name">${esc(s)}</span><span class="bar"><i style="width:${Math.round(((statuses[s] || 0) / maxStatus) * 100)}%;background:${statusColor(s)}"></i></span><span class="n">${statuses[s] || 0}</span></div>`).join("")}
         <div class="faint" style="font-size:12px;margin-top:6px">${stats.projects} projects · ${stats.boards} boards · ${stats.artifacts} artifacts · ${stats.edges} edges · ${stats.events} events</div>
       </div>
-      ${proxy ? renderProxyPanel(proxy) : `<div class="panel"><h3>LLM proxy</h3><div class="muted">${state.meta && state.meta.proxy_enabled ? "Proxy enabled; status endpoint unavailable." : "Proxy not enabled on this server."}</div></div>`}
+      ${renderAttentionPanel(attention)}
+      ${renderWorkersPanel(workers)}
+      ${proxy ? renderProxyPanel(proxy, usage) : `<div class="panel"><h3>LLM proxy</h3><div class="muted">${state.meta && state.meta.proxy_enabled ? "Proxy enabled; status endpoint unavailable." : "Proxy not enabled on this server."}</div></div>`}
       <div class="panel"><h3>Recent activity</h3>
         ${events.length ? events.slice().reverse().map((e) => `<div class="event-row"><span class="t">${timeAgo(e.created_at)}</span><span class="typ">${esc(e.type)}</span><span class="muted">${e.actor ? esc(e.actor.handle) : ""}</span>${e.card_id ? `<a href="#/card/${e.card_id}" data-action="open-card" data-id="${e.card_id}">card #${e.card_id}</a>` : ""}<span class="faint">${esc(JSON.stringify(e.payload || {}).slice(0, 160))}</span></div>`).join("") : `<div class="empty">No events yet.</div>`}
       </div>`;
     bindActions(main);
   }
 
-  function renderProxyPanel(p) {
+  function renderAttentionPanel(a) {
+    if (!a) return "";
+    const items = a.items || [];
+    return `<div class="panel"><h3>Needs attention (${a.count || 0})</h3>
+      ${items.length ? `<div class="list">${items.map((it) => `<div class="art-item"><span class="pill ${it.severity === "high" ? "status-Blocked" : (it.severity === "medium" ? "status-NeedsImprovement" : "status-Pending")}">${esc(it.severity)}</span><b>${esc(it.type)}</b>${it.card_id ? `<a href="#/card/${it.card_id}" data-action="open-card" data-id="${it.card_id}">#${it.card_id} ${esc(it.title || "")}</a>` : `<span>${esc(it.title || "")}</span>`}<span class="muted">${esc(it.detail || "")}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(it.updated_at)}</span></div>`).join("")}</div>` : `<div class="muted" style="font-size:12.5px">Nothing needs human attention.</div>`}
+    </div>`;
+  }
+
+  function renderWorkersPanel(workers) {
+    return `<div class="panel"><h3>Workers</h3>
+      ${workers.length ? `<div class="list">${workers.map((w) => `<div class="art-item"><span class="pill ${w.status === "running" ? "status-Done" : (w.status === "error" ? "status-Blocked" : "")}">${esc(w.status || "?")}</span><b>${esc(w.handle)}</b><span class="pill">${esc(w.role || "")}</span>${w.model ? `<span class="faint">model ${esc(w.model)}</span>` : ""}${w.error ? `<span class="muted" style="color:var(--danger)">${esc(w.error)}</span>` : ""}<span class="grow"></span><span class="faint" style="font-size:11.5px">${w.last_poll ? "polled " + timeAgo(w.last_poll) : ""}</span></div>`).join("")}</div>` : `<div class="muted" style="font-size:12.5px">No worker runtime started (API/UI only, or agents disabled).</div>`}
+    </div>`;
+  }
+
+  function renderProxyPanel(p, usage) {
     const models = p.models || p.model_count || "";
     return `<div class="panel"><h3>LLM proxy (llm.internal)</h3>
       <div class="stat-grid">
@@ -629,6 +650,7 @@ function openPromoteIdeaProjectForm() {
       </div>
       <div class="faint" style="font-size:12px">total concurrency ${p.total_concurrency != null ? p.total_concurrency : "–"} · upstream ${esc(p.upstream_base_url || "llm.internal")}${p.paused_attempts != null ? ` · paused attempts ${p.paused_attempts}` : ""}${p.ttft_ms != null ? ` · avg TTFT ${p.ttft_ms} ms` : ""}${models ? ` · models ${typeof models === "number" ? models : esc(JSON.stringify(models).slice(0, 200))}` : ""}</div>
       ${p.preempted != null ? `<div class="faint" style="font-size:12px">preempted/429 swarm calls: ${p.preempted}</div>` : ""}
+      ${usage && usage.totals ? `<div class="faint" style="font-size:12px;margin-top:6px">persisted usage: ${usage.totals.requests} requests · ${fmtNum(usage.totals.prompt_tokens + usage.totals.completion_tokens)} tokens · $${Number(usage.totals.cost_usd || 0).toFixed(4)}${usage.by_class ? " · " + Object.entries(usage.by_class).map(([k, v]) => `${esc(k)}: ${v.requests}`).join(", ") : ""}</div>` : ""}
     </div>`;
   }
 
@@ -642,7 +664,7 @@ function openPromoteIdeaProjectForm() {
       <div class="page-head"><h2>Admin</h2><span class="spacer"></span>${isHuman() ? `<button class="btn btn-sm btn-ghost" data-action="demo-data">Load sample data</button>` : ""}</div>
       ${!isHuman() ? `<div class="help" style="margin-bottom:10px">Signed in as ${state.whoami ? esc(state.whoami.handle) : "nobody"} (${state.whoami ? state.whoami.kind : "?"}). Admin actions require a human actor.</div>` : ""}
       <div class="panel"><h3>Projects</h3>
-        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
+        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.paused ? `<span class="pill status-Blocked">paused</span>` : ""}${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
         ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-project">New project</button> <button class="btn btn-sm btn-ghost" data-action="new-board">New board</button></div>` : ""}
       </div>
       <div class="panel"><h3>Actors</h3>
@@ -1059,6 +1081,8 @@ function openPromoteIdeaProjectForm() {
         case "rotate-token": return rotateToken(el);
         case "open-idea": return openIdea(Number(el.dataset.id));
         case "plan-project": return planProject(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId);
+        case "pause-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, true);
+        case "resume-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, false);
         case "promote-idea-project": return openPromoteIdeaProjectForm();
         case "promote-idea-task": return openPromoteIdeaTaskForm();
         case "dismiss-idea": { await api("POST", `/api/ideas/${state.idea.id}/dismiss`, { reason: "dismissed from UI" }); closeModal(); toast("Idea dismissed", "ok"); if (state.view === "ideas") await renderIdeas(); return; }
@@ -1068,6 +1092,15 @@ function openPromoteIdeaProjectForm() {
     } catch (e) {
       toast(e.message || String(e), "err");
     }
+  }
+
+  async function setProjectPaused(projectId, paused) {
+    if (!projectId) { toast("Select a project first", "err"); return; }
+    await api("POST", `/api/projects/${projectId}/${paused ? "pause" : "resume"}`, {});
+    toast(paused ? "Project paused — workers will not claim its tasks" : "Project resumed", "ok");
+    if (state.view === "board") await renderBoard();
+    else if (state.view === "admin") await renderAdmin();
+    else if (state.view === "status") await renderStatus();
   }
 
   async function planProject(projectId) {

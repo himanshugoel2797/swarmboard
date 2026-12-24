@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS projects (
   merge_target TEXT NOT NULL DEFAULT 'main',
   default_model TEXT NOT NULL DEFAULT '',
   default_tools TEXT NOT NULL DEFAULT '[]',
+  paused INTEGER NOT NULL DEFAULT 0,
   created_by INTEGER REFERENCES actors(id),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
@@ -264,6 +265,25 @@ CREATE TABLE IF NOT EXISTS idea_comments (
 
 CREATE INDEX IF NOT EXISTS idx_idea_comments_idea ON idea_comments(idea_id);
 
+CREATE TABLE IF NOT EXISTS proxy_usage (
+  id INTEGER PRIMARY KEY,
+  ts REAL NOT NULL,
+  actor_id INTEGER,
+  actor_handle TEXT,
+  class TEXT,
+  model TEXT,
+  status INTEGER,
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  ttft_ms REAL,
+  duration_ms REAL,
+  streamed INTEGER NOT NULL DEFAULT 0,
+  error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_proxy_usage_ts ON proxy_usage(ts);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   kind UNINDEXED,
   ref_id UNINDEXED,
@@ -311,6 +331,10 @@ def migrate(conn: sqlite3.Connection) -> None:
     actor_cols = [r[1] for r in conn.execute("PRAGMA table_info(actors)").fetchall()]
     if "role" not in actor_cols:
         conn.execute("ALTER TABLE actors ADD COLUMN role TEXT")
+    # projects.paused (human pause/resume)
+    project_cols = [r[1] for r in conn.execute("PRAGMA table_info(projects)").fetchall()]
+    if "paused" not in project_cols:
+        conn.execute("ALTER TABLE projects ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
     # cards.kind CHECK may predate kind='plan' on existing DBs: rebuild table preserving rows
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
     if row is not None and "'plan'" not in (row[0] or ""):

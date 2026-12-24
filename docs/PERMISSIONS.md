@@ -21,9 +21,9 @@
 
 ## Protected paths (enforced in the tool layer)
 
-Effective protected paths = base defaults (`.github/workflows/`, `.forgejo/workflows/`) + project `protected_paths` (set by humans when creating/updating a project; list trusted acceptance/verification tests, auth/security code, budgets/guardrails, schema migrations, etc. here). Enforcement in `ToolRegistry`:
+Effective protected paths = base defaults (only `.github/workflows/` and `.forgejo/workflows/`) + project `protected_paths` (set by humans when creating/updating a project). Projects should list their trusted acceptance/verification tests, auth/security code, budgets/guardrails, schema migrations, etc. in `protected_paths` — those categories are not hard-coded defaults. Enforcement in `ToolRegistry`:
 - `write_file` / `edit_file` to a protected path (exact file or directory prefix) is rejected with tool error `protected_path` before any write.
-- `run_shell` snapshots all protected-path files before the command and compares afterwards; if the command creates/modifies/deletes anything under protected paths (including via `git apply`, redirects, sed, mv, rm), the snapshot is restored (new files removed, changed/deleted files restored) and the tool returns `protected_path_violation`.
+- `run_shell` snapshots all protected-path files (content + permissions) before the command and compares afterwards; if the command creates/modifies/deletes anything under protected paths or changes their permissions (including via `git apply`, redirects, sed, mv, rm, chmod), the snapshot is restored and the tool returns `protected_path_violation`.
 - Read-only access and `search_files` remain allowed. Maintainers/humans change protected files directly (merge gate / project config), not through agent tools.
 - Reviewers are expected to check the diff does not touch protected paths; trusted acceptance tests from base/main are run in a fresh worktree.
 
@@ -43,8 +43,18 @@ Effective protected paths = base defaults (`.github/workflows/`, `.forgejo/workf
 
 ## Sandbox honesty
 
-`sandbox.sandbox_info()` reports the active mode: `mode="bubblewrap"` (`strong_isolation=true`, `network_isolated=true` unless `network=host`) vs `mode="unprivileged"` (`strong_isolation=false`, `network_isolated=false`, notes `FALLBACK weaker isolation: ...`). The unprivileged fallback is an unprivileged workspace + env scrub + rlimits, not a security boundary; deployments needing strong isolation should install bubblewrap/rootless container support. No host-level pip/apt installs by agents (workspace-local only).
+`sandbox.sandbox_info()` probes bubblewrap for real: `mode="bubblewrap"` (`strong_isolation=true`, `network_isolated=true` unless `network=host`; masks the whole data dir — DB/artifact storage/tokens/sibling workspaces — and `/etc/swarmboard` with tmpfs) vs `mode="unprivileged"` (`strong_isolation=false`, `network_isolated=false`, notes `FALLBACK weaker isolation: ...` plus probe error if any). **In `auto` mode, if bubblewrap is unavailable, `run_shell` refuses to execute** (`sandbox_unavailable`, exit 126) instead of silently running with the same-user fallback; an operator can explicitly accept the weaker fallback with `sandbox.mode="unprivileged"` or `sandbox.allow_weak_fallback=true`. No host-level pip/apt installs by agents (workspace-local only).
 
 ## Human proxy logging
 
 Human harness requests through the proxy record metadata/usage only (counts, tokens, cost, TTFT, status); prompt/response content is not logged by default (`human_requests_log_content=false`). Internal swarm attempts record full canonical transcripts in the board ledger (redacted).
+
+
+## Human controls, failure handling, secrets
+
+- **Pause/resume**: humans/planners can pause a project (`POST /api/projects/{id}/pause|resume`, UI button); paused projects are skipped by workers and claims fail with `project_paused`. In-flight attempts are not killed mid-step, but the agent loop checks card ownership before every model call and aborts/cancels its attempt if the card was cancelled/overridden/reassigned.
+- **Lease expiry**: a background reaper (and claim-time check) releases In Progress cards with expired work leases back to Pending, marks the stale running attempt failed (`lease_expired`), and clears expired review leases; workers also heartbeat from a background thread during long calls.
+- **Quarantine & attention**: after `MAX_WORK_ATTEMPTS` (5) failed work/improvement attempts a card moves to `Blocked` with a `quarantined` event; `GET /api/attention` and the UI Status view list blocked/quarantined cards, Needs Improvement cards, stalled reviews, pending plan requests, and paused projects.
+- **Secret redaction**: the built-in agent redacts its own token and environment secret values (names containing TOKEN/SECRET/PASSWORD/API_KEY) from canonical transcripts, tool-output artifacts, and workspace diffs before upload (`meta.redacted=true`); `transcript.redact_*` helpers implement it.
+- **Trusted checks**: in review mode the runtime runs the project `test_command` and `lint_command` in the reviewer's materialized workspace and injects the results into the reviewer prompt; project `repo_url` is used as a clone fallback when `repo_path` is absent.
+- **Proxy usage ledger**: every proxy request writes metadata/usage only (class, model, status, tokens, cost, TTFT, duration, streamed, error — never prompt/response content) to `proxy_usage`; `GET /api/proxy/usage` and stats/UI expose totals per class.

@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from swarmboard import db, service, tools
+from swarmboard import db, sandbox, service, tools
 
 
 class ProtectedPathsTest(unittest.TestCase):
@@ -36,6 +36,7 @@ class ProtectedPathsTest(unittest.TestCase):
             role="builder",
             protected_paths=["tests/", "swarmboard/auth.py"],
             browser_allowlist=[],
+            sandbox_config=sandbox.SandboxConfig(mode="unprivileged"),
         )
 
     def tearDown(self):

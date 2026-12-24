@@ -224,7 +224,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     return dict(row) if row is not None else None
                 finally:
                     c.close()
-            proxy = proxy_mod.build_proxy(cfg, _auth, auth_mode=auth_mode, actor_lookup=_lookup)
+            def _usage_hook(record: dict[str, Any]) -> None:
+                c = db.connect(paths["db_path"])
+                try:
+                    service.record_proxy_usage(c, record)
+                finally:
+                    c.close()
+            proxy = proxy_mod.build_proxy(cfg, _auth, auth_mode=auth_mode, actor_lookup=_lookup, usage_hook=_usage_hook)
         except ImportError as exc:
             print(f"proxy module not installed ({exc}); serving without proxy", file=sys.stderr)
 

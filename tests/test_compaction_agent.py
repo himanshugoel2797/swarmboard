@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from swarmboard import agent, compaction, db, service, transcripts
+from swarmboard import agent, compaction, db, sandbox, service, transcripts
 
 
 class AgentLoopCompactionTest(unittest.TestCase):
@@ -142,7 +142,7 @@ class AgentLargeToolOutputTest(unittest.TestCase):
         return {"id": f"chatcmpl-big-{n}", "object": "chat.completion", "model": "default", "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
 
     def test_large_tool_output_truncated_and_uploaded_as_artifact(self):
-        cfg = agent.AgentConfig(proxy_url="http://127.0.0.1:1/v1", model="default", token="unused", actor_handle="builder-1", role="builder", workspace_root=self.ws, lease_seconds=60, heartbeat_seconds=5, max_steps=8, max_attempt_seconds=60)
+        cfg = agent.AgentConfig(proxy_url="http://127.0.0.1:1/v1", model="default", token="unused", actor_handle="builder-1", role="builder", workspace_root=self.ws, lease_seconds=60, heartbeat_seconds=5, max_steps=8, max_attempt_seconds=60, sandbox=sandbox.SandboxConfig(mode="unprivileged"))
         runtime = agent.AgentRuntime(self.conn, self.builder_row, self.storage, cfg, proxy_call=self._fake_model)
         res = runtime.run_once()
         self.assertIsNotNone(res)

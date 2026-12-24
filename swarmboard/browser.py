@@ -154,7 +154,7 @@ class BrowserSession:
             conn_cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
             conn = conn_cls(host, port, timeout=15)
             try:
-                conn.request("GET", path, headers={"User-Agent": "swarmboard-browser-egress-check"})
+                conn.request("HEAD", path, headers={"User-Agent": "swarmboard-browser-egress-check"})
                 resp = conn.getresponse()
                 status = int(resp.status)
                 loc = resp.getheader("Location") or resp.getheader("location")
@@ -162,6 +162,18 @@ class BrowserSession:
                     resp.read(1024)
                 except Exception:
                     pass
+                if status in (405, 501):
+                    # server does not support HEAD: fall back to GET for redirect inspection
+                    conn.close()
+                    conn = conn_cls(host, port, timeout=15)
+                    conn.request("GET", path, headers={"User-Agent": "swarmboard-browser-egress-check"})
+                    resp = conn.getresponse()
+                    status = int(resp.status)
+                    loc = resp.getheader("Location") or resp.getheader("location")
+                    try:
+                        resp.read(1024)
+                    except Exception:
+                        pass
             except Exception:
                 # Network errors are left to the browser to surface honestly.
                 return

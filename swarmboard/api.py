@@ -260,6 +260,20 @@ class Handler(BaseHTTPRequestHandler):
         if resource == "stats" and method == "GET":
             self._send_json(200, service.get_stats(conn))
             return
+        if resource == "attention" and method == "GET" and len(parts) == 2:
+            self._send_json(200, service.get_attention(conn))
+            return
+        if resource == "proxy" and len(parts) == 3 and parts[2] == "usage" and method == "GET":
+            self._send_json(200, service.list_proxy_usage(conn, limit=_q_int(q, "limit", 100) or 100))
+            return
+        if resource == "workers" and method == "GET" and len(parts) == 2:
+            try:
+                from . import dispatcher as dispatcher_mod
+                workers = dispatcher_mod.get_workers_status()
+            except Exception:
+                workers = []
+            self._send_json(200, {"workers": workers})
+            return
         if resource == "events" and method == "GET" and len(parts) == 2:
             limit = _q_int(q, "limit", 100) or 100
             rows = conn.execute(
@@ -355,6 +369,11 @@ class Handler(BaseHTTPRequestHandler):
             p = self._json()
             with db.transaction(conn):
                 updated = service.update_project(conn, actor, int(parts[2]), p)
+            self._send_json(200, updated)
+            return
+        if len(parts) == 4 and parts[3] in ("pause", "resume") and method == "POST":
+            with db.transaction(conn):
+                updated = service.set_project_paused(conn, actor, int(parts[2]), parts[3] == "pause")
             self._send_json(200, updated)
             return
         if len(parts) == 4 and parts[3] == "plan" and method == "POST":

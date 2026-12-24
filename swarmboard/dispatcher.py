@@ -1,28 +1,49 @@
-"""Worker dispatcher: starts one built-in agent runtime loop per configured worker identity.
+"""Worker dispatcher: starts one built-in agent runtime loop per configured worker identity,
+plus a periodic lease reaper and worker supervision/status registry.
 
 Integration hook called by `swarmboard serve`:
     handle = start_agents(cfg, paths, proxy=proxy_app)
     handle.stop()
+    get_workers_status() -> list[dict]
 """
 
 from __future__ import annotations
 
 import os
 import threading
+import time
 from typing import Any
 
 from . import agent as agent_mod, compaction as compaction_mod, db, sandbox as sandbox_mod, service
 
+_WORKERS: dict[str, dict[str, Any]] = {}
+_WORKERS_LOCK = threading.Lock()
+
+
+def get_workers_status() -> list[dict[str, Any]]:
+    with _WORKERS_LOCK:
+        return [dict(v) for v in _WORKERS.values()]
+
+
+def _set_worker(handle: str, **fields: Any) -> None:
+    with _WORKERS_LOCK:
+        entry = _WORKERS.setdefault(handle, {"handle": handle})
+        entry.update(fields)
+        entry["updated_at"] = time.time()
+
 
 class AgentsHandle:
-    def __init__(self, stop_event: threading.Event, threads: list[threading.Thread]):
+    def __init__(self, stop_event: threading.Event, threads: list[threading.Thread], reaper_thread: threading.Thread | None = None):
         self.stop_event = stop_event
         self.threads = threads
+        self.reaper_thread = reaper_thread
 
     def stop(self, timeout: float = 5.0) -> None:
         self.stop_event.set()
         for t in self.threads:
             t.join(timeout=timeout)
+        if self.reaper_thread is not None:
+            self.reaper_thread.join(timeout=timeout)
 
 
 def _read_token(worker: dict[str, Any]) -> str | None:
@@ -49,6 +70,22 @@ def _local_proxy_url(cfg: dict[str, Any]) -> str:
     return f"http://{host}:{port}/v1"
 
 
+def _reaper_loop(paths: dict[str, str], stop_event: threading.Event, interval: float = 15.0) -> None:
+    conn = db.connect(paths["db_path"])
+    try:
+        while not stop_event.is_set():
+            try:
+                service.reap_expired_claims(conn)
+            except Exception:
+                pass
+            stop_event.wait(interval)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) -> AgentsHandle | None:
     if proxy is None:
         return None
@@ -62,6 +99,18 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
     comp_cfg = agents_cfg.get("compaction") or {}
     sb_cfg_dict = cfg.get("sandbox") or {}
 
+    # initial lease cleanup on startup
+    try:
+        c = db.connect(paths["db_path"])
+        try:
+            service.reap_expired_claims(c)
+        finally:
+            c.close()
+    except Exception:
+        pass
+    reaper_thread = threading.Thread(target=_reaper_loop, args=(paths, stop_event), name="swarmboard-lease-reaper", daemon=True)
+    reaper_thread.start()
+
     for worker in workers:
         if not isinstance(worker, dict) or not worker.get("handle"):
             continue
@@ -69,6 +118,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
         role = str(worker.get("role") or "both")
         token = _read_token(worker)
         if not token:
+            _set_worker(handle, role=role, status="no_token", error="token missing/unreadable")
             continue
 
         def run(worker=worker, handle=handle, role=role, token=token) -> None:
@@ -76,11 +126,14 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
             try:
                 try:
                     actor = service.authenticate(conn, token)
-                except service.ApiError:
+                except service.ApiError as exc:
+                    _set_worker(handle, role=role, status="auth_error", error=str(exc))
                     return
                 if actor["kind"] == "human":
+                    _set_worker(handle, role=role, status="disabled", error="human actor not used as worker")
                     return
                 if role == "planner" and (dict(actor).get("role") != "planner"):
+                    _set_worker(handle, role=role, status="disabled", error="planner role required on actor")
                     return
                 model = str(worker.get("model") or (cfg.get("proxy", {}).get("default_model") or "default"))
                 context_length = int(worker.get("context_length") or 100_000)
@@ -96,8 +149,8 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                 except Exception:
                     pass
                 compaction_cfg = compaction_mod.CompactionConfig(
-                    threshold_ratio=float(comp_cfg.get("threshold_ratio", 0.75)),
-                    keep_recent_turns=int(comp_cfg.get("keep_recent_turns", 6)),
+                    threshold_ratio=float(comp_cfg.get("threshold_ratio", 0.5)),
+                    keep_recent_turns=int(comp_cfg.get("keep_recent_turns", 4)),
                     max_output_reserve_tokens=int(comp_cfg.get("reserve_tokens", 4096)),
                     inline_output_cap=int(comp_cfg.get("max_tool_output_inline", 65536)),
                 )
@@ -111,6 +164,8 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     sb_kwargs["default_timeout_seconds"] = float(sb_cfg_dict["command_timeout_seconds"])
                 if sb_cfg_dict.get("max_output_bytes") is not None:
                     sb_kwargs["max_output_bytes"] = int(sb_cfg_dict["max_output_bytes"])
+                if sb_cfg_dict.get("allow_weak_fallback") is not None:
+                    sb_kwargs["allow_weak_fallback"] = bool(sb_cfg_dict["allow_weak_fallback"])
                 sb_kwargs["workspace_root"] = paths.get("workspace_root") or ""
                 try:
                     sb_cfg = sandbox_mod.SandboxConfig(**sb_kwargs)
@@ -136,8 +191,22 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     runner_name=f"builtin-agent:{handle}",
                 )
                 runtime = agent_mod.AgentRuntime(conn, actor, paths["storage_dir"], a_cfg)
-                runtime.run_loop(poll_seconds=float(worker.get("poll_seconds") or agents_cfg.get("poll_seconds", 2.0)), stop_event=stop_event)
+                poll_seconds = float(worker.get("poll_seconds") or agents_cfg.get("poll_seconds", 2.0))
+                _set_worker(handle, role=role, actor_id=actor["id"], model=model, status="running", started_at=time.time(), error=None)
+                backoff = poll_seconds
+                while not stop_event.is_set():
+                    try:
+                        res = runtime.run_once()
+                        _set_worker(handle, status="running", last_poll=time.time(), last_result=(res or {}).get("card_id") if isinstance(res, dict) else None, error=None)
+                        backoff = poll_seconds
+                        if res is None:
+                            stop_event.wait(poll_seconds)
+                    except Exception as exc:  # keep worker alive; back off on repeated errors
+                        _set_worker(handle, status="error", error=f"{type(exc).__name__}: {str(exc)[:300]}", last_error_at=time.time())
+                        stop_event.wait(min(30.0, max(2.0, backoff)))
+                        backoff = min(30.0, backoff * 2)
             finally:
+                _set_worker(handle, status="stopped")
                 try:
                     conn.close()
                 except Exception:
@@ -148,4 +217,4 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
         threads.append(t)
     if not threads:
         return None
-    return AgentsHandle(stop_event, threads)
+    return AgentsHandle(stop_event, threads, reaper_thread)

@@ -17,13 +17,14 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import compaction, sandbox, service, tools
+from . import compaction, sandbox, service, tools, transcript as transcript_mod
 
 
 @dataclass
@@ -145,6 +146,17 @@ class AgentRuntime:
                     created = True
             except Exception:
                 created = False
+        if not created and project.get("repo_url"):
+            try:
+                cmd = ["git", "clone", "--quiet", "--depth", "1"]
+                base_branch = str(project.get("base_branch") or "main")
+                if base_branch:
+                    cmd += ["--branch", base_branch]
+                cmd += [str(project["repo_url"]), ws]
+                subprocess.run(cmd, check=True, timeout=120, capture_output=True)
+                created = os.path.isdir(ws)
+            except Exception:
+                created = False
         if not created:
             os.makedirs(ws, exist_ok=True)
         os.makedirs(os.path.join(ws, "artifacts"), exist_ok=True)
@@ -235,7 +247,17 @@ class AgentRuntime:
             )
         return base
 
-    def _user_prompt(self, card_detail: dict[str, Any], mode: str, workspace: str) -> str:
+    def _secrets(self) -> list[str]:
+        vals: set[str] = set()
+        if self.cfg.token and len(self.cfg.token) >= 6:
+            vals.add(self.cfg.token)
+        for k, v in os.environ.items():
+            ku = k.upper()
+            if any(tok in ku for tok in ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "APIKEY")) and isinstance(v, str) and len(v) >= 8:
+                vals.add(v)
+        return sorted(vals, key=len, reverse=True)
+
+    def _user_prompt(self, card_detail: dict[str, Any], mode: str, workspace: str, trusted_checks: str = "") -> str:
         card = {
             "id": card_detail.get("id"),
             "title": card_detail.get("title"),
@@ -271,6 +293,8 @@ class AgentRuntime:
                 [{"id": c.get("id"), "title": c.get("title"), "kind": c.get("kind"), "status": c.get("status"), "parent_card_id": c.get("parent_card_id")} for c in existing],
                 ensure_ascii=False,
             )
+        if trusted_checks:
+            extra += "\n\nTrusted test/lint command results (run automatically by the harness in your materialized workspace):\n" + trusted_checks
         text = (
             f"Mode: {mode}\nWorkspace: {workspace}\n"
             "Complete the task below. Tools available include board/card inspection, workspace files, sandboxed shell, and final submission.\n\n"
@@ -481,6 +505,22 @@ class AgentRuntime:
         )
         if mode == "review":
             self._materialize_artifacts(detail, workspace)
+        trusted_checks = ""
+        if mode == "review":
+            project_info = detail.get("project") or {}
+            check_cmd = str(project_info.get("test_command") or "").strip()
+            lint_cmd = str(project_info.get("lint_command") or "").strip()
+            parts: list[str] = []
+            for label, cmd in (("test_command", check_cmd), ("lint_command", lint_cmd)):
+                if not cmd:
+                    continue
+                try:
+                    r = sandbox.run_shell(cmd, workspace, timeout=min(float(self.cfg.sandbox.default_timeout_seconds or 300), 300.0), config=self.cfg.sandbox)
+                    out_txt = (r.get("stdout") or "") + ("\n" + r.get("stderr") if r.get("stderr") else "")
+                    parts.append(f"[{label}: {cmd}] exit_code={r.get('exit_code')} ok={r.get('ok')} timed_out={r.get('timed_out')}\n{out_txt[:4000]}")
+                except Exception as exc:
+                    parts.append(f"[{label}: {cmd}] failed to run: {type(exc).__name__}: {str(exc)[:300]}")
+            trusted_checks = "\n\n".join(parts)
         ctx: dict[str, Any] = {
             "start": time.monotonic(),
             "pause_seconds": 0.0,
@@ -492,7 +532,7 @@ class AgentRuntime:
         context_entries: list[dict[str, Any]] = []
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(mode, detail.get("kind"))},
-            {"role": "user", "content": self._user_prompt(detail, mode, workspace)},
+            {"role": "user", "content": self._user_prompt(detail, mode, workspace, trusted_checks)},
         ]
         # canonical transcript context entries include the initial messages
         for m in messages:
@@ -520,9 +560,49 @@ class AgentRuntime:
         review_decision: str | None = None
         review_evidence: str | None = None
         final_result: dict[str, Any] = {}
+        hb_stop = threading.Event()
+
+        def _hb_loop() -> None:
+            try:
+                db_file = self.conn.execute("PRAGMA database_list").fetchone()[2]
+            except Exception:
+                return
+            hb_conn = None
+            try:
+                while not hb_stop.wait(max(1.0, float(self.cfg.heartbeat_seconds))):
+                    try:
+                        if hb_conn is None:
+                            import sqlite3 as _sqlite3
+                            hb_conn = _sqlite3.connect(db_file, timeout=30, isolation_level=None)
+                            hb_conn.row_factory = _sqlite3.Row
+                        service.heartbeat(hb_conn, dict(self.actor), card_id, claim_token, self.cfg.lease_seconds)
+                    except Exception:
+                        pass
+            finally:
+                if hb_conn is not None:
+                    try:
+                        hb_conn.close()
+                    except Exception:
+                        pass
+
+        hb_thread = threading.Thread(target=_hb_loop, name=f"swarmboard-hb-{attempt_id}", daemon=True)
+        hb_thread.start()
         try:
             while steps < self.cfg.max_steps:
                 self._maybe_heartbeat(claim_token, card_id, ctx)
+                # stop promptly if the card was cancelled/overridden/reassigned by a human
+                try:
+                    current = service._get_card_row(self.conn, card_id)
+                    if mode == "review":
+                        if current["status"] != "Pending Review" or current["review_owner_id"] != self.actor["id"]:
+                            raise AgentError("card ownership lost (review cancelled/reassigned)")
+                    else:
+                        if current["status"] != "In Progress" or current["owner_id"] != self.actor["id"]:
+                            raise AgentError("card ownership lost (cancelled/overridden/reassigned)")
+                except AgentError:
+                    raise
+                except Exception:
+                    pass
                 # compaction check on context entries/messages
                 if compaction.should_compact(compaction.estimate_tokens(messages), self.cfg.context_length, self.cfg.max_output_tokens, config=self.cfg.compaction):
                     comp = compaction.compact_entries(
@@ -623,7 +703,7 @@ class AgentRuntime:
                     if len(out_bytes) > 60 * 1024:
                         # keep transcript valid: cap inline output at 64 KiB and store full output as an artifact
                         try:
-                            art = service.upload_artifact(self.conn, self.actor, attempt_id, f"tool-output-{tc_id}.txt", "text/plain", out_bytes, self.storage_dir, kind="tool_output")
+                            art = service.upload_artifact(self.conn, self.actor, attempt_id, f"tool-output-{tc_id}.txt", "text/plain", transcript_mod.redact_bytes(out_bytes, self._secrets()), self.storage_dir, kind="tool_output")
                             clipped = out_bytes[:60000].decode("utf-8", errors="ignore")
                             tr_entry["truncated"] = True
                             tr_entry["output_artifact"] = art["filename"]
@@ -658,14 +738,19 @@ class AgentRuntime:
                 final_result["decision"] = review_decision
                 final_result["evidence"] = review_evidence
             # upload workspace state (tar.gz/diff) + workspace artifacts before transcript (artifact refs resolve)
+            secrets = self._secrets()
             if mode != "review":
                 for ws_art in self._workspace_artifacts(workspace):
                     try:
-                        service.upload_artifact(self.conn, self.actor, attempt_id, ws_art["filename"], ws_art["content_type"], ws_art["data"], self.storage_dir, kind=ws_art["kind"])
+                        data = ws_art["data"]
+                        if ws_art["kind"] == "diff":
+                            data = transcript_mod.redact_bytes(data, secrets)
+                        service.upload_artifact(self.conn, self.actor, attempt_id, ws_art["filename"], ws_art["content_type"], data, self.storage_dir, kind=ws_art["kind"])
                     except Exception:
                         pass
             uploaded = self._upload_workspace_artifacts(workspace, attempt_id)
-            entries_out = [dict(meta, session_id=session_id)] + raw_entries + [{"type": "result", "result": final_result}]
+            entries_out = [dict(meta, session_id=session_id, redacted=bool(secrets))] + raw_entries + [{"type": "result", "result": final_result}]
+            entries_out = transcript_mod.redact_obj(entries_out, secrets)
             transcript_data = ("\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries_out) + "\n").encode("utf-8")
             try:
                 service.upload_transcript(self.conn, self.actor, attempt_id, transcript_data, self.storage_dir)
@@ -677,8 +762,8 @@ class AgentRuntime:
                     self.actor,
                     attempt_id,
                     review_decision,
-                    summary=summary,
-                    evidence=review_evidence,
+                    summary=transcript_mod.redact_text(summary, secrets),
+                    evidence=transcript_mod.redact_text(review_evidence or "", secrets),
                     session_id=session_id,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
@@ -691,8 +776,8 @@ class AgentRuntime:
                     self.actor,
                     attempt_id,
                     "succeeded" if error is None else "failed",
-                    summary=summary,
-                    error=error,
+                    summary=transcript_mod.redact_text(summary, secrets),
+                    error=transcript_mod.redact_text(error, secrets) if error else error,
                     session_id=session_id,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
@@ -713,18 +798,23 @@ class AgentRuntime:
             }
         except Exception as exc:  # noqa: BLE001
             error = str(exc)
+            secrets = self._secrets()
+            ownership_lost = "card ownership lost" in error
             # try to upload an error transcript and finish/release cleanly
             try:
                 entries_out = [dict(meta, session_id=session_id, redacted=True)] + raw_entries + [
                     {"type": "error", "message": error[:1000]},
                     {"type": "result", "result": {"summary": summary or error[:300], "session_id": session_id, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens, "cost_usd": cost_usd, "steps": steps}},
                 ]
+                entries_out = transcript_mod.redact_obj(entries_out, secrets)
                 transcript_data = ("\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries_out) + "\n").encode("utf-8")
                 service.upload_transcript(self.conn, self.actor, attempt_id, transcript_data, self.storage_dir)
             except Exception:
                 pass
             try:
-                if mode == "review":
+                if ownership_lost:
+                    self.conn.execute("UPDATE attempts SET status='cancelled', ended_at=?, error=?, summary=COALESCE(summary,'cancelled/reassigned') WHERE id=?", (time.time(), "cancelled_or_reassigned", attempt_id))
+                elif mode == "review":
                     service.release(self.conn, self.actor, card_id, claim_token)
                 else:
                     service.finish_attempt(
@@ -732,8 +822,8 @@ class AgentRuntime:
                         self.actor,
                         attempt_id,
                         "failed",
-                        summary=summary or "attempt failed",
-                        error=error[:1000],
+                        summary=transcript_mod.redact_text(summary or "attempt failed", secrets),
+                        error=transcript_mod.redact_text(error[:1000], secrets),
                         session_id=session_id,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=completion_tokens,
@@ -752,6 +842,8 @@ class AgentRuntime:
                 "steps": steps,
                 "tokens": {"prompt": prompt_tokens, "completion": completion_tokens},
             }
+        finally:
+            hb_stop.set()
 
     # -- public API -------------------------------------------------------
     def run_once(self) -> dict[str, Any] | None:

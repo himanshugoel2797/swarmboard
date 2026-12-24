@@ -61,6 +61,7 @@ class SandboxConfig:
     env_allowlist: tuple[str, ...] = DEFAULT_ENV_ALLOWLIST
     memory_mb: int | None = None
     cpu_seconds: int | None = None
+    allow_weak_fallback: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("auto", "bubblewrap", "unprivileged"):
@@ -295,6 +296,27 @@ def run_shell(
         except ValueError:
             raise SandboxError("workspace is outside configured workspace_root", code="workspace_outside_root")
     mode, bwrap = detect_mode(cfg)
+    if mode != "bubblewrap" and cfg.mode == "auto" and not cfg.allow_weak_fallback:
+        msg = (
+            "sandbox_unavailable: bubblewrap strong isolation is not available; shell execution is disabled in auto mode. "
+            "Install/enable bubblewrap, or explicitly set sandbox.mode=unprivileged or sandbox.allow_weak_fallback=true to accept weaker isolation."
+        )
+        return {
+            "command": command,
+            "mode": "unavailable",
+            "isolation": "refused",
+            "network_isolated": False,
+            "exit_code": 126,
+            "ok": False,
+            "timed_out": False,
+            "cancelled": False,
+            "stdout": "",
+            "stderr": msg,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "duration_ms": 0.0,
+            "error": msg,
+        }
     timeout = cfg.default_timeout_seconds if timeout is None else max(0.1, float(timeout))
     child_env = _env_for_child(ws, cfg, env)
     if mode == "bubblewrap" and bwrap:
