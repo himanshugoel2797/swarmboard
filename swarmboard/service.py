@@ -442,10 +442,17 @@ def list_projects(conn: sqlite3.Connection) -> list[dict[str, Any]]:
            FROM projects p ORDER BY p.id"""
     ).fetchall()
     out = []
+    mapping = {"Pending": "requested", "In Progress": "planning", "Pending Review": "in_review", "Needs Improvement": "needs_improvement", "Done": "planned", "Cancelled": "cancelled", "Blocked": "blocked", "Backlog": "requested"}
     for r in rows:
         d = _project_public(r)
         d["board_count"] = int(r["board_count"])
         d["card_count"] = int(r["card_count"])
+        plan = conn.execute(
+            """SELECT c.status FROM cards c JOIN boards b ON b.id=c.board_id WHERE b.project_id=? AND c.kind='plan' ORDER BY c.id DESC LIMIT 1""",
+            (int(r["id"]),),
+        ).fetchone()
+        d["plan_status"] = mapping.get(plan["status"], "requested") if plan is not None else "unplanned"
+        d["open_ideas"] = int(conn.execute("SELECT COUNT(*) FROM ideas WHERE project_id=? AND status='Open'", (int(r["id"]),)).fetchone()[0])
         out.append(d)
     return out
 

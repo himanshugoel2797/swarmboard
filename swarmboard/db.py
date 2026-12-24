@@ -315,6 +315,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
     if row is not None and "'plan'" not in (row[0] or ""):
         conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("PRAGMA legacy_alter_table=ON")
         try:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("ALTER TABLE cards RENAME TO cards_old")
@@ -334,7 +335,42 @@ def migrate(conn: sqlite3.Connection) -> None:
             conn.execute("ROLLBACK")
             raise
         finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF")
             conn.execute("PRAGMA foreign_keys=ON")
+    # repair databases migrated by an earlier build whose FK clauses were rewritten to cards_old
+    broken = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND sql LIKE '%cards_old%'").fetchall()
+    if broken:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("PRAGMA legacy_alter_table=ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for name, sql in broken:
+                fix_name = f"{name}__fix"
+                new_sql = sql.replace("cards_old", "cards")
+                prefix = f"CREATE TABLE {name}"
+                if new_sql.startswith(prefix):
+                    new_sql = f"CREATE TABLE {fix_name}" + new_sql[len(prefix):]
+                elif new_sql.startswith(f"CREATE TABLE IF NOT EXISTS {name}"):
+                    new_sql = f"CREATE TABLE IF NOT EXISTS {fix_name}" + new_sql[len(f"CREATE TABLE IF NOT EXISTS {name}"):]
+                else:
+                    raise RuntimeError(f"cannot repair table SQL for {name}: {sql[:80]}")
+                conn.execute(new_sql)
+                old_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({name})").fetchall()]
+                new_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({fix_name})").fetchall()]
+                common = [c for c in new_cols if c in old_cols]
+                cols_sql = ", ".join(common)
+                conn.execute(f"INSERT INTO {fix_name} ({cols_sql}) SELECT {cols_sql} FROM {name}")
+                conn.execute(f"DROP TABLE {name}")
+                conn.execute(f"ALTER TABLE {fix_name} RENAME TO {name}")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF")
+            conn.execute("PRAGMA foreign_keys=ON")
+        # recreate any indexes dropped with the rebuilt tables
+        conn.executescript(SCHEMA)
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (str(SCHEMA_VERSION),),
