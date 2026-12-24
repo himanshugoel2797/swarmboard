@@ -1418,6 +1418,14 @@ def _validate_lease(lease_seconds: float) -> float:
     return lease
 
 
+
+def _expire_running_attempts(conn: sqlite3.Connection, card_id: int, kinds: tuple[str, ...], now: float) -> None:
+    placeholders = ",".join("?" for _ in kinds)
+    conn.execute(
+        f"UPDATE attempts SET status='failed', ended_at=?, summary=COALESCE(summary,'lease expired'), error='lease_expired' WHERE card_id=? AND status='running' AND kind IN ({placeholders})",
+        (now, card_id, *kinds),
+    )
+
 def claim_card(
     conn: sqlite3.Connection,
     actor: sqlite3.Row,
@@ -1460,6 +1468,7 @@ def claim_card(
                     raise ApiError(403, "not_fresh_builder", "builder must be fresh for this task (no prior attempts/reviews)")
         board = _get_board_row(conn, row["board_id"])
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
+        _expire_running_attempts(conn, card_id, ("work",), now)
         token = _new_token("sbclaim_")
         expires = now + lease
         version = int(row["claim_version"]) + 1
@@ -1529,6 +1538,7 @@ def claim_review(
             prior_verify = conn.execute("SELECT COUNT(*) FROM verifications WHERE card_id=? AND reviewer_actor_id=?", (card_id, actor["id"])).fetchone()[0]
             if int(prior_verify) > 0:
                 raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this review (no prior reviews on this task)")
+        _expire_running_attempts(conn, card_id, ("review",), now)
         token = _new_token("sbreview_")
         expires = now + lease
         version = int(row["review_claim_version"]) + 1
@@ -1579,6 +1589,7 @@ def claim_improvement(
             raise ApiError(409, "card_claimed", "card is actively claimed")
         board = _get_board_row(conn, row["board_id"])
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
+        _expire_running_attempts(conn, card_id, ("work", "improvement"), now)
         token = _new_token("sbclaim_")
         expires = now + lease
         version = int(row["claim_version"]) + 1

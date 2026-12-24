@@ -194,8 +194,10 @@ class AgentRuntime:
                 "board_get_card, list_files, read_file, search_files) and then create optional epics (board_create_epic) and leaf tasks "
                 "(board_create_task) with clear titles, descriptions, concrete acceptance_criteria and verification_instructions, priorities, "
                 "labels and dependencies (depends_on / board_link_cards). Rules: max 2 task levels (epic container -> leaf tasks); do not modify "
-                "existing tasks or write code; avoid duplicates (existing tasks with the same title are returned instead of recreated); keep tasks small enough for one agent attempt; "
-                "typical plans are 4-12 leaf tasks; create tasks Pending (or Backlog only if explicitly requested); as soon as the plan is complete call finish_task "
+                "existing tasks or write code; avoid duplicates (existing tasks with the same title are returned instead of recreated); every leaf task that belongs to an epic must be created with "
+                "parent_card_id=<epic id> in board_create_task (board_link_cards only supports needs/blocks/related/duplicate_of/derived_from — never use it for parent links); "
+                "never leave an epic empty; keep tasks small enough for one agent attempt; typical plans are 4-12 leaf tasks; create tasks Pending (or Backlog only if "
+                "explicitly requested); be efficient (inspect existing cards once, avoid re-reading long transcripts), and as soon as the plan is complete call finish_task "
                 "with a concise summary of what you created (ids/titles) — do not keep polishing indefinitely."
             )
             if mode == "improvement":
@@ -208,12 +210,22 @@ class AgentRuntime:
             "For code changes, prefer editing files and running tests with run_shell. When done, call finish_task with a summary."
         )
         if mode == "review":
-            return (
+            base_review = (
                 "You are an independent reviewer agent. You did not build this task. Inspect the card, artifacts, workspace files, "
                 "and run the acceptance tests/checks using the tools. Verify the acceptance criteria and verification instructions "
                 "honestly. Do not rubber-stamp. When done, call submit_review with decision 'verified' or 'needs_improvement' and "
-                "concrete evidence (commands/tests/artifacts inspected). Never mark done without evidence."
+                "concrete evidence (commands/tests/artifacts inspected). Never mark done without evidence. Be efficient: spot-check "
+                "instead of reading every card/transcript in full; do not re-read long outputs unnecessarily."
             )
+            if card_kind == "plan":
+                base_review += (
+                    " This is a PLAN card: check that the project board has an actionable plan consistent with the project description: "
+                    "tasks exist with acceptance criteria and verification instructions, epics (if any) have children (no empty containers, no orphan "
+                    "tasks at a third level), no duplicates, and the planner did not modify code/protected paths. Use board_list_cards for an overview "
+                    "and board_get_card on at most 3-4 cards. Verified if the plan is usable (minor wording nits are not blockers); needs_improvement "
+                    "only for concrete structural/content gaps with specific findings."
+                )
+            return base_review
         if mode == "improvement":
             return (
                 base
@@ -511,6 +523,17 @@ class AgentRuntime:
                     else:
                         ok, out = registry.execute(name, args)
                     tr_entry: dict[str, Any] = {"type": "tool_result", "tool_call_id": tc_id, "name": name, "ok": bool(ok)}
+                    out_bytes = out.encode("utf-8", errors="replace")
+                    if len(out_bytes) > 60 * 1024:
+                        # keep transcript valid: cap inline output at 64 KiB and store full output as an artifact
+                        try:
+                            art = service.upload_artifact(self.conn, self.actor, attempt_id, f"tool-output-{tc_id}.txt", "text/plain", out_bytes, self.storage_dir, kind="tool_output")
+                            clipped = out_bytes[:60000].decode("utf-8", errors="ignore")
+                            tr_entry["truncated"] = True
+                            tr_entry["output_artifact"] = art["filename"]
+                            out = clipped
+                        except Exception:
+                            out = out_bytes[:60000].decode("utf-8", errors="ignore")
                     if ok:
                         tr_entry["output"] = out
                     else:
