@@ -343,6 +343,33 @@ class RetrievalAPITest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("hit(s)", buf.getvalue())
 
+    def test_context_pack_reports_resolved_backend(self):
+        retrieval.reindex_retrieval(self.conn)
+        pack = retrieval.build_context_pack(self.conn, self.card1["id"], budget_tokens=500)
+        self.assertEqual(pack["retrieval"]["backend"], "local")
+        pack2 = retrieval.build_context_pack(self.conn, self.card1["id"], budget_tokens=500, backend="local")
+        self.assertEqual(pack2["retrieval"]["backend"], "local")
+        old_flag = os.environ.pop("SWARMBOARD_ENABLE_EXTERNAL_VECTOR", None)
+        old_backend = os.environ.pop("SWARMBOARD_VECTOR_BACKEND", None)
+        try:
+            with self.assertRaises(service.ApiError) as ctx:
+                retrieval.build_context_pack(self.conn, self.card1["id"], budget_tokens=500, backend="qdrant")
+            self.assertEqual(ctx.exception.code, "vector_backend_disabled")
+            os.environ["SWARMBOARD_ENABLE_EXTERNAL_VECTOR"] = "1"
+            # structured pack reports the requested backend name (no vector search needed)
+            ext = retrieval.build_context_pack(self.conn, self.card1["id"], budget_tokens=500, backend="qdrant")
+            self.assertEqual(ext["retrieval"]["backend"], "qdrant")
+            # query-focused pack actually searches the external backend -> clear unavailable error
+            with self.assertRaises(service.ApiError) as ctx:
+                retrieval.build_context_pack(self.conn, self.card1["id"], budget_tokens=500, q="dispatcher", backend="qdrant")
+            self.assertEqual(ctx.exception.code, "vector_backend_unavailable")
+        finally:
+            os.environ.pop("SWARMBOARD_ENABLE_EXTERNAL_VECTOR", None)
+            if old_flag is not None:
+                os.environ["SWARMBOARD_ENABLE_EXTERNAL_VECTOR"] = old_flag
+            if old_backend is not None:
+                os.environ["SWARMBOARD_VECTOR_BACKEND"] = old_backend
+
 
 if __name__ == "__main__":
     unittest.main()

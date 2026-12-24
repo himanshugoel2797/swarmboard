@@ -273,6 +273,60 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(s2["stale_leases"], 0)
         self.assertEqual(s2["launched"], [])
 
+    def test_default_launcher_passes_credentials_via_env_not_argv(self):
+        from unittest import mock
+
+        captured = []
+
+        class FakeProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+        def fake_popen(cmd, **kwargs):
+            captured.append({"cmd": list(cmd), "kwargs": kwargs})
+            return FakeProc()
+
+        disp = dispatcher_mod.Dispatcher(
+            self.admin_c,
+            [{"handle": "worker-1", "token": self.worker1["token"], "max_slots": 1}],
+            max_slots=2,
+            human_reserve=0,
+            planner_threshold=0,
+            launcher=None,
+        )
+        with mock.patch.object(dispatcher_mod.subprocess, "Popen", side_effect=fake_popen):
+            disp._default_launch({"id": 5}, {"handle": "worker-1", "token": "super-secret-token", "exec": "mock"})
+            disp._default_launch({"id": 6}, {"handle": "worker-2", "token_file": "/tmp/worker2.token", "exec": "mock"})
+            disp._default_launch({"id": 7}, {"handle": "worker-3", "actor": "worker-3", "exec": "mock"})
+            disp._default_launch({"id": 8}, {"handle": "worker-4", "exec": "mock"})
+        self.assertEqual(len(captured), 4)
+        # 1) worker token -> env SWARMBOARD_TOKEN, never argv
+        cmd1, env1 = captured[0]["cmd"], captured[0]["kwargs"]["env"]
+        self.assertNotIn("--token", cmd1)
+        self.assertNotIn("super-secret-token", " ".join(cmd1))
+        self.assertEqual(env1["SWARMBOARD_TOKEN"], "super-secret-token")
+        # 2) worker token_file -> env SWARMBOARD_TOKEN_FILE, not argv
+        cmd2, env2 = captured[1]["cmd"], captured[1]["kwargs"]["env"]
+        self.assertNotIn("--token-file", cmd2)
+        self.assertNotIn("/tmp/worker2.token", " ".join(cmd2))
+        self.assertEqual(env2["SWARMBOARD_TOKEN_FILE"], "/tmp/worker2.token")
+        # 3) worker actor -> env SWARMBOARD_ACTOR, not argv
+        cmd3, env3 = captured[2]["cmd"], captured[2]["kwargs"]["env"]
+        self.assertNotIn("--actor", cmd3)
+        self.assertEqual(env3["SWARMBOARD_ACTOR"], "worker-3")
+        # 4) fallback to dispatcher client credentials via env (no token/token-file/actor in argv)
+        cmd4, env4 = captured[3]["cmd"], captured[3]["kwargs"]["env"]
+        self.assertNotIn("--token", cmd4)
+        self.assertNotIn("--token-file", cmd4)
+        self.assertNotIn("--actor", cmd4)
+        self.assertEqual(env4.get("SWARMBOARD_TOKEN"), self.admin["token"])
+        # worker handle env + card flag present
+        self.assertEqual(env1["SWARMBOARD_WORKER_HANDLE"], "worker-1")
+        self.assertIn("--card", cmd1)
+        self.assertEqual(cmd1[cmd1.index("--card") + 1], "5")
+
 
 if __name__ == "__main__":
     unittest.main()

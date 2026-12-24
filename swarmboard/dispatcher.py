@@ -152,18 +152,6 @@ class Dispatcher:
             "--lease",
             str(self.lease_seconds),
         ]
-        if worker.get("token"):
-            cmd += ["--token", str(worker["token"])]
-        elif worker.get("token_file"):
-            cmd += ["--token-file", str(worker["token_file"])]
-        elif worker.get("actor"):
-            cmd += ["--actor", str(worker["actor"])]
-        elif self.client.token:
-            cmd += ["--token", self.client.token]
-        elif self.client.token_file:
-            cmd += ["--token-file", self.client.token_file]
-        elif self.client.actor:
-            cmd += ["--actor", self.client.actor]
         model = worker.get("model") or self.model
         if model:
             cmd += ["--model", str(model)]
@@ -172,6 +160,19 @@ class Dispatcher:
             cmd += ["--workspace", str(workspace)]
         env = dict(os.environ)
         env["SWARMBOARD_WORKER_HANDLE"] = handle
+        # Never put credentials in argv (visible in process listings): pass via the child env.
+        if worker.get("token"):
+            env["SWARMBOARD_TOKEN"] = str(worker["token"])
+        elif worker.get("token_file"):
+            env["SWARMBOARD_TOKEN_FILE"] = str(worker["token_file"])
+        elif worker.get("actor"):
+            env["SWARMBOARD_ACTOR"] = str(worker["actor"])
+        elif self.client.token:
+            env["SWARMBOARD_TOKEN"] = str(self.client.token)
+        elif self.client.token_file:
+            env["SWARMBOARD_TOKEN_FILE"] = str(self.client.token_file)
+        elif self.client.actor:
+            env["SWARMBOARD_ACTOR"] = str(self.client.actor)
         popen_kwargs: dict[str, Any] = {
             "env": env,
             "stdout": subprocess.DEVNULL,
