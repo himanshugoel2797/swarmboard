@@ -48,6 +48,15 @@ CONTENT_TYPES = {
     ".ttf": "font/ttf",
 }
 
+# Project preview serves only static web-app assets (no dotfiles, secrets, docs, source-control metadata).
+PREVIEW_ALLOWED_EXTENSIONS = {
+    ".html", ".htm", ".js", ".mjs", ".css", ".json", ".webmanifest", ".map",
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".wasm",
+    ".txt", ".woff", ".woff2", ".ttf", ".mp3", ".wav", ".ogg", ".mp4", ".webm",
+}
+# Sandbox previews into an opaque origin: agent-generated project JS cannot read the board UI's
+# localStorage bearer token or call /api/* as the signed-in user, even though it shares the host.
+PREVIEW_CSP = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads"
 MAX_BODY = 25 * 1024 * 1024
 
 
@@ -475,6 +484,10 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._send_error(404, "not_found", "project preview not found")
             return
+        if len(parts) == 1:
+            # redirect /preview/<id> -> /preview/<id>/ so relative asset URLs resolve correctly
+            self._send_bytes(308, b"", "text/plain", extra={"Location": f"/preview/{project_id}/"})
+            return
         rel = unquote(parts[1]) if len(parts) > 1 else ""
         if "\\" in rel or "\x00" in rel:
             self._send_error(400, "invalid_path", "invalid preview path")
@@ -488,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(404, "not_found", "project repository not found")
             return
         segments = [seg for seg in rel.lstrip("/").split("/") if seg not in ("", ".")]
-        if any(seg == ".." or seg == ".git" for seg in segments):
+        if any(seg == ".." or seg.startswith(".") for seg in segments):
             self._send_error(403, "forbidden", "path is not served in project preview")
             return
         target = os.path.realpath(os.path.join(repo, *segments)) if segments else repo
@@ -515,8 +528,12 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self._send_error(404, "not_found", "preview file not found")
             return
-        ctype = CONTENT_TYPES.get(os.path.splitext(target)[1].lower(), "application/octet-stream")
-        self._send_bytes(200, data, ctype)
+        ext = os.path.splitext(target)[1].lower()
+        if ext not in PREVIEW_ALLOWED_EXTENSIONS:
+            self._send_error(404, "not_found", "file type is not served in project preview")
+            return
+        ctype = CONTENT_TYPES.get(ext, "application/octet-stream")
+        self._send_bytes(200, data, ctype, extra={"Content-Security-Policy": PREVIEW_CSP, "Referrer-Policy": "no-referrer"})
 
     # -- actors -----------------------------------------------------------
     def _route_actors(self, method: str, actor: sqlite3.Row, conn: sqlite3.Connection, parts: list[str]) -> None:

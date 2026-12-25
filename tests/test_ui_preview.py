@@ -193,5 +193,25 @@ class PreviewUiPlaywrightTest(unittest.TestCase):
         sess.screenshot("mobile-admin-preview-link")
 
 
+    def test_preview_is_sandboxed_cannot_read_board_localstorage_token(self):
+        sess = browser.BrowserSession(self.shots, [self.base])
+        self.addCleanup(sess.close)
+        self._login(sess, "desktop")
+        tok_before = sess._page.evaluate("() => localStorage.getItem('sb_token')")
+        self.assertTrue(tok_before, "board UI should have stored the bearer token in localStorage")
+        # load the preview app in the same browser context; CSP sandbox makes it an opaque origin
+        sess.open(self.base + self.preview_url, viewport="desktop")
+        sess.wait_for(text="Preview App Marker")
+        result = sess._page.evaluate("""() => {
+            try { const v = localStorage.getItem('sb_token'); return { blocked: false, token: v }; }
+            catch (e) { return { blocked: true, name: e.name }; }
+        }""")
+        self.assertTrue(result.get("blocked"), f"preview JS could read board localStorage: {result}")
+        # scripts still run in the sandboxed preview
+        self.assertEqual(sess._page.locator("#app").inner_text(), "preview js loaded")
+        snap = sess.snapshot()
+        self.assertEqual(snap["page_errors"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

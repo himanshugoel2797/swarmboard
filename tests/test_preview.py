@@ -76,6 +76,12 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("text/html", hdrs.get("Content-Type", ""))
         self.assertIn(b"<h1>Game</h1>", body)
+        # sandboxed into an opaque origin so project JS cannot read the board's localStorage token
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn("sandbox", csp)
+        self.assertIn("allow-scripts", csp)
+        self.assertNotIn("allow-same-origin", csp)
+        self.assertEqual(hdrs.get("Referrer-Policy"), "no-referrer")
         st, hdrs, body = self._get(f"/preview/{self.app_project['id']}/src/main.js")
         self.assertEqual(st, 200)
         self.assertIn("javascript", hdrs.get("Content-Type", ""))
@@ -103,6 +109,29 @@ class PreviewTest(unittest.TestCase):
             self.assertIn(st, (400, 403, 404), bad)
             self.assertNotIn(b"TOP SECRET", body)
             self.assertNotIn(b"[core]", body)
+
+    def test_redirect_without_trailing_slash(self):
+        st, hdrs, body = self._get(f"/preview/{self.app_project['id']}")
+        self.assertEqual(st, 308)
+        self.assertEqual(hdrs.get("Location"), f"/preview/{self.app_project['id']}/")
+        self.assertEqual(body, b"")
+
+    def test_preview_serves_only_web_assets_not_docs_dotfiles_or_secrets(self):
+        with open(os.path.join(self.repo, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write("# internal notes\n")
+        with open(os.path.join(self.repo, ".env"), "w", encoding="utf-8") as fh:
+            fh.write("SECRET_TOKEN=abc\n")
+        with open(os.path.join(self.repo, "package.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"name": "app"}\n')
+        st, _, body = self._get(f"/preview/{self.app_project['id']}/README.md")
+        self.assertEqual(st, 404)
+        self.assertNotIn(b"internal notes", body)
+        st, _, body = self._get(f"/preview/{self.app_project['id']}/.env")
+        self.assertIn(st, (403, 404))
+        self.assertNotIn(b"SECRET_TOKEN", body)
+        st, _, body = self._get(f"/preview/{self.app_project['id']}/package.json")
+        self.assertEqual(st, 200)
+        self.assertIn(b'"name": "app"', body)
 
     def test_unknown_or_unpreviewable_projects(self):
         st, _, _ = self._get("/preview/99999/")
