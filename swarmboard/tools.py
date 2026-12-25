@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from typing import Any
 
 from . import sandbox, service
@@ -492,6 +493,7 @@ class ToolRegistry:
         # allowlist can never wedge a worker.
         self.allowed_tools = sorted({str(x).strip() for x in (allowed_tools or []) if str(x).strip()})
         self.calls: list[dict[str, Any]] = []
+        self._lock = threading.Lock()  # serializes shared-state tools (board DB, browser session) under parallel tool calls
 
     def _required_tool_names(self) -> set[str]:
         required: set[str] = set()
@@ -567,7 +569,11 @@ class ToolRegistry:
             handler = getattr(self, f"_tool_{name}", None)
             if handler is None:
                 return False, f"unknown tool '{name}'"
-            result = handler(arguments)
+            if name.startswith("board_") or name.startswith("browser"):
+                with self._lock:
+                    result = handler(arguments)
+            else:
+                result = handler(arguments)
             if isinstance(result, str):
                 out = result
             else:

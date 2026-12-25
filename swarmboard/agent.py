@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ class AgentConfig:
     workspace_root: str | None = None
     lease_seconds: float = 1800.0
     heartbeat_seconds: float = 30.0
-    max_steps: int = 60
+    max_steps: int = 120
     max_tokens: int = 4_000_000
     max_attempt_seconds: float = 3600.0
     context_length: int = 100_000
@@ -48,6 +49,8 @@ class AgentConfig:
     browser_allowlist: list[str] = field(default_factory=list)
     runner_name: str = "builtin-agent"
     pause_sleep_seconds: float = 0.25
+    parallel_tools: bool = True
+    parallel_tool_workers: int = 8
     max_plan_size: int = 50
     safe_repo_roots: list[str] = field(default_factory=list)
     planner_auto_intake: bool = True
@@ -862,6 +865,34 @@ class AgentRuntime:
         except Exception:
             pass
 
+    def _prior_workspace_info(self, card_id: int) -> tuple[str | None, int | None, str | None]:
+        """(workspace_ref, actor_id, base_sha) of the latest attempt on this card that has a workspace/checkpoint."""
+        ws_ref: str | None = None
+        actor_id: int | None = None
+        try:
+            row = self.conn.execute(
+                "SELECT workspace_ref, actor_id FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND workspace_ref IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (card_id,),
+            ).fetchone()
+            if row is not None:
+                ws_ref = str(row["workspace_ref"]) if row["workspace_ref"] else None
+                actor_id = int(row["actor_id"]) if row["actor_id"] is not None else None
+        except Exception:
+            pass
+        base_sha: str | None = None
+        try:
+            ev = self.conn.execute(
+                """SELECT e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
+                   WHERE a.card_id=? AND a.kind IN ('work','improvement') AND e.type='workspace_base' ORDER BY e.id DESC LIMIT 1""",
+                (card_id,),
+            ).fetchone()
+            if ev is not None:
+                payload = json.loads(ev["payload"]) if isinstance(ev["payload"], str) else (ev["payload"] or {})
+                base_sha = payload.get("base_sha")
+        except Exception:
+            pass
+        return ws_ref, actor_id, base_sha
+
     def _previous_workspace(self, card_id: int) -> str | None:
         try:
             row = self.conn.execute(
@@ -897,24 +928,37 @@ class AgentRuntime:
         attempt_id = int(claimed["attempt"]["id"])
         detail = service.get_card_detail(self.conn, card_id)
         workspace = None
-        if mode == "improvement":
-            workspace = self._previous_workspace(card_id)
-        fresh_workspace = False
+        prior_ws, prior_actor, prior_base = self._prior_workspace_info(card_id)
+        prior_exists = bool(prior_ws and os.path.isdir(prior_ws))
+        # Continuation: Needs Improvement resumes the original builder workspace; failed work retries also continue
+        # from the task's prior workspace (same identity reuses the dir; another builder gets the snapshot).
+        if mode == "improvement" and prior_exists:
+            workspace = prior_ws
+        elif mode == "work" and prior_exists and prior_actor == self.actor["id"]:
+            workspace = prior_ws
         if workspace is None:
             workspace = self._make_workspace(detail, attempt_id)
-            fresh_workspace = True
-            if mode == "improvement":
+            if mode in ("improvement", "work"):
                 self._materialize_prior_workspace(detail, workspace)
         if mode == "review":
             self._materialize_prior_workspace(detail, workspace)
         self._record_workspace_ref(attempt_id, workspace)
-        if fresh_workspace and mode != "review":
-            try:
-                base = subprocess.run(["git", "-C", workspace, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
-                if base.returncode == 0 and base.stdout.strip():
-                    service.append_attempt_event(self.conn, self.actor, attempt_id, "workspace_base", {"base_sha": base.stdout.strip()})
-            except Exception:
-                pass
+        if mode != "review":
+            base_sha_to_record: str | None = None
+            if mode in ("improvement", "work") and (prior_ws or prior_base):
+                base_sha_to_record = prior_base
+            if not base_sha_to_record:
+                try:
+                    base = subprocess.run(["git", "-C", workspace, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+                    if base.returncode == 0 and base.stdout.strip():
+                        base_sha_to_record = base.stdout.strip()
+                except Exception:
+                    pass
+            if base_sha_to_record:
+                try:
+                    service.append_attempt_event(self.conn, self.actor, attempt_id, "workspace_base", {"base_sha": base_sha_to_record})
+                except Exception:
+                    pass
         if mode == "review":
             role_for_tools = "reviewer"
         elif detail.get("kind") == "plan" or self.cfg.role == "planner":
@@ -1129,6 +1173,7 @@ class AgentRuntime:
                     assistant_msg["tool_calls"] = tool_calls
                 messages.append(assistant_msg)
                 finish_requested = False
+                parsed_calls: list[dict[str, Any]] = []
                 for tc in tool_calls:
                     if not isinstance(tc, dict):
                         continue
@@ -1150,6 +1195,30 @@ class AgentRuntime:
                     tc_entry = {"type": "tool_call", "id": tc_id, "name": name, "arguments": args}
                     raw_entries.append(tc_entry)
                     context_entries.append(dict(tc_entry))
+                    parsed_calls.append({"tc_id": tc_id, "name": name, "args": args})
+
+                special_names = {"finish_task", "submit_review"}
+                executable = [(i, item) for i, item in enumerate(parsed_calls) if item["name"] not in special_names]
+                results: dict[int, tuple[bool, str]] = {}
+                if executable:
+                    if self.cfg.parallel_tools and len(executable) > 1:
+                        workers = max(1, min(int(self.cfg.parallel_tool_workers or 8), len(executable)))
+                        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="swarmboard-tool") as pool:
+                            futs = {pool.submit(registry.execute, item["name"], item["args"]): idx for idx, item in executable}
+                            for fut in as_completed(futs):
+                                idx = futs[fut]
+                                try:
+                                    results[idx] = fut.result()
+                                except Exception as exc:  # noqa: BLE001
+                                    results[idx] = (False, f"{type(exc).__name__}: {exc}")
+                    else:
+                        for idx, item in executable:
+                            results[idx] = registry.execute(item["name"], item["args"])
+
+                for idx, item in enumerate(parsed_calls):
+                    tc_id = item["tc_id"]
+                    name = item["name"]
+                    args = item["args"]
                     if name == "finish_task" and mode != "review":
                         summary = str(args.get("summary") or content or summary or "completed")
                         ok, out = True, "finish acknowledged"
@@ -1171,12 +1240,13 @@ class AgentRuntime:
                             summary = str(args.get("summary") or review_evidence[:300])
                             ok, out = True, "review recorded"
                             finish_requested = True
+                    elif name in special_names:
+                        ok, out = False, f"tool '{name}' is not valid in mode '{mode}'"
                     else:
-                        ok, out = registry.execute(name, args)
+                        ok, out = results.get(idx, (False, "tool did not execute"))
                     tr_entry: dict[str, Any] = {"type": "tool_result", "tool_call_id": tc_id, "name": name, "ok": bool(ok)}
                     out_bytes = out.encode("utf-8", errors="replace")
                     if len(out_bytes) > 60 * 1024:
-                        # keep transcript valid: cap inline output at 64 KiB and store full output as an artifact
                         try:
                             art = service.upload_artifact(self.conn, self.actor, attempt_id, f"tool-output-{tc_id}.txt", "text/plain", transcript_mod.redact_bytes(out_bytes, self._secrets()), self.storage_dir, kind="tool_output")
                             clipped = out_bytes[:60000].decode("utf-8", errors="ignore")

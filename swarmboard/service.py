@@ -2727,9 +2727,13 @@ def finish_attempt(
             retry_at: float | None = None
             retry_delay = 0.0
             if status != "succeeded":
-                failed_count = int(conn.execute(
-                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status IN ('failed','cancelled','preempted')",
+                last_unblock = conn.execute(
+                    "SELECT COALESCE(MAX(created_at),0) FROM events WHERE card_id=? AND type='state_change' AND payload LIKE '%\"source\":\"unblock\"%'",
                     (card["id"],),
+                ).fetchone()[0]
+                failed_count = int(conn.execute(
+                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status IN ('failed','cancelled','preempted') AND COALESCE(ended_at,0) > ?",
+                    (card["id"], float(last_unblock or 0)),
                 ).fetchone()[0]) + 1  # include the current failure (attempt row not yet updated)
                 base_backoff = 30.0
                 max_backoff = 600.0
