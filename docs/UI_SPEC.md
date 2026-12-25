@@ -31,6 +31,10 @@ Tabs:
 - **Graph** — card neighborhood SVG.
 - **Timeline** — events with actor and payload.
 
+## Parallel planning visibility
+
+Plans are parallel by default: independent leaf tasks share the same priority and are claimable concurrently by multiple builder identities, with disjoint file/module ownership stated in task descriptions/acceptance criteria. Only genuine sequential prerequisites get `needs` edges; a task waiting on an unmet dependency stays `Pending` with the `waiting on #N` badge (distinct from Blocked/quarantine) and becomes claimable automatically when prerequisites reach Done. The plan reviewer flags needlessly linear chains, unnecessary dependency edges, and overlapping ownership, so a needlessly serialized plan returns to the planner with concrete findings instead of serializing the swarm.
+
 ## Observability honesty
 
 No fake data: stats/proxy/status/transcript viewer read live server state; transcripts are validated canonical JSONL; attempts without transcripts show "no transcript uploaded"; sample data is explicitly labelled `[SAMPLE]` and creates no fake attempts.
