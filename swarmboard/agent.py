@@ -40,7 +40,7 @@ class AgentConfig:
     lease_seconds: float = 1800.0
     heartbeat_seconds: float = 30.0
     max_steps: int = 120
-    max_tokens: int = 4_000_000
+    max_tokens: int = 8_000_000
     max_attempt_seconds: float = 3600.0
     context_length: int = 100_000
     max_output_tokens: int = 4096

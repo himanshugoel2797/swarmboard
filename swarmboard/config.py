@@ -50,7 +50,7 @@ DEFAULTS: dict[str, Any] = {
     "agents": {
         "enabled": True,
         "poll_seconds": 2.0,
-        "max_tokens": 4000000,
+        "max_tokens": 8000000,
         "max_steps": 120,
         "parallel_tools": True,
         "lease_seconds": 1800,

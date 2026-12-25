@@ -238,7 +238,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     heartbeat_seconds=float(worker.get("heartbeat_seconds") or agents_cfg.get("heartbeat_seconds", 30)),
                     max_steps=int(worker.get("max_steps") or (40 if role == "planner" else agents_cfg.get("max_steps", 120))),
                     parallel_tools=bool(worker.get("parallel_tools", agents_cfg.get("parallel_tools", True))),
-                    max_tokens=int(worker.get("max_tokens") or (8_000_000 if role == "planner" else (4_000_000 if role == "reviewer" else agents_cfg.get("max_tokens", 4_000_000)))),
+                    max_tokens=int(worker.get("max_tokens") or (8_000_000 if role == "planner" else (8_000_000 if role == "reviewer" else agents_cfg.get("max_tokens", 8_000_000)))),
                     max_attempt_seconds=float(worker.get("max_attempt_seconds") or agents_cfg.get("max_attempt_seconds", 3600)),
                     context_length=context_length,
                     max_output_tokens=max_output,
