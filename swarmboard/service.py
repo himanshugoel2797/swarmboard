@@ -2921,6 +2921,67 @@ def graph_neighborhood(
     return {"root": {"type": root_type, "id": int(root_id)}, "depth": depth, "nodes": nodes, "edges": edges, "count": len(nodes)}
 
 
+def graph_project(conn: sqlite3.Connection, project_id: int, *, limit: int = 400) -> dict[str, Any]:
+    """Whole-project card interaction graph: all cards in the project plus card-to-card edges.
+
+    Designed for the Graph view: nodes carry status/kind/priority so the UI can lay out a readable
+    dependency DAG (columns by needs-depth, edges colored by kind) instead of a radial neighborhood.
+    """
+    limit = max(1, min(int(limit or 400), 1000))
+    rows = conn.execute(
+        """SELECT c.id, c.title, c.kind, c.status, c.priority, c.parent_card_id, c.board_id, c.result_summary
+           FROM cards c JOIN boards b ON b.id=c.board_id
+           WHERE b.project_id=? AND c.kind NOT IN ('idea','question')
+           ORDER BY c.priority DESC, c.id ASC LIMIT ?""",
+        (int(project_id), limit),
+    ).fetchall()
+    ids = [int(r["id"]) for r in rows]
+    idset = set(ids)
+    nodes = [
+        {
+            "type": "card",
+            "id": int(r["id"]),
+            "title": r["title"],
+            "kind": r["kind"],
+            "status": r["status"],
+            "priority": int(r["priority"] or 0),
+            "parent_card_id": int(r["parent_card_id"]) if r["parent_card_id"] is not None else None,
+            "board_id": int(r["board_id"]),
+        }
+        for r in rows
+    ]
+    edges: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[int, int, str]] = set()
+    if ids:
+        placeholders = ",".join("?" for _ in ids)
+        erows = conn.execute(
+            f"""SELECT * FROM edges WHERE src_type='card' AND dst_type='card'
+                AND src_id IN ({placeholders}) AND dst_id IN ({placeholders})
+                ORDER BY id""",
+            (*ids, *ids),
+        ).fetchall()
+        for e in erows:
+            key = (int(e["src_id"]), int(e["dst_id"]), str(e["kind"]))
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            edges.append({
+                "id": int(e["id"]),
+                "src_type": "card", "src_id": int(e["src_id"]),
+                "dst_type": "card", "dst_id": int(e["dst_id"]),
+                "kind": str(e["kind"]),
+            })
+    # parent/child containment edges (if not already present as an edge)
+    for r in rows:
+        pid = r["parent_card_id"]
+        if pid is not None and int(pid) in idset:
+            key = (int(r["id"]), int(pid), "parent")
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                edges.append({"id": 0, "src_type": "card", "src_id": int(r["id"]), "dst_type": "card", "dst_id": int(pid), "kind": "parent"})
+    return {"project_id": int(project_id), "nodes": nodes, "edges": edges, "count": len(nodes)}
+
+
 def search_query(conn: sqlite3.Connection, q: str, *, kind: str | None = None, board_id: int | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]:
     q = (q or "").strip()
     if not q:

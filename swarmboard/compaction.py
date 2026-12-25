@@ -16,7 +16,8 @@ DEFAULT_THRESHOLD_RATIO = 0.75
 DEFAULT_KEEP_RECENT_TURNS = 6
 DEFAULT_MAX_OUTPUT_RESERVE = 4096
 DEFAULT_TOOL_SCHEMA_RESERVE = 1024
-DEFAULT_INLINE_OUTPUT_CAP = 64 * 1024
+DEFAULT_INLINE_OUTPUT_CAP = 24 * 1024
+DEFAULT_THRESHOLD_TOKENS = 48_000
 
 
 def estimate_tokens(value: Any) -> int:
@@ -35,6 +36,10 @@ class CompactionConfig:
     max_output_reserve_tokens: int = DEFAULT_MAX_OUTPUT_RESERVE
     tool_schema_reserve_tokens: int = DEFAULT_TOOL_SCHEMA_RESERVE
     inline_output_cap: int = DEFAULT_INLINE_OUTPUT_CAP
+    # Absolute context threshold (tokens). Compaction triggers when EITHER threshold_ratio of the
+    # available context OR this absolute token count is reached (0 disables the absolute trigger).
+    # Important for 1M-context models where ratio*1M would otherwise let prompts grow huge.
+    threshold_tokens: int = DEFAULT_THRESHOLD_TOKENS
     preserve_first_user: bool = True
     summarize_with_model: bool = False
 
@@ -44,6 +49,7 @@ class CompactionConfig:
         self.max_output_reserve_tokens = max(0, int(self.max_output_reserve_tokens))
         self.tool_schema_reserve_tokens = max(0, int(self.tool_schema_reserve_tokens))
         self.inline_output_cap = max(1024, int(self.inline_output_cap))
+        self.threshold_tokens = max(0, int(self.threshold_tokens))
 
 
 def available_context_tokens(
@@ -69,7 +75,10 @@ def should_compact(
     if avail <= 0:
         return True
     used = entries_or_tokens if isinstance(entries_or_tokens, int) else estimate_tokens(entries_or_tokens)
-    return used >= cfg.threshold_ratio * avail
+    threshold = cfg.threshold_ratio * avail
+    if cfg.threshold_tokens and cfg.threshold_tokens > 0:
+        threshold = min(threshold, float(cfg.threshold_tokens))
+    return used >= threshold
 
 
 def _entry_tokens(entries: list[dict[str, Any]]) -> int:

@@ -23,7 +23,9 @@
     proxyStatus: null,
     events: [],
     integrations: [],
-    integrationFilter: "pending",
+    integrationFilter: localStorage.getItem("sb_integration_filter") || "pending",
+    searchQuery: localStorage.getItem("sb_search_query") || "",
+    graphRoot: (() => { try { return JSON.parse(localStorage.getItem("sb_graph_root") || "null"); } catch (_) { return null; } })(),
   };
 
   const STATUSES = ["Backlog", "Pending", "In Progress", "Pending Review", "Needs Improvement", "Done", "Promoted", "Blocked", "Cancelled"];
@@ -275,22 +277,41 @@
   }
 
   // ------------------------------------------------------------------ router
+  const VIEWS = ["board", "ideas", "integrate", "graph", "search", "status", "admin"];
+
+  // Persist the current UI location in the URL hash: #/<view>[/card/<id>/<tab>].
+  // Refresh restores view + open card + drawer tab (project/board come from localStorage).
+  function syncHash() {
+    let h = "#/" + (state.view || "board");
+    if (state.cardId) h += "/card/" + state.cardId + "/" + (state.drawerTab || "overview");
+    if (location.hash !== h) {
+      try { history.replaceState(null, "", h); } catch (_) { location.hash = h; }
+    }
+  }
+
+  function parseHash() {
+    const raw = location.hash.replace(/^#\/?/, "");
+    const parts = raw.split("/").filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch (_) { return p; } });
+    let view = parts[0] || "board";
+    if (!VIEWS.includes(view)) view = "board";
+    let cardId = null, tab = null;
+    const ci = parts.indexOf("card");
+    if (ci >= 0 && parts[ci + 1]) {
+      const n = Number(parts[ci + 1]);
+      if (Number.isFinite(n) && n > 0) { cardId = n; tab = parts[ci + 2] || null; }
+    }
+    return { view, cardId, tab };
+  }
+
   function navigate(view) {
-    if (state.view === view && location.hash === "#/" + view) { route(); return; }
-    location.hash = "#/" + view;
+    if (!VIEWS.includes(view)) view = "board";
+    const target = "#/" + view;
+    if (location.hash === target) { route(); return; }
+    location.hash = target;
   }
 
   async function route() {
-    const hash = location.hash.replace(/^#\/?/, "");
-    const parts = hash.split("/");
-    let view = parts[0] || "board";
-    if (view === "card" && parts[1]) {
-      // keep current view under drawer
-      await openCard(Number(parts[1]));
-      return;
-    }
-    if (state.cardId) closeCard(true);
-    if (!["board", "ideas", "integrate", "graph", "search", "status", "admin"].includes(view)) view = "board";
+    const { view, cardId, tab } = parseHash();
     state.view = view;
     $all("#main-nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
     if (view === "board") await renderBoard();
@@ -300,6 +321,14 @@
     else if (view === "search") await renderSearch();
     else if (view === "status") await renderStatus();
     else if (view === "admin") await renderAdmin();
+    if (cardId) {
+      if (tab) state.drawerTab = tab;
+      else if (state.cardId !== cardId) state.drawerTab = "overview";
+      await openCard(cardId, { keepTab: true });
+    } else if (state.cardId) {
+      closeCard(true);
+    }
+    syncHash();
   }
 
   // ------------------------------------------------------------------ board view
@@ -617,26 +646,18 @@ function openPromoteIdeaProjectForm() {
 // ------------------------------------------------------------------ graph view
   async function renderGraph() {
     const main = $("#main");
-    let root = state.graphRoot;
-    if (!root) {
-      try {
-        const data = await api("GET", `/api/cards?project_id=${state.projectId || ""}&limit=200`);
-        const cand = (data.cards || [])[0];
-        if (cand) root = { type: "card", id: cand.id };
-      } catch (_) {}
-    }
-    if (!root) { main.innerHTML = `<div class="empty">Create a card first to explore the graph.</div>`; return; }
+    if (!state.projectId) { main.innerHTML = `<div class="empty">Create a project first to see its interaction graph.</div>`; return; }
     main.innerHTML = `
       <div class="page-head">
         <h2>Interaction graph</h2>
-        <div class="row"><input id="graph-root-input" class="grow" style="min-width:160px;background:var(--bg-2);border:1px solid var(--border);border-radius:7px;padding:6px 9px" placeholder="card id or type:id e.g. card:5" value="${esc(root.type + ":" + root.id)}">
-        <button class="btn btn-sm" data-action="graph-load">Explore</button></div>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" data-action="refresh-graph">Refresh</button>
       </div>
       <div id="graph-content" class="graph-wrap"><div class="empty">Loading…</div></div>
-      <div class="help" style="margin-top:8px">Edges: parent/child, needs/blocks, promoted_from, attempts, produces, verifies, authored_by, discusses. Click a card node to open it.</div>`;
+      <div class="help" style="margin-top:8px">Project dependency graph: columns follow <b>needs</b> depth (left = no prerequisites, right = later waves). Solid = needs/blocks, dashed = planned_by/derived_from, dotted = parent. Click a card node to open it.</div>`;
     bindActions(main);
     try {
-      const data = await api("GET", `/api/graph/neighborhood?root_type=${encodeURIComponent(root.type)}&root_id=${root.id}&depth=2&limit=120`);
+      const data = await api("GET", `/api/graph/project?project_id=${state.projectId}&limit=500`);
       state.graphData = data;
       $("#graph-content").innerHTML = graphSvg(data);
       bindGraphClicks();
@@ -647,39 +668,95 @@ function openPromoteIdeaProjectForm() {
 
   function graphSvg(data) {
     const nodes = data.nodes || [];
-    if (!nodes.length) return `<div class="empty">No nodes.</div>`;
+    if (!nodes.length) return `<div class="empty">No cards in this project yet.</div>`;
     const edges = data.edges || [];
-    const W = 860, H = Math.max(420, 300 + nodes.length * 18);
-    const cx = W / 2, cy = H / 2;
-    const byDepth = {};
-    nodes.forEach((n) => { (byDepth[n.depth] = byDepth[n.depth] || []).push(n); });
+    const byId = new Map(nodes.map((n) => [Number(n.id), n]));
+    // Compute dependency depth along needs/blocked_by edges: depth(node) = 1 + max(depth(dep)).
+    const deps = new Map();
+    nodes.forEach((n) => deps.set(Number(n.id), []));
+    edges.forEach((e) => {
+      if ((e.kind === "needs" || e.kind === "blocked_by") && byId.has(Number(e.src_id)) && byId.has(Number(e.dst_id))) {
+        deps.get(Number(e.src_id)).push(Number(e.dst_id));
+      }
+    });
+    const depthCache = new Map();
+    const visiting = new Set();
+    function depthOf(id) {
+      if (depthCache.has(id)) return depthCache.get(id);
+      if (visiting.has(id)) return 0; // cycle guard
+      visiting.add(id);
+      let d = 0;
+      for (const dep of deps.get(id) || []) d = Math.max(d, depthOf(dep) + 1);
+      visiting.delete(id);
+      depthCache.set(id, d);
+      return d;
+    }
+    const cols = new Map();
+    nodes.forEach((n) => {
+      const d = depthOf(Number(n.id));
+      if (!cols.has(d)) cols.set(d, []);
+      cols.get(d).push(n);
+    });
+    const colKeys = Array.from(cols.keys()).sort((a, b) => a - b);
+    const nodeW = 210, nodeH = 50, colGap = 80, rowGap = 18, pad = 28;
     const pos = {};
-    const depths = Object.keys(byDepth).map(Number).sort((a, b) => a - b);
-    depths.forEach((d, di) => {
-      const ring = byDepth[d];
-      const radius = d === 0 ? 0 : 110 + d * 130;
-      ring.forEach((n, i) => {
-        const ang = (2 * Math.PI * i) / Math.max(1, ring.length) - Math.PI / 2 + di * 0.4;
-        pos[n.type + ":" + n.id] = { x: cx + radius * Math.cos(ang), y: cy + radius * Math.sin(ang) };
+    let maxRows = 0;
+    colKeys.forEach((d, ci) => {
+      const col = cols.get(d).slice().sort((a, b) => {
+        const pa = a.kind === "plan" ? 0 : 1, pb = b.kind === "plan" ? 0 : 1;
+        return (pa - pb) || (Number(b.priority || 0) - Number(a.priority || 0)) || (Number(a.id) - Number(b.id));
+      });
+      maxRows = Math.max(maxRows, col.length);
+      col.forEach((n, ri) => {
+        pos[Number(n.id)] = { x: pad + ci * (nodeW + colGap), y: pad + ri * (nodeH + rowGap), col: ci, row: ri };
       });
     });
-    const nodeW = 150, nodeH = 34;
+    const W = Math.max(640, pad * 2 + colKeys.length * nodeW + Math.max(0, colKeys.length - 1) * colGap);
+    const H = Math.max(320, pad * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
+    const edgeStyle = (kind) => {
+      if (kind === "needs" || kind === "blocked_by") return { stroke: "#f0b03f", dash: "", w: 1.6 };
+      if (kind === "blocks") return { stroke: "#f0645f", dash: "", w: 1.4 };
+      if (kind === "parent") return { stroke: "#6d7a8d", dash: "2 4", w: 1.1 };
+      if (kind === "planned_by" || kind === "derived_from" || kind === "promoted_from") return { stroke: "#8b7bff", dash: "6 4", w: 1.2 };
+      return { stroke: "#6d7a8d", dash: "4 4", w: 1.1 };
+    };
     const parts = [];
-    parts.push(`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Interaction graph">`);
+    parts.push(`<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Project interaction graph">`);
     edges.forEach((e) => {
-      const a = pos[e.src_type + ":" + e.src_id], b = pos[e.dst_type + ":" + e.dst_id];
+      const a = pos[Number(e.src_id)], b = pos[Number(e.dst_id)];
       if (!a || !b) return;
-      parts.push(`<line class="gedge" x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}"></line>`);
-      parts.push(`<text class="gedge-label" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 3}" text-anchor="middle">${esc(e.kind)}</text>`);
+      const st = edgeStyle(e.kind);
+      const x1 = a.x + nodeW, y1 = a.y + nodeH / 2;
+      const x2 = b.x, y2 = b.y + nodeH / 2;
+      let d;
+      if (b.col > a.col) {
+        const dx = Math.max(30, (x2 - x1) * 0.5);
+        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      } else if (b.col === a.col) {
+        const midX = Math.max(x1, x2) + 28;
+        d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+      } else {
+        const dx = Math.max(30, (x1 - x2) * 0.5);
+        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      }
+      parts.push(`<path class="gedge" d="${d}" fill="none" stroke="${st.stroke}" stroke-width="${st.w}" ${st.dash ? `stroke-dasharray="${st.dash}"` : ""} opacity="0.8"></path>`);
+      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2 - 4;
+      parts.push(`<text class="gedge-label" x="${mx}" y="${my}" text-anchor="middle">${esc(e.kind)}</text>`);
     });
     nodes.forEach((n) => {
-      const p = pos[n.type + ":" + n.id];
+      const p = pos[Number(n.id)];
       if (!p) return;
-      const label = (n.title || "").slice(0, 22);
-      parts.push(`<g class="gnode type-${esc(n.type)}" data-node-type="${esc(n.type)}" data-node-id="${n.id}" transform="translate(${p.x - nodeW / 2},${p.y - nodeH / 2})">
-        <rect width="${nodeW}" height="${nodeH}" rx="6"></rect>
-        <text x="8" y="14">${esc(n.type)} #${n.id}</text>
-        <text x="8" y="27" fill="var(--text-dim)">${esc(label)}</text>
+      const title = String(n.title || "").slice(0, 29);
+      const statusCol = statusColor(n.status);
+      const kindTag = n.kind === "task" ? "" : `${n.kind} · `;
+      const prio = n.priority ? ` · P${n.priority}` : "";
+      parts.push(`<g class="gnode type-card" data-node-type="card" data-node-id="${n.id}" transform="translate(${p.x},${p.y})">
+        <title>#${n.id} ${esc(n.title || "")} — ${esc(n.status || "")} (${esc(n.kind || "task")}${esc(prio)})</title>
+        <rect width="${nodeW}" height="${nodeH}" rx="7"></rect>
+        <rect width="5" height="${nodeH}" rx="2" fill="${statusCol}"></rect>
+        <text x="12" y="16" style="font-weight:600">#${n.id} ${esc(kindTag)}${esc(statusCol ? "" : "")}</text>
+        <text x="12" y="30" fill="var(--text-dim)">${esc(title)}${String(n.title || "").length > 29 ? "…" : ""}</text>
+        <text x="12" y="43" fill="${statusCol}" style="font-size:10px">${esc(n.status || "")}${esc(prio)}</text>
       </g>`);
     });
     parts.push(`</svg>`);
@@ -690,7 +767,7 @@ function openPromoteIdeaProjectForm() {
     $all(".gnode").forEach((g) => g.addEventListener("click", () => {
       const t = g.dataset.nodeType, id = Number(g.dataset.nodeId);
       if (t === "card") openCard(id);
-      else { state.graphRoot = { type: t, id }; renderGraph(); }
+      else { state.graphRoot = { type: t, id }; localStorage.setItem("sb_graph_root", JSON.stringify(state.graphRoot)); renderGraph(); }
     }));
   }
 
@@ -711,7 +788,7 @@ function openPromoteIdeaProjectForm() {
   }
   async function runSearch() {
     const q = $("#search-input").value.trim();
-    state.searchQuery = q;
+    state.searchQuery = q; localStorage.setItem("sb_search_query", q);
     if (!q) return;
     try {
       const data = await api("GET", `/api/search?q=${encodeURIComponent(q)}&limit=60`);
@@ -980,11 +1057,13 @@ function openPromoteIdeaProjectForm() {
   }
 
   // ------------------------------------------------------------------ card drawer
-  async function openCard(id) {
+  async function openCard(id, opts) {
+    const o = opts || {};
+    if (!o.keepTab && state.cardId !== id) state.drawerTab = "overview";
     state.cardId = id;
-    state.drawerTab = state.drawerTab || "overview";
     state.transcript = null;
     state.transcriptAttemptId = null;
+    syncHash();
     $("#drawer-backdrop").classList.remove("hidden");
     $("#card-drawer").classList.remove("hidden");
     $("#card-drawer").innerHTML = `<div class="empty">Loading card #${id}…</div>`;
@@ -996,7 +1075,7 @@ function openPromoteIdeaProjectForm() {
     state.cardDetail = null;
     $("#drawer-backdrop").classList.add("hidden");
     $("#card-drawer").classList.add("hidden");
-    if (!silent && location.hash.startsWith("#/card/")) history.back();
+    if (!silent) syncHash();
   }
 
   async function reloadCard() {
@@ -1393,6 +1472,9 @@ function openPromoteIdeaProjectForm() {
     if (t === "message") {
       return `<div class="transcript-entry type-message"><div class="te-head"><span class="te-role ${esc(e.role)}">${esc(e.role)}</span></div><div class="te-body md">${md(e.content || "")}</div></div>`;
     }
+    if (t === "reasoning") {
+      return `<div class="transcript-entry type-reasoning"><div class="te-head"><span class="te-role reasoning">thinking</span><span class="faint" style="font-size:11px">model reasoning trace</span></div><details class="te-body md" open><summary style="cursor:pointer;color:var(--text-dim);font-size:11.5px;margin-bottom:4px">Thinking trace</summary>${md(e.content || "")}</details></div>`;
+    }
     if (t === "tool_call") {
       return `<div class="transcript-entry type-tool_call"><div class="te-head"><span class="te-role tool">tool call</span><b>${esc(e.name || "")}</b><span class="faint mono">${esc(e.id || "")}</span></div><div class="te-body">${esc(JSON.stringify(e.arguments || {}, null, 1))}</div></div>`;
     }
@@ -1488,6 +1570,7 @@ function openPromoteIdeaProjectForm() {
         case "close-card": closeCard(); return;
         case "close-modal": closeModal(); return;
         case "refresh-board": await renderBoard(); return;
+        case "refresh-graph": await renderGraph(); return;
         case "copy-preview-url": {
           const url = el.dataset.url || "";
           try { await navigator.clipboard.writeText(url); } catch (_) { /* clipboard may be unavailable; still confirm the URL below */ }
@@ -1496,14 +1579,14 @@ function openPromoteIdeaProjectForm() {
         }
         case "refresh-status": await renderStatus(); return;
         case "refresh-integrate": await renderIntegrate(); return;
-        case "integration-filter": state.integrationFilter = el.dataset.filter || "all"; await renderIntegrate(); return;
+        case "integration-filter": state.integrationFilter = el.dataset.filter || "all"; localStorage.setItem("sb_integration_filter", state.integrationFilter); await renderIntegrate(); return;
         case "new-project": return openProjectForm();
         case "new-board": return openBoardForm();
         case "new-card": return openCardForm();
         case "new-idea": return openIdeaForm();
         case "new-actor": return openActorForm();
         case "demo-data": await api("POST", "/api/demo", {}); toast("Sample data loaded", "ok"); await loadProjects(); await route(); return;
-        case "drawer-tab": state.drawerTab = el.dataset.tab; renderCardDrawer(); return;
+        case "drawer-tab": state.drawerTab = el.dataset.tab; syncHash(); renderCardDrawer(); return;
         case "approve-card": await api("POST", `/api/cards/${state.cardId}/approve`, {}); toast("Approved → Pending", "ok"); await reloadCard(); await refreshUnderlying(); return;
         case "claim-work": { const r = await api("POST", `/api/cards/${state.cardId}/claim`, { lease_seconds: 1800, session_id: "ui-" + Date.now() }); localStorage.setItem("sb_claim_" + state.cardId, r.claim_token); toast("Claimed (claim token saved in this browser)", "ok"); await reloadCard(); await refreshUnderlying(); return; }
         case "claim-review": { const r = await api("POST", `/api/cards/${state.cardId}/claim-review`, { lease_seconds: 1800, session_id: "ui-review-" + Date.now() }); localStorage.setItem("sb_claim_" + state.cardId, r.claim_token); toast("Review claimed (token saved in this browser)", "ok"); await reloadCard(); await refreshUnderlying(); return; }
@@ -1885,7 +1968,7 @@ function openPromoteIdeaProjectForm() {
     const raw = ($("#graph-root-input").value || "").trim();
     const m = raw.match(/^([a-z]+):(\d+)$/);
     if (!m) { toast("Use format type:id, e.g. card:5", "err"); return; }
-    state.graphRoot = { type: m[1], id: Number(m[2]) };
+    state.graphRoot = { type: m[1], id: Number(m[2]) }; localStorage.setItem("sb_graph_root", JSON.stringify(state.graphRoot));
     await renderGraph();
   }
 

@@ -78,6 +78,19 @@ Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`
 - **Surfaces**: dispatcher notification loop thread (every `interval_seconds`, enabled+configured only); CLI `python -m swarmboard notify [--dry-run]` (direct DB); `GET /api/notifications` (list rows); `POST /api/notifications/test` (human-only test message using configured ntfy URL/topic).
 - **Attention acks**: every attention item carries a stable `key` (`<type>:card:<id>`, `<type>:project:<id>`, `<type>:integration:<id>[:<status>]`), `acked` bool and `ack` metadata when acknowledged. `service.ack_attention(conn, actor, key, note)` (human/planner only, audited `attention_acked`) upserts `attention_acks(key, acked_by, acked_at, note)`. `GET /api/attention` includes acked items flagged `acked` (plus `unacked_count`); `include_acked=0` hides them; acknowledged items are excluded from notification digests. `POST /api/attention/ack {key, note}` is the API. UI attention panel shows an Acknowledge button (human/planner) and dims acknowledged items.
 
+## Reasoning traces in transcripts
+
+- Provider thinking/reasoning (`message.reasoning_content` or `message.reasoning`, including dict forms) returned by OpenAI-compatible model calls is captured per step as a canonical transcript entry `{"type":"reasoning","content":"..."}` (redacted like all transcript content). It is recorded for audit and shown in the UI transcript viewer as an expandable "Thinking trace" block.
+- Reasoning traces are **never re-sent** in the next model call's `messages`/context (only assistant `content` and tool calls are), so they do not inflate prompt context. The provider's reasoning token usage is already included in `completion_tokens`.
+- `transcripts.validate_transcript` accepts `reasoning` entries (non-empty string content) and counts them in transcript summaries.
+
+## Context management & compaction
+
+- **Compaction trigger**: `agents.compaction.threshold_tokens` (default **48,000 tokens**) triggers context compaction when the estimated conversation context reaches that absolute token count, OR when `threshold_ratio` (default 0.5) of the model's available context is reached — whichever comes first (`threshold_tokens: 0` disables the absolute trigger). This matters for 1M-context models: a pure 0.5 ratio would let prompts grow to ~500k tokens before compacting, causing huge cumulative prompt bills even though the model supports the length.
+- **Compaction behavior**: system prompt + first user task brief are preserved, the last `keep_recent_turns` (default 4) assistant turns stay verbatim, older turns are summarized (model summary call uses `compaction` reasoning effort, default `low`; deterministic fallback if unavailable) into a `compaction` transcript entry; raw transcript is never deleted. Tool call/result pairs are never orphaned.
+- **Inline tool output cap**: `agents.compaction.max_tool_output_inline` (default **24,576 bytes**) caps each tool result kept inline in the conversation; larger outputs are uploaded as `tool_output` artifacts and the inline text is clipped with `truncated` + `output_artifact` references so agents can still inspect the full output.
+- **No per-attempt billed token budget** (removed): attempt length is bounded by `max_steps`, `max_attempt_seconds`, and the generated-only `max_completion_tokens` cap.
+
 ## Token accounting & budgets
 
 - Token counts come from the upstream OpenAI-compatible `usage` block on each model call and are **summed over every call in an attempt** (and across attempts for project budgets).

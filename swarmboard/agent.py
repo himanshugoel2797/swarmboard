@@ -1185,6 +1185,18 @@ class AgentRuntime:
                     content = ""
                 if not isinstance(content, str):
                     content = json.dumps(content, ensure_ascii=False)
+                # Capture provider thinking/reasoning traces (OpenAI-compatible reasoning_content or reasoning).
+                reasoning_text = msg.get("reasoning_content")
+                if not isinstance(reasoning_text, str) or not reasoning_text.strip():
+                    reasoning_text = msg.get("reasoning")
+                    if isinstance(reasoning_text, dict):
+                        reasoning_text = reasoning_text.get("content") or reasoning_text.get("text") or reasoning_text.get("summary")
+                    if reasoning_text is not None and not isinstance(reasoning_text, str):
+                        reasoning_text = json.dumps(reasoning_text, ensure_ascii=False)
+                if isinstance(reasoning_text, str) and reasoning_text.strip():
+                    r_entry = {"type": "reasoning", "content": reasoning_text}
+                    raw_entries.append(r_entry)
+                    # Reasoning traces are audit/transcript only — never re-sent in the model context.
                 tool_calls = msg.get("tool_calls") or []
                 if content.strip():
                     entry = {"type": "message", "role": "assistant", "content": content}
@@ -1274,15 +1286,16 @@ class AgentRuntime:
                         ok, out = results.get(idx, (False, "tool did not execute"))
                     tr_entry: dict[str, Any] = {"type": "tool_result", "tool_call_id": tc_id, "name": name, "ok": bool(ok)}
                     out_bytes = out.encode("utf-8", errors="replace")
-                    if len(out_bytes) > 60 * 1024:
+                    inline_cap = max(4096, min(60 * 1024, int(getattr(self.cfg.compaction, "inline_output_cap", 24 * 1024) or 24 * 1024)))
+                    if len(out_bytes) > inline_cap:
                         try:
                             art = service.upload_artifact(self.conn, self.actor, attempt_id, f"tool-output-{tc_id}.txt", "text/plain", transcript_mod.redact_bytes(out_bytes, self._secrets()), self.storage_dir, kind="tool_output")
-                            clipped = out_bytes[:60000].decode("utf-8", errors="ignore")
+                            clipped = out_bytes[: max(1024, inline_cap - 1000)].decode("utf-8", errors="ignore")
                             tr_entry["truncated"] = True
                             tr_entry["output_artifact"] = art["filename"]
                             out = clipped
                         except Exception:
-                            out = out_bytes[:60000].decode("utf-8", errors="ignore")
+                            out = out_bytes[: max(1024, inline_cap - 1000)].decode("utf-8", errors="ignore")
                     if ok:
                         tr_entry["output"] = out
                     else:

@@ -68,3 +68,11 @@ Column ordering: epics first within each column; **Done/Cancelled/Promoted** sor
 
 
 Markdown rendering: agent-authored prose is rendered with a safe, dependency-free Markdown renderer (`md()` in app.js: HTML is escaped first; supports headings, bold/italic/strikethrough, inline code, fenced code blocks, lists, blockquotes, hr, http(s)/mailto links only). Applied to card/idea descriptions, acceptance criteria, verification instructions, result summaries, attempt summaries, verification evidence, threaded comments (card + idea), and transcript message content.
+
+
+Refresh persistence: the UI keeps its location in the URL hash (`#/<view>[/card/<id>/<tab>]`) and uses `history.replaceState`, so refreshing restores the current view (Board/Ideas/Integrate/Graph/Search/Status/Admin), any open card drawer and its selected tab (Overview/Provenance/Discussion/Attempts/Artifacts/Graph/Timeline), and the view underneath the drawer. Project/board selection persists in `localStorage` (`sb_project`, `sb_board`), as do Integrate filter (`sb_integration_filter`), Search query (`sb_search_query`) and Graph root (`sb_graph_root`).
+
+
+Interaction graph view: shows the whole project as a layered dependency DAG (`GET /api/graph/project?project_id=`), columns by `needs` depth left→right, edges colored by kind (solid needs/blocks, dashed planned_by/derived_from, dotted parent), cards show status/priority and open the card drawer on click — replacing the radial card-neighborhood circle.
+
+Transcript viewer: model thinking traces (`reasoning_content` / `reasoning` from the provider) are recorded as canonical `reasoning` transcript entries (redacted, never re-sent in model context) and rendered as an expandable "Thinking trace" block alongside assistant messages.

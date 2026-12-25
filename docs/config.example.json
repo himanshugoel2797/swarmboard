@@ -46,10 +46,11 @@
     "compaction": {
       "enabled": true,
       "threshold_ratio": 0.5,
+      "threshold_tokens": 48000,
       "reserve_tokens": 4096,
       "keep_recent_turns": 4,
       "summarize_with_model": true,
-      "max_tool_output_inline": 65536
+      "max_tool_output_inline": 24576
     },
     "workers": [
       {"handle": "planner-1", "token_file": "data/tokens/planner-1.token", "role": "planner", "model": "default", "max_steps": 40,

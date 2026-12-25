@@ -68,10 +68,11 @@ DEFAULTS: dict[str, Any] = {
         "compaction": {
             "enabled": True,
             "threshold_ratio": 0.5,
+            "threshold_tokens": 48000,
             "reserve_tokens": 4096,
             "keep_recent_turns": 4,
             "summarize_with_model": True,
-            "max_tool_output_inline": 65536,
+            "max_tool_output_inline": 24576,
         },
         "workers": [],
     },

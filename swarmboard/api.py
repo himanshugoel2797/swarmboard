@@ -1055,6 +1055,12 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[1] == "graph" and method == "GET":
             self._send_error(404, "not_found", "use /api/graph/neighborhood")
             return
+        if len(parts) == 3 and parts[2] == "project" and method == "GET":
+            project_id = _q_int(q, "project_id")
+            if project_id is None:
+                raise ApiError(400, "invalid_query", "project_id is required")
+            self._send_json(200, service.graph_project(conn, int(project_id), limit=_q_int(q, "limit", 400) or 400))
+            return
         if len(parts) == 3 and parts[2] == "neighborhood" and method == "GET":
             root_type = _q_str(q, "root_type", "card")
             root_id = _q_int(q, "root_id")

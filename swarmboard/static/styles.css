@@ -287,7 +287,7 @@ button { cursor: pointer; }
 
 /* Graph */
 .graph-wrap { background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; overflow: auto; }
-.graph-wrap svg { display: block; width: 100%; min-width: 560px; height: auto; }
+.graph-wrap svg { display: block; width: auto; height: auto; max-width: none; }
 .graph-legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .gnode { cursor: pointer; }
 .gnode text { font-size: 11px; fill: var(--text); font-family: var(--sans); pointer-events: none; }
@@ -419,3 +419,9 @@ a.pill.lineage-plan:hover { text-decoration: none; border-color: var(--accent); 
 .prose a, .comment-body a, .te-body.md a { color: var(--accent); text-decoration: underline; }
 .prose hr, .comment-body hr, .te-body.md hr { border: 0; border-top: 1px solid var(--border); margin: 8px 0; }
 .transcript-entry .te-body.md { white-space: normal; }
+
+/* Reasoning/thinking traces in transcripts */
+.transcript-entry.type-reasoning { border-left: 2px solid var(--accent-2); }
+.transcript-entry.type-reasoning .te-role.reasoning { color: var(--accent-2); }
+.transcript-entry.type-reasoning details.te-body { white-space: normal; }
+.transcript-entry.type-reasoning details.te-body summary { font-family: var(--sans); }

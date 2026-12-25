@@ -14,7 +14,8 @@ Canonical JSONL (line order is canonical):
    - {"type":"result","result":{"summary":"...","session_id":"...","prompt_tokens":N,
       "completion_tokens":N,"cost_usd":X,"steps":N}}
    - {"type":"error","message":"..."}
-   - {"type":"compaction","summary":"...","tokens_before":N,"tokens_after":N,...}
+   - {"type":"reasoning","content":"..."} (model thinking/reasoning trace, recorded for audit; not re-fed to the model)
+- {"type":"compaction","summary":"...","tokens_before":N,"tokens_after":N,...}
    - {"type":"event", ...} (optional extra structured metadata)
 
 stdout/stderr are never a transcript; they belong in a separate logs artifact.
@@ -140,6 +141,7 @@ def validate_transcript(
         "tool_calls": 0,
         "tool_results": 0,
         "errors": 0,
+        "reasoning": 0,
         "compactions": 0,
         "events": 0,
     }
@@ -224,6 +226,10 @@ def validate_transcript(
             if not isinstance(e.get("message"), str) or not e.get("message").strip():
                 raise _err("error.message must be a non-empty string", code="invalid_error", line=idx)
             counts["errors"] += 1
+        elif t == "reasoning":
+            if not isinstance(e.get("content"), str) or not e.get("content").strip():
+                raise _err("reasoning.content must be a non-empty string", code="invalid_reasoning", line=idx)
+            counts["reasoning"] += 1
         elif t == "compaction":
             if not isinstance(e.get("summary"), str) or not e.get("summary").strip():
                 raise _err("compaction.summary must be a non-empty string", code="invalid_compaction", line=idx)
@@ -263,6 +269,7 @@ def summarize_validated(
             "tool_calls": sum(1 for e in entries[1:] if e.get("type") == "tool_call"),
             "tool_results": sum(1 for e in entries[1:] if e.get("type") == "tool_result"),
             "errors": sum(1 for e in entries[1:] if e.get("type") == "error"),
+            "reasoning": sum(1 for e in entries[1:] if e.get("type") == "reasoning"),
             "compactions": sum(1 for e in entries[1:] if e.get("type") == "compaction"),
             "events": sum(1 for e in entries[1:] if e.get("type") == "event"),
         }
