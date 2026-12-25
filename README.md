@@ -56,6 +56,12 @@ python -m swarmboard call GET /api/stats
 
 Client config via `SWARMBOARD_URL`, `SWARMBOARD_TOKEN` or `SWARMBOARD_TOKEN_FILE`.
 
+## Reliability: idempotent retries, dedupe, retention
+
+- Send `Idempotency-Key: <key>` on any mutating `/api/*` request to make retries safe: the same key + same actor/method/path/body replays the stored response (`Idempotent-Replayed: true`) for 24h; reusing it for a different request returns `409 idempotency_conflict`.
+- Agents retrying idea capture or child-card creation get the existing Open/Backlog item back (`deduplicated: true` / `existing: true`) instead of a duplicate.
+- Storage retention is configured under `storage.retention` (`enabled`, `workspace_keep_days`, `orphan_grace_seconds`, `cleanup_interval_seconds`) and can be run on demand by a human via `POST /api/maintenance/cleanup` (`{"dry_run": true}` to preview). Active/non-terminal workspaces are never removed.
+
 ## Docs
 
 - `docs/DESIGN.md` — architecture, data model, lifecycle, graph, compaction
