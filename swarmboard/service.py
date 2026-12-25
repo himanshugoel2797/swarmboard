@@ -3492,12 +3492,21 @@ def _base_tree_files(repo_path: str, base_sha: str) -> dict[str, bytes]:
     return out
 
 
-def _workspace_base_sha(conn: sqlite3.Connection, card_id: int) -> str | None:
-    row = conn.execute(
-        """SELECT e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
-           WHERE a.card_id=? AND a.kind IN ('work','improvement') AND e.type='workspace_base' ORDER BY e.id ASC LIMIT 1""",
-        (int(card_id),),
-    ).fetchone()
+def _workspace_base_sha(conn: sqlite3.Connection, card_id: int, attempt_id: int | None = None) -> str | None:
+    """Base commit of the workspace used by the given builder attempt (latest workspace_base event at/before it)."""
+    if attempt_id is not None:
+        row = conn.execute(
+            """SELECT e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
+               WHERE a.card_id=? AND a.kind IN ('work','improvement') AND e.type='workspace_base' AND e.attempt_id <= ?
+               ORDER BY e.id DESC LIMIT 1""",
+            (int(card_id), int(attempt_id)),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """SELECT e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
+               WHERE a.card_id=? AND a.kind IN ('work','improvement') AND e.type='workspace_base' ORDER BY e.id DESC LIMIT 1""",
+            (int(card_id),),
+        ).fetchone()
     if row is None:
         return None
     try:
@@ -3564,7 +3573,7 @@ def _do_integrate_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id:
             return row
     # Builder changes are computed against the commit the builder workspace was cloned from (when recorded),
     # so files changed by other integrations after the builder started are not silently overwritten.
-    base_sha = _workspace_base_sha(conn, int(integ["card_id"]))
+    base_sha = _workspace_base_sha(conn, int(integ["card_id"]), attempt_id)
     base_files: dict[str, bytes] | None = None
     if base_sha and _git_run(repo_path, ["cat-file", "-e", base_sha + "^{commit}"]).returncode == 0:
         base_files = _base_tree_files(repo_path, base_sha)
