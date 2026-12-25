@@ -16,8 +16,8 @@ DEFAULT_THRESHOLD_RATIO = 0.75
 DEFAULT_KEEP_RECENT_TURNS = 6
 DEFAULT_MAX_OUTPUT_RESERVE = 4096
 DEFAULT_TOOL_SCHEMA_RESERVE = 1024
-DEFAULT_INLINE_OUTPUT_CAP = 24 * 1024
-DEFAULT_THRESHOLD_TOKENS = 48_000
+DEFAULT_INLINE_OUTPUT_CAP = 64 * 1024
+DEFAULT_THRESHOLD_TOKENS = 0
 
 
 def estimate_tokens(value: Any) -> int:
@@ -36,9 +36,9 @@ class CompactionConfig:
     max_output_reserve_tokens: int = DEFAULT_MAX_OUTPUT_RESERVE
     tool_schema_reserve_tokens: int = DEFAULT_TOOL_SCHEMA_RESERVE
     inline_output_cap: int = DEFAULT_INLINE_OUTPUT_CAP
-    # Absolute context threshold (tokens). Compaction triggers when EITHER threshold_ratio of the
-    # available context OR this absolute token count is reached (0 disables the absolute trigger).
-    # Important for 1M-context models where ratio*1M would otherwise let prompts grow huge.
+    # Optional absolute context threshold (tokens); 0 (default) = disabled, so compaction is driven
+    # by threshold_ratio of the model's actual context window (i.e. only when the live context is
+    # genuinely nearing the limit, not because cumulative billed prompt tokens grew over many calls).
     threshold_tokens: int = DEFAULT_THRESHOLD_TOKENS
     preserve_first_user: bool = True
     summarize_with_model: bool = False

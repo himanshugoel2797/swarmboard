@@ -268,8 +268,8 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     threshold_ratio=float(comp_cfg.get("threshold_ratio", 0.5)),
                     keep_recent_turns=int(comp_cfg.get("keep_recent_turns", 4)),
                     max_output_reserve_tokens=int(comp_cfg.get("reserve_tokens", 4096)),
-                    inline_output_cap=int(comp_cfg.get("max_tool_output_inline", 24576)),
-                    threshold_tokens=int(comp_cfg.get("threshold_tokens", 48000)),
+                    inline_output_cap=int(comp_cfg.get("max_tool_output_inline", 65536)),
+                    threshold_tokens=int(comp_cfg.get("threshold_tokens", 0)),
                     summarize_with_model=bool(comp_cfg.get("summarize_with_model", True)),
                 )
                 sb_kwargs: dict[str, Any] = {}

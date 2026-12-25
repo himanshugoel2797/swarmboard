@@ -1286,7 +1286,7 @@ class AgentRuntime:
                         ok, out = results.get(idx, (False, "tool did not execute"))
                     tr_entry: dict[str, Any] = {"type": "tool_result", "tool_call_id": tc_id, "name": name, "ok": bool(ok)}
                     out_bytes = out.encode("utf-8", errors="replace")
-                    inline_cap = max(4096, min(60 * 1024, int(getattr(self.cfg.compaction, "inline_output_cap", 24 * 1024) or 24 * 1024)))
+                    inline_cap = max(4096, min(60 * 1024, int(getattr(self.cfg.compaction, "inline_output_cap", 64 * 1024) or 64 * 1024)))
                     if len(out_bytes) > inline_cap:
                         try:
                             art = service.upload_artifact(self.conn, self.actor, attempt_id, f"tool-output-{tc_id}.txt", "text/plain", transcript_mod.redact_bytes(out_bytes, self._secrets()), self.storage_dir, kind="tool_output")

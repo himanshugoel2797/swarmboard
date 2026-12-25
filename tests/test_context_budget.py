@@ -10,11 +10,13 @@ from swarmboard import compaction, config
 class CompactionThresholdTest(unittest.TestCase):
     def test_defaults(self):
         cfg = compaction.CompactionConfig()
-        self.assertEqual(cfg.threshold_tokens, 48_000)
-        self.assertEqual(cfg.inline_output_cap, 24 * 1024)
+        self.assertEqual(cfg.threshold_tokens, 0)
+        self.assertEqual(cfg.inline_output_cap, 64 * 1024)
         defaults = config.DEFAULTS["agents"]["compaction"]
-        self.assertEqual(defaults["threshold_tokens"], 48000)
-        self.assertEqual(defaults["max_tool_output_inline"], 24576)
+        self.assertEqual(defaults["threshold_tokens"], 0)
+        self.assertEqual(defaults["max_tool_output_inline"], 65536)
+        # default config must NOT compact a ~60k-token live context on a 1M-context model
+        self.assertFalse(compaction.should_compact(60_000, 1_048_576, 262_144, config=cfg))
 
     def test_absolute_threshold_triggers_well_before_ratio_on_1m_context(self):
         cfg = compaction.CompactionConfig(threshold_ratio=0.5, threshold_tokens=48_000)
