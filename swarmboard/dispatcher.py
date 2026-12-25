@@ -172,10 +172,16 @@ def run_exploration_cycle(paths: dict[str, str], cfg: dict[str, Any], proxy: Any
     if not ecfg.get("enabled", False):
         return []
     if ecfg.get("idle_only", True):
-        if proxy is None or not hasattr(proxy, "human_active"):
+        fn = None
+        if proxy is not None:
+            if callable(getattr(proxy, "human_active", None)):
+                fn = proxy.human_active
+            elif callable(getattr(getattr(proxy, "policy", None), "human_active", None)):
+                fn = proxy.policy.human_active
+        if fn is None:
             return []
         try:
-            if proxy.human_active():
+            if fn():
                 return []
         except Exception:
             return []

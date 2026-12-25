@@ -17,6 +17,12 @@ class FakeProxy:
         return self.active
 
 
+class FakeProxyApp:
+    """ProxyApp-shaped object: human_active lives on .policy (as in the real server)."""
+    def __init__(self, active=False):
+        self.policy = FakeProxy(active)
+
+
 class ExplorationLoopTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -72,9 +78,12 @@ class ExplorationLoopTest(unittest.TestCase):
 
     def test_does_not_run_while_human_active_or_disabled(self):
         self.assertEqual(dispatcher.run_exploration_cycle(self.paths, self.cfg, proxy=FakeProxy(active=True), conn=self.conn), [])
+        # ProxyApp exposes human_active() on .policy, not directly
+        self.assertEqual(dispatcher.run_exploration_cycle(self.paths, self.cfg, proxy=FakeProxyApp(active=True), conn=self.conn), [])
+        self.assertEqual(len(dispatcher.run_exploration_cycle(self.paths, self.cfg, proxy=FakeProxyApp(active=False), conn=self.conn)), 1)
         cfg2 = {**self.cfg, "agents": {**self.cfg["agents"], "exploration": {**self.cfg["agents"]["exploration"], "enabled": False}}}
         self.assertEqual(dispatcher.run_exploration_cycle(self.paths, cfg2, proxy=FakeProxy(active=False), conn=self.conn), [])
-        self.assertEqual(len(self._plans()), 0)
+        self.assertEqual(len(self._plans()), 1)
 
     def test_does_not_run_with_active_or_pending_work_or_backlog(self):
         # pending task blocks exploration
