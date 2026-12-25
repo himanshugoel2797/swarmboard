@@ -56,6 +56,10 @@ python -m swarmboard call GET /api/stats
 
 Client config via `SWARMBOARD_URL`, `SWARMBOARD_TOKEN` or `SWARMBOARD_TOKEN_FILE`.
 
+## Retry backoff
+
+Failed work/improvement attempts return to `Pending` with an exponential retry delay (`cards.next_attempt_at`): project policy `retry_backoff_seconds` (default 30) × 2^(failures-1), capped by `retry_backoff_max_seconds` (default 600); set both to 0 to disable. Cards in backoff are skipped by the ready queue and claims return `429 retry_backoff` with `retry_after_seconds`; quarantine at `max_work_attempts` still wins, and success/override/unblock/approve/release clear the backoff.
+
 ## Docs
 
 - `docs/DESIGN.md` — architecture, data model, lifecycle, graph, compaction

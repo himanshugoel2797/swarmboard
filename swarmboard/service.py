@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import math
 import os
 import re
 import secrets
@@ -133,6 +134,8 @@ def _project_public(row: sqlite3.Row) -> dict[str, Any]:
     d["max_work_attempts"] = int(d.get("max_work_attempts") or 5)
     d["token_budget"] = int(d.get("token_budget") or 0)
     d["notify"] = str(d.get("notify") or "none")
+    d["retry_backoff_seconds"] = float(d.get("retry_backoff_seconds") if d.get("retry_backoff_seconds") is not None else 30.0)
+    d["retry_backoff_max_seconds"] = float(d.get("retry_backoff_max_seconds") if d.get("retry_backoff_max_seconds") is not None else 600.0)
     d["paused"] = int(d.get("paused") or 0)
     return d
 
@@ -176,6 +179,17 @@ def _validate_policy_fields(fields: dict[str, Any]) -> dict[str, Any]:
         if val not in ("none", "ntfy"):
             raise ApiError(400, "invalid_policy", "notify must be 'none' or 'ntfy'")
         out["notify"] = val
+    for key in ("retry_backoff_seconds", "retry_backoff_max_seconds"):
+        if key in fields:
+            try:
+                val = float(fields[key])
+            except (TypeError, ValueError):
+                raise ApiError(400, "invalid_policy", f"{key} must be a number")
+            if val < 0 or val > 86400:
+                raise ApiError(400, "invalid_policy", f"{key} must be between 0 and 86400")
+            out[key] = val
+    if "retry_backoff_seconds" in out and "retry_backoff_max_seconds" in out and out["retry_backoff_max_seconds"] < out["retry_backoff_seconds"]:
+        raise ApiError(400, "invalid_policy", "retry_backoff_max_seconds must be >= retry_backoff_seconds")
     return out
 
 
@@ -435,6 +449,8 @@ def create_project(
     max_work_attempts: int = 5,
     token_budget: int = 0,
     notify: str = "none",
+    retry_backoff_seconds: float = 30.0,
+    retry_backoff_max_seconds: float = 600.0,
 ) -> dict[str, Any]:
     _require_human_or_planner(actor)
     name = (name or "").strip()
@@ -452,6 +468,8 @@ def create_project(
         "max_work_attempts": max_work_attempts,
         "token_budget": token_budget,
         "notify": notify,
+        "retry_backoff_seconds": retry_backoff_seconds,
+        "retry_backoff_max_seconds": retry_backoff_max_seconds,
     })
     default_plan, default_merge = _autonomy_defaults(pol["autonomy"])
     if plan_requires_approval is not None:
@@ -465,8 +483,9 @@ def create_project(
     cur = conn.execute(
         """INSERT INTO projects (name, slug, description, repo_path, repo_url, base_branch, setup_command, test_command, lint_command,
                                  protected_paths, merge_target, default_model, default_tools, autonomy, plan_requires_approval,
-                                 merge_requires_approval, max_work_attempts, token_budget, notify, created_by, created_at, updated_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 merge_requires_approval, max_work_attempts, token_budget, notify, retry_backoff_seconds,
+                                 retry_backoff_max_seconds, created_by, created_at, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             name,
             candidate,
@@ -487,6 +506,8 @@ def create_project(
             pol["max_work_attempts"],
             pol["token_budget"],
             pol["notify"],
+            pol["retry_backoff_seconds"],
+            pol["retry_backoff_max_seconds"],
             actor["id"],
             ts,
             ts,
@@ -502,12 +523,13 @@ def update_project(conn: sqlite3.Connection, actor: sqlite3.Row, project_id: int
         "name", "description", "repo_path", "repo_url", "base_branch", "setup_command", "test_command",
         "lint_command", "protected_paths", "merge_target", "default_model", "default_tools",
         "autonomy", "plan_requires_approval", "merge_requires_approval", "max_work_attempts", "token_budget", "notify",
+        "retry_backoff_seconds", "retry_backoff_max_seconds",
     }
     unknown = set(fields) - allowed
     if unknown:
         raise ApiError(400, "invalid_fields", f"unsupported fields: {sorted(unknown)}")
     updates: dict[str, Any] = {}
-    policy_fields = {k: fields[k] for k in ("autonomy", "plan_requires_approval", "merge_requires_approval", "max_work_attempts", "token_budget", "notify") if k in fields}
+    policy_fields = {k: fields[k] for k in ("autonomy", "plan_requires_approval", "merge_requires_approval", "max_work_attempts", "token_budget", "notify", "retry_backoff_seconds", "retry_backoff_max_seconds") if k in fields}
     if policy_fields:
         pol = _validate_policy_fields(policy_fields)
         if "autonomy" in pol and "plan_requires_approval" not in pol and "merge_requires_approval" not in pol:
@@ -803,12 +825,16 @@ def _card_public(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     d["children_done"] = sum(1 for c in children if c["status"] in ("Done", "Cancelled"))
     d["progress"] = (d["children_done"] / len(children)) if children else None
     d["is_leaf"] = d["child_count"] == 0 and d["kind"] != "epic"
+    next_at = d.get("next_attempt_at")
+    d["retry_pending"] = bool(next_at is not None and float(next_at) > now)
+    d["retry_after_seconds"] = max(0, int(math.ceil(float(next_at) - now))) if d["retry_pending"] else 0
     d["is_claimable"] = bool(
         d["kind"] in ("task", "bug")
         and d["status"] == "Pending"
         and d["is_leaf"]
         and not d["is_blocked"]
         and not d["lease_active"]
+        and not d["retry_pending"]
         and bool((d.get("acceptance_criteria") or "").strip())
         and bool((d.get("verification_instructions") or "").strip())
     )
@@ -1043,7 +1069,7 @@ def approve_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int) -> 
         raise ApiError(409, "deps_not_done", "dependencies must be Done before approval")
     board = _get_board_row(conn, row["board_id"])
     _check_wip(conn, board, "Pending", exclude_card_id=card_id)
-    conn.execute("UPDATE cards SET status='Pending', updated_at=?, version=version+1 WHERE id=?", (db.now(), card_id))
+    conn.execute("UPDATE cards SET status='Pending', next_attempt_at=NULL, updated_at=?, version=version+1 WHERE id=?", (db.now(), card_id))
     _log_event(conn, card_id=card_id, actor_id=actor["id"], type_="state_change", payload={"from": "Backlog", "to": "Pending", "source": "approve"})
     _rollup_epic(conn, row["parent_card_id"], actor["id"])
     return _card_public(conn, _get_card_row(conn, card_id))
@@ -1447,7 +1473,7 @@ def unblock_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, rea
     if row["status"] != "Blocked":
         raise ApiError(409, "invalid_transition", f"card is not Blocked (currently {row['status']})")
     target = "Pending" if (row["acceptance_criteria"] or "").strip() and (row["verification_instructions"] or "").strip() else "Backlog"
-    conn.execute("UPDATE cards SET status=?, updated_at=?, version=version+1 WHERE id=?", (target, db.now(), card_id))
+    conn.execute("UPDATE cards SET status=?, next_attempt_at=NULL, updated_at=?, version=version+1 WHERE id=?", (target, db.now(), card_id))
     _log_event(conn, card_id=card_id, actor_id=actor["id"], type_="state_change", payload={"from": "Blocked", "to": target, "source": "unblock", "reason": reason})
     _rollup_epic(conn, row["parent_card_id"], actor["id"])
     return _card_public(conn, _get_card_row(conn, card_id))
@@ -1489,12 +1515,12 @@ def override_status(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, 
         _edge_add(conn, "verification", verification_id, "card", card_id, "verification_of", actor["id"])
         _edge_add(conn, "actor", actor["id"], "verification", verification_id, "verified_by", actor["id"])
         conn.execute(
-            "UPDATE cards SET status=?, verified_by=?, verified_at=?, verification_result='override', verification_note=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+            "UPDATE cards SET status=?, verified_by=?, verified_at=?, verification_result='override', verification_note=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, next_attempt_at=NULL, updated_at=?, version=version+1 WHERE id=?",
             (status, actor["id"], now, f"override: {reason}", now, card_id),
         )
     else:
         conn.execute(
-            "UPDATE cards SET status=?, verified_by=NULL, verified_at=NULL, verification_result=NULL, verification_note=NULL, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+            "UPDATE cards SET status=?, verified_by=NULL, verified_at=NULL, verification_result=NULL, verification_note=NULL, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, review_owner_id=NULL, review_lease_expires_at=NULL, review_claim_token_hash=NULL, next_attempt_at=NULL, updated_at=?, version=version+1 WHERE id=?",
             (status, now, card_id),
         )
     payload = {"from": row["status"], "to": status, "override": True, "reason": reason}
@@ -1620,6 +1646,9 @@ def claim_card(
                 ).fetchone()[0]
                 if int(prior_succeeded) > 0:
                     raise ApiError(403, "not_fresh_builder", "builder already completed a work attempt on this card")
+        if row["next_attempt_at"] is not None and float(row["next_attempt_at"]) > now:
+            remaining = max(1, int(math.ceil(float(row["next_attempt_at"]) - now)))
+            raise ApiError(429, "retry_backoff", f"card is in retry backoff after a failed attempt; retry in {remaining}s", {"next_attempt_at": float(row["next_attempt_at"]), "retry_after_seconds": remaining})
         board = _get_board_row(conn, row["board_id"])
         project = _get_project_row(conn, int(board["project_id"]))
         if int(project["paused"] or 0) == 1:
@@ -1646,7 +1675,7 @@ def claim_card(
         conn.execute(
             """UPDATE cards SET status='In Progress', owner_id=?, lease_expires_at=?, claim_token_hash=?, claim_version=?,
                                 builder_actor_id=?, builder_session_id=?, review_owner_id=NULL, review_lease_expires_at=NULL,
-                                review_claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?""",
+                                review_claim_token_hash=NULL, next_attempt_at=NULL, updated_at=?, version=version+1 WHERE id=?""",
             (actor["id"], expires, _hash_token(token), version, actor["id"], session_id, now, card_id),
         )
         _edge_add(conn, "attempt", attempt_id, "card", card_id, "attempt_of", actor["id"])
@@ -1841,7 +1870,7 @@ def release(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, claim_to
         )
         new_status = "Pending" if row["status"] == "In Progress" else row["status"]
         conn.execute(
-            "UPDATE cards SET status=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, updated_at=?, version=version+1 WHERE id=?",
+            "UPDATE cards SET status=?, owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL, next_attempt_at=NULL, updated_at=?, version=version+1 WHERE id=?",
             (new_status, now, card_id),
         )
         _log_event(conn, card_id=card_id, actor_id=actor["id"], type_="release", payload={"previous_status": row["status"], "status": new_status})
@@ -2056,6 +2085,8 @@ def list_cards(
     sql = "SELECT c.* FROM cards c JOIN boards b ON b.id=c.board_id JOIN projects p ON p.id=b.project_id"
     if ready_only:
         where.append("COALESCE(p.paused,0)=0")
+        where.append("(c.next_attempt_at IS NULL OR c.next_attempt_at <= ?)")
+        params.append(db.now())
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY c.priority DESC, c.sort_key ASC, c.id ASC"
@@ -2290,21 +2321,33 @@ def finish_attempt(
                 raise ApiError(409, "invalid_transition", f"card is not In Progress (currently {card['status']})")
             new_status = "Pending Review" if status == "succeeded" else "Pending"
             quarantined = False
+            failed_count = 0
+            max_attempts = MAX_WORK_ATTEMPTS
+            retry_at: float | None = None
+            retry_delay = 0.0
             if status != "succeeded":
                 failed_count = int(conn.execute(
                     "SELECT COUNT(*) FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status IN ('failed','cancelled','preempted')",
                     (card["id"],),
                 ).fetchone()[0]) + 1  # include the current failure (attempt row not yet updated)
-                max_attempts = MAX_WORK_ATTEMPTS
+                base_backoff = 30.0
+                max_backoff = 600.0
                 try:
                     board_row = _get_board_row(conn, int(card["board_id"]))
                     project_row = _get_project_row(conn, int(board_row["project_id"]))
                     max_attempts = max(1, int(project_row["max_work_attempts"] or MAX_WORK_ATTEMPTS))
+                    base_backoff = max(0.0, float(project_row["retry_backoff_seconds"] if project_row["retry_backoff_seconds"] is not None else 30.0))
+                    max_backoff = max(0.0, float(project_row["retry_backoff_max_seconds"] if project_row["retry_backoff_max_seconds"] is not None else 600.0))
                 except Exception:
                     pass
                 if failed_count >= max_attempts:
                     new_status = "Blocked"
                     quarantined = True
+                elif card["kind"] != "plan" and base_backoff > 0 and max_backoff > 0:
+                    # exponential retry backoff: base * 2^(n-1), capped at retry_backoff_max_seconds
+                    # (plan cards stay immediately retryable by planner identity)
+                    retry_delay = min(max_backoff, base_backoff * (2 ** max(0, failed_count - 1)))
+                    retry_at = now + retry_delay
             new_verification = None
             conn.execute(
                 """UPDATE attempts SET status=?, ended_at=?, summary=COALESCE(?, summary), error=?, session_id=COALESCE(?, session_id),
@@ -2316,12 +2359,15 @@ def finish_attempt(
                 """UPDATE cards SET status=?, result_summary=COALESCE(?, result_summary), owner_id=NULL, lease_expires_at=NULL, claim_token_hash=NULL,
                                     builder_actor_id=?, builder_session_id=COALESCE(?, builder_session_id),
                                     review_entered_at=CASE WHEN ?='Pending Review' THEN ? ELSE review_entered_at END,
+                                    next_attempt_at=?,
                                     updated_at=?, version=version+1 WHERE id=?""",
-                (new_status, summary, actor["id"], session_id or attempt["session_id"], new_status, now, now, card["id"]),
+                (new_status, summary, actor["id"], session_id or attempt["session_id"], new_status, now, retry_at, now, card["id"]),
             )
             _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="attempt_finished", payload={"attempt_id": attempt_id, "kind": kind, "status": status, "card_status": new_status, "summary": summary, "error": error})
             if quarantined:
                 _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="quarantined", payload={"failed_attempts": int(failed_count), "max_attempts": int(max_attempts), "reason": "repeated failures - needs human attention", "policy": "quarantine"})
+            if retry_at is not None:
+                _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="retry_scheduled", payload={"failed_attempts": int(failed_count), "max_attempts": int(max_attempts), "delay_seconds": retry_delay, "next_attempt_at": retry_at, "policy": "retry_backoff"})
             if new_status != card["status"]:
                 _log_event(conn, card_id=card["id"], attempt_id=attempt_id, actor_id=actor["id"], type_="state_change", payload={"from": card["status"], "to": new_status, "source": "attempt_finished"})
             if summary:

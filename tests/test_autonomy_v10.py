@@ -99,6 +99,10 @@ class AutonomyPolicyTest(unittest.TestCase):
         for i in range(2):
             c = service.claim_card(self.conn, self.b1, t["id"])
             service.finish_attempt(self.conn, self.b1, c["attempt"]["id"], "failed", summary=f"f{i}", error="boom")
+            if i == 0:
+                # simulate retry backoff elapsing between attempts
+                self.conn.execute("UPDATE cards SET next_attempt_at=? WHERE id=?", (db.now() - 1, t["id"]))
+                self.conn.commit()
         self.assertEqual(service._get_card_row(self.conn, t["id"])["status"], "Blocked")
 
     def test_project_origin_idea_provenance(self):

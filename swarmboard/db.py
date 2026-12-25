@@ -62,6 +62,7 @@ CARDS_TABLE_SQL = """CREATE TABLE IF NOT EXISTS cards (
   verification_result TEXT,
   verification_note TEXT,
   result_summary TEXT,
+  next_attempt_at REAL,
   version INTEGER NOT NULL DEFAULT 1,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
@@ -110,6 +111,8 @@ CREATE TABLE IF NOT EXISTS projects (
   max_work_attempts INTEGER NOT NULL DEFAULT 5,
   token_budget INTEGER NOT NULL DEFAULT 0,
   notify TEXT NOT NULL DEFAULT 'none',
+  retry_backoff_seconds REAL NOT NULL DEFAULT 30,
+  retry_backoff_max_seconds REAL NOT NULL DEFAULT 600,
   created_by INTEGER REFERENCES actors(id),
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL
@@ -370,9 +373,14 @@ def migrate(conn: sqlite3.Connection) -> None:
         ("max_work_attempts", "INTEGER NOT NULL DEFAULT 5"),
         ("token_budget", "INTEGER NOT NULL DEFAULT 0"),
         ("notify", "TEXT NOT NULL DEFAULT 'none'"),
+        ("retry_backoff_seconds", "REAL NOT NULL DEFAULT 30"),
+        ("retry_backoff_max_seconds", "REAL NOT NULL DEFAULT 600"),
     ):
         if col not in project_cols:
             conn.execute(f"ALTER TABLE projects ADD COLUMN {col} {ddl}")
+    card_cols = [r[1] for r in conn.execute("PRAGMA table_info(cards)").fetchall()]
+    if "next_attempt_at" not in card_cols:
+        conn.execute("ALTER TABLE cards ADD COLUMN next_attempt_at REAL")
     # cards.kind CHECK may predate kind='plan' on existing DBs: rebuild table preserving rows
     row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='cards'").fetchone()
     if row is not None and "'plan'" not in (row[0] or ""):

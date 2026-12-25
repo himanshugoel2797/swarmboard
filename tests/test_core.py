@@ -219,6 +219,9 @@ class CoreTest(unittest.TestCase):
         with self.assertRaises(service.ApiError) as ctx:
             service.claim_card(self.conn, self.b1, t2["id"])
         self.assertEqual(ctx.exception.code, "not_fresh_builder")
+        # failed attempt schedules retry backoff; simulate it elapsing before retry
+        self.conn.execute("UPDATE cards SET next_attempt_at=? WHERE id=?", (db.now() - 1, t2["id"]))
+        self.conn.commit()
         retry = service.claim_card(self.conn, self.b2, t2["id"])
         self.assertEqual(retry["card"]["status"], "In Progress")
         self.assertNotEqual(retry["attempt"]["id"], cl["attempt"]["id"])
