@@ -533,7 +533,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error(404, "not_found", "file type is not served in project preview")
             return
         ctype = CONTENT_TYPES.get(ext, "application/octet-stream")
-        self._send_bytes(200, data, ctype, extra={"Content-Security-Policy": PREVIEW_CSP, "Referrer-Policy": "no-referrer"})
+        self._send_bytes(200, data, ctype, extra={
+            "Content-Security-Policy": PREVIEW_CSP,
+            "Referrer-Policy": "no-referrer",
+            # sandboxed previews have an opaque origin ("null"); allow ES module/asset fetches from the preview itself
+            "Access-Control-Allow-Origin": "*",
+        })
 
     # -- actors -----------------------------------------------------------
     def _route_actors(self, method: str, actor: sqlite3.Row, conn: sqlite3.Connection, parts: list[str]) -> None:

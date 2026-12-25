@@ -82,6 +82,7 @@ class PreviewTest(unittest.TestCase):
         self.assertIn("allow-scripts", csp)
         self.assertNotIn("allow-same-origin", csp)
         self.assertEqual(hdrs.get("Referrer-Policy"), "no-referrer")
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "*")
         st, hdrs, body = self._get(f"/preview/{self.app_project['id']}/src/main.js")
         self.assertEqual(st, 200)
         self.assertIn("javascript", hdrs.get("Content-Type", ""))

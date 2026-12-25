@@ -28,7 +28,7 @@ class PreviewUiPlaywrightTest(unittest.TestCase):
         cls.repo_app = os.path.join(cls.tmp.name, "repo-app")
         cls.repo_plain = os.path.join(cls.tmp.name, "repo-plain")
         os.makedirs(cls.storage)
-        _write(os.path.join(cls.repo_app, "index.html"), "<!doctype html><html><head><title>Preview App Marker</title><link rel=\"stylesheet\" href=\"src/style.css\"></head><body><h1>Preview App Marker</h1><div id=\"app\"></div><script src=\"src/main.js\"></script></body></html>\n")
+        _write(os.path.join(cls.repo_app, "index.html"), "<!doctype html><html><head><title>Preview App Marker</title><link rel=\"stylesheet\" href=\"src/style.css\"></head><body><h1>Preview App Marker</h1><div id=\"app\"></div><script type=\"module\" src=\"src/main.js\"></script></body></html>\n")
         _write(os.path.join(cls.repo_app, "src", "main.js"), "document.getElementById('app').textContent = 'preview js loaded';\n")
         _write(os.path.join(cls.repo_app, "src", "style.css"), "body { color: #123456; }\n")
         os.makedirs(cls.repo_plain)
