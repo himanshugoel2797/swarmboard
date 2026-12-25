@@ -228,6 +228,30 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE INDEX IF NOT EXISTS idx_artifacts_card ON artifacts(card_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_attempt ON artifacts(attempt_id);
 
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+  card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  sent_at REAL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT,
+  created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_sent ON notifications(sent_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_status ON notifications(status);
+
+CREATE TABLE IF NOT EXISTS attention_acks (
+  key TEXT PRIMARY KEY,
+  acked_by INTEGER REFERENCES actors(id),
+  acked_at REAL NOT NULL,
+  note TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS idempotency (
   key TEXT PRIMARY KEY,
   actor_id INTEGER,

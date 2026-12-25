@@ -628,8 +628,10 @@ function openPromoteIdeaProjectForm() {
   function renderAttentionPanel(a) {
     if (!a) return "";
     const items = a.items || [];
-    return `<div class="panel"><h3>Needs attention (${a.count || 0})</h3>
-      ${items.length ? `<div class="list">${items.map((it) => `<div class="art-item"><span class="pill ${it.severity === "high" ? "status-Blocked" : (it.severity === "medium" ? "status-NeedsImprovement" : "status-Pending")}">${esc(it.severity)}</span><b>${esc(it.type)}</b>${it.card_id ? `<a href="#/card/${it.card_id}" data-action="open-card" data-id="${it.card_id}">#${it.card_id} ${esc(it.title || "")}</a>` : `<span>${esc(it.title || "")}</span>`}<span class="muted">${esc(it.detail || "")}</span><span class="grow"></span>${(isHuman() || (state.whoami && state.whoami.role === "planner")) && it.card_id && it.type === "blocked_card" ? `<button class="btn btn-xs btn-ghost" data-action="unblock-attention" data-id="${it.card_id}">Unblock / retry</button>` : ""}${(isHuman() || (state.whoami && state.whoami.role === "planner")) && it.card_id && (it.type === "integration_pending" || it.type === "integration_problem") ? `<button class="btn btn-xs" data-action="integrate-card" data-id="${it.card_id}">Integrate</button>` : ""}<span class="faint" style="font-size:11.5px">${timeAgo(it.updated_at)}</span></div>`).join("")}</div>` : `<div class="muted" style="font-size:12.5px">Nothing needs human attention.</div>`}
+    const unacked = a.unacked_count != null ? a.unacked_count : (a.count || 0);
+    const canAct = isHuman() || (state.whoami && state.whoami.role === "planner");
+    return `<div class="panel"><h3>Needs attention (${unacked})</h3>
+      ${items.length ? `<div class="list">${items.map((it) => `<div class="art-item${it.acked ? " acked" : ""}" style="${it.acked ? "opacity:.55" : ""}"><span class="pill ${it.severity === "high" ? "status-Blocked" : (it.severity === "medium" ? "status-NeedsImprovement" : "status-Pending")}">${esc(it.severity)}</span><b>${esc(it.type)}</b>${it.card_id ? `<a href="#/card/${it.card_id}" data-action="open-card" data-id="${it.card_id}">#${it.card_id} ${esc(it.title || "")}</a>` : `<span>${esc(it.title || "")}</span>`}<span class="muted">${esc(it.detail || "")}</span><span class="grow"></span>${it.acked ? `<span class="pill">acknowledged${it.ack && it.ack.acked_by_handle ? " by " + esc(it.ack.acked_by_handle) : ""}</span>` : (canAct && it.key ? `<button class="btn btn-xs btn-ghost" data-action="ack-attention" data-key="${esc(it.key)}">Acknowledge</button>` : "")}${canAct && it.card_id && it.type === "blocked_card" ? `<button class="btn btn-xs btn-ghost" data-action="unblock-attention" data-id="${it.card_id}">Unblock / retry</button>` : ""}${canAct && it.card_id && (it.type === "integration_pending" || it.type === "integration_problem") ? `<button class="btn btn-xs" data-action="integrate-card" data-id="${it.card_id}">Integrate</button>` : ""}<span class="faint" style="font-size:11.5px">${timeAgo(it.updated_at)}</span></div>`).join("")}</div>` : `<div class="muted" style="font-size:12.5px">Nothing needs human attention.</div>`}
     </div>`;
   }
 
@@ -1118,6 +1120,14 @@ function openPromoteIdeaProjectForm() {
             await api("POST", `/api/cards/${cid}/reject-integration`, { reason });
             closeModal(); toast("Integration rejected", "ok"); await reloadCard(); if (state.view === "status") await renderStatus();
           });
+        }
+        case "ack-attention": {
+          const key = el.dataset.key || "";
+          if (!key) return;
+          await api("POST", "/api/attention/ack", { key });
+          toast("Attention item acknowledged", "ok");
+          await renderStatus();
+          return;
         }
         case "unblock-attention": {
           const cid = Number(el.dataset.id);

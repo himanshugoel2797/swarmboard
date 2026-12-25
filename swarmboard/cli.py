@@ -257,6 +257,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cors_origin=srv_cfg.get("cors_origin") or None,
             proxy=proxy,
             agents_enabled=agents_enabled,
+            config=cfg,
         )
     finally:
         if agents_handle is not None:
@@ -379,6 +380,20 @@ def cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_notify(args: argparse.Namespace) -> int:
+    from . import notify as notify_mod
+
+    cfg, paths = _paths(args)
+    db.init_db(paths["db_path"])
+    conn = db.connect(paths["db_path"])
+    try:
+        result = notify_mod.send_pending_notifications(conn, cfg, dry_run=bool(args.dry_run))
+        _print(result)
+    finally:
+        conn.close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="swarmboard", description="swarmboard v7: minimal agentic kanban + proxy + agent runtime")
     p.add_argument("--version", action="version", version=f"swarmboard {__version__}")
@@ -489,6 +504,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats = sub.add_parser("stats", help="board statistics")
     add_client(p_stats)
     p_stats.set_defaults(func=cmd_stats)
+
+    p_notify = sub.add_parser("notify", help="send high-severity attention notifications to ntfy (direct DB; --dry-run to preview)")
+    add_local(p_notify)
+    p_notify.add_argument("--dry-run", action="store_true")
+    p_notify.set_defaults(func=cmd_notify)
 
     return p
 

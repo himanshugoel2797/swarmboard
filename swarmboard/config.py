@@ -56,6 +56,14 @@ DEFAULTS: dict[str, Any] = {
         },
         "workers": [],
     },
+    "notifications": {
+        "enabled": False,
+        "ntfy_url": "",
+        "topic": "ai_agent",
+        "min_interval_seconds": 300,
+        "max_per_hour": 10,
+        "interval_seconds": 60,
+    },
     "sandbox": {
         "mode": "auto",
         "allow_weak_fallback": False,

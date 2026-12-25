@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any
 
-from . import agent as agent_mod, compaction as compaction_mod, db, sandbox as sandbox_mod, service
+from . import agent as agent_mod, compaction as compaction_mod, db, notify as notify_mod, sandbox as sandbox_mod, service
 
 _WORKERS: dict[str, dict[str, Any]] = {}
 _WORKERS_LOCK = threading.Lock()
@@ -33,10 +33,17 @@ def _set_worker(handle: str, **fields: Any) -> None:
 
 
 class AgentsHandle:
-    def __init__(self, stop_event: threading.Event, threads: list[threading.Thread], reaper_thread: threading.Thread | None = None):
+    def __init__(
+        self,
+        stop_event: threading.Event,
+        threads: list[threading.Thread],
+        reaper_thread: threading.Thread | None = None,
+        notify_thread: threading.Thread | None = None,
+    ):
         self.stop_event = stop_event
         self.threads = threads
         self.reaper_thread = reaper_thread
+        self.notify_thread = notify_thread
 
     def stop(self, timeout: float = 5.0) -> None:
         self.stop_event.set()
@@ -44,6 +51,8 @@ class AgentsHandle:
             t.join(timeout=timeout)
         if self.reaper_thread is not None:
             self.reaper_thread.join(timeout=timeout)
+        if self.notify_thread is not None:
+            self.notify_thread.join(timeout=timeout)
 
 
 def _read_token(worker: dict[str, Any]) -> str | None:
@@ -68,6 +77,30 @@ def _local_proxy_url(cfg: dict[str, Any]) -> str:
         host = "127.0.0.1"
     port = int(srv.get("port") or 8765)
     return f"http://{host}:{port}/v1"
+
+
+def _notify_loop(paths: dict[str, str], stop_event: threading.Event, cfg: dict[str, Any], interval: float | None = None) -> None:
+    """Periodically dispatch high-severity attention notifications to ntfy (when enabled)."""
+    ncfg = (cfg or {}).get("notifications") or {}
+    try:
+        every = float(interval if interval is not None else ncfg.get("interval_seconds", 60) or 60)
+    except (TypeError, ValueError):
+        every = 60.0
+    every = max(1.0, every)
+    conn = db.connect(paths["db_path"])
+    try:
+        while not stop_event.is_set():
+            try:
+                if ncfg.get("enabled", False) and str(ncfg.get("ntfy_url") or "").strip():
+                    notify_mod.send_pending_notifications(conn, cfg)
+            except Exception:
+                pass
+            stop_event.wait(every)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def _reaper_loop(paths: dict[str, str], stop_event: threading.Event, interval: float = 15.0) -> None:
@@ -115,6 +148,8 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
         pass
     reaper_thread = threading.Thread(target=_reaper_loop, args=(paths, stop_event), name="swarmboard-lease-reaper", daemon=True)
     reaper_thread.start()
+    notify_thread = threading.Thread(target=_notify_loop, args=(paths, stop_event, cfg), name="swarmboard-notifications", daemon=True)
+    notify_thread.start()
 
     for worker in workers:
         if not isinstance(worker, dict) or not worker.get("handle"):
@@ -222,5 +257,10 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
         t.start()
         threads.append(t)
     if not threads:
+        stop_event.set()
+        try:
+            notify_thread.join(timeout=2.0)
+        except Exception:
+            pass
         return None
-    return AgentsHandle(stop_event, threads, reaper_thread)
+    return AgentsHandle(stop_event, threads, reaper_thread, notify_thread)

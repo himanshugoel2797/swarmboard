@@ -2689,7 +2689,43 @@ def set_project_paused(conn: sqlite3.Connection, actor: sqlite3.Row, project_id:
     return _project_public(_get_project_row(conn, int(project_id)))
 
 
-def get_attention(conn: sqlite3.Connection) -> dict[str, Any]:
+def attention_key(item: dict[str, Any]) -> str:
+    """Stable key for an attention item (used for acks and notification dedupe)."""
+    t = str(item.get("type") or "item")
+    if item.get("integration_id") is not None:
+        key = f"{t}:integration:{int(item['integration_id'])}"
+        if t == "integration_problem":
+            parts = str(item.get("detail") or "").split()
+            if len(parts) >= 2:
+                key += ":" + parts[1]
+        return key
+    if item.get("card_id") is not None:
+        return f"{t}:card:{int(item['card_id'])}"
+    if item.get("project_id") is not None:
+        return f"{t}:project:{int(item['project_id'])}"
+    return f"{t}:{item.get('title') or 'unknown'}"
+
+
+def ack_attention(conn: sqlite3.Connection, actor: sqlite3.Row, key: str, note: str = "") -> dict[str, Any]:
+    """Acknowledge an attention item (human/planner); acknowledged items are dimmed/hidden and not notified."""
+    _require_human_or_planner(actor)
+    key_s = str(key or "").strip()
+    if not key_s:
+        raise ApiError(400, "invalid_key", "attention key is required")
+    note_s = str(note or "")[:500]
+    with db.transaction(conn):
+        now = db.now()
+        conn.execute(
+            """INSERT INTO attention_acks (key, acked_by, acked_at, note) VALUES (?,?,?,?)
+               ON CONFLICT(key) DO UPDATE SET acked_by=excluded.acked_by, acked_at=excluded.acked_at, note=excluded.note""",
+            (key_s, actor["id"], now, note_s),
+        )
+        _log_event(conn, actor_id=actor["id"], type_="attention_acked", payload={"key": key_s, "note": note_s})
+    row = conn.execute("SELECT * FROM attention_acks WHERE key=?", (key_s,)).fetchone()
+    return {"key": row["key"], "acked_by": row["acked_by"], "acked_at": row["acked_at"], "note": row["note"]}
+
+
+def get_attention(conn: sqlite3.Connection, *, include_acked: bool = True) -> dict[str, Any]:
     """Human attention inbox: blocked/quarantined cards, needs-improvement cards, stalled reviews, paused projects, pending plans."""
     now = db.now()
     items: list[dict[str, Any]] = []
@@ -2748,7 +2784,29 @@ def get_attention(conn: sqlite3.Connection) -> dict[str, Any]:
         ).fetchone()[0])
         if spent >= int(r["token_budget"]):
             items.append({"type": "project_budget_exhausted", "severity": "high", "project_id": int(r["id"]), "title": r["name"], "detail": f"token budget exhausted ({spent}/{int(r['token_budget'])})", "updated_at": r["updated_at"]})
-    return {"count": len(items), "items": items, "generated_at": now}
+    acks: dict[str, sqlite3.Row] = {}
+    try:
+        for a in conn.execute("SELECT aa.*, ac.handle AS acked_by_handle FROM attention_acks aa LEFT JOIN actors ac ON ac.id=aa.acked_by").fetchall():
+            acks[str(a["key"])] = a
+    except Exception:
+        acks = {}
+    for it in items:
+        key = attention_key(it)
+        it["key"] = key
+        a = acks.get(key)
+        it["acked"] = a is not None
+        if a is not None:
+            it["ack"] = {"acked_by": a["acked_by"], "acked_by_handle": a["acked_by_handle"], "acked_at": a["acked_at"], "note": a["note"]}
+    unacked = sum(1 for it in items if not it.get("acked"))
+    if not include_acked:
+        items = [it for it in items if not it.get("acked")]
+    return {"count": len(items), "unacked_count": unacked, "items": items, "generated_at": now}
+
+
+def list_notifications(conn: sqlite3.Connection, limit: int = 100) -> dict[str, Any]:
+    limit = max(1, min(int(limit), 500))
+    rows = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return {"notifications": [dict(r) for r in rows]}
 
 
 def record_proxy_usage(conn: sqlite3.Connection, record: dict[str, Any]) -> int:
