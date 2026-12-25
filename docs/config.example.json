@@ -55,7 +55,8 @@
     "topic": "ai_agent",
     "min_interval_seconds": 300,
     "max_per_hour": 10,
-    "interval_seconds": 60
+    "interval_seconds": 60,
+    "timeout_seconds": 5
   },
   "sandbox": {
     "mode": "auto",
