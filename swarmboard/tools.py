@@ -303,6 +303,7 @@ class ToolRegistry:
         browser_allowlist: list[str] | None = None,
         protected_paths: list[str] | None = None,
         source_card_id: int | None = None,
+        allowed_tools: list[str] | None = None,
         max_output_chars: int = 64 * 1024,
     ):
         self.conn = conn
@@ -315,7 +316,24 @@ class ToolRegistry:
         self.browser_allowlist = [str(x).rstrip("/") for x in (browser_allowlist or []) if str(x).strip()]
         self.max_output_chars = max(1024, int(max_output_chars))
         self.protected_paths = normalize_protected_paths(list(DEFAULT_PROTECTED_PATHS) + list(protected_paths or []))
+        # Optional project-level tool allowlist (project.default_tools). Empty = all role tools.
+        # Submission tools required to finish the attempt are always preserved so a narrow
+        # allowlist can never wedge a worker.
+        self.allowed_tools = sorted({str(x).strip() for x in (allowed_tools or []) if str(x).strip()})
         self.calls: list[dict[str, Any]] = []
+
+    def _required_tool_names(self) -> set[str]:
+        required: set[str] = set()
+        if self.role in ("builder", "reviewer", "both"):
+            required.add("finish_task")
+        if self.role in ("reviewer", "both"):
+            required.add("submit_review")
+        return required
+
+    def _tool_enabled(self, name: str) -> bool:
+        if not self.allowed_tools:
+            return True
+        return name in self.allowed_tools or name in self._required_tool_names()
 
     def schemas(self) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = [
@@ -355,6 +373,8 @@ class ToolRegistry:
                     ["decision", "evidence"],
                 )
             )
+        if self.allowed_tools:
+            tools = [t for t in tools if self._tool_enabled(str((t.get("function") or {}).get("name") or ""))]
         return tools
 
     def _clip(self, text: str) -> str:
@@ -365,6 +385,8 @@ class ToolRegistry:
     def execute(self, name: str, arguments: dict[str, Any]) -> tuple[bool, str]:
         arguments = arguments if isinstance(arguments, dict) else {}
         try:
+            if not self._tool_enabled(str(name)):
+                raise ToolError("tool_not_enabled", f"tool '{name}' is not enabled for this project (allowed: {', '.join(self.allowed_tools)})")
             handler = getattr(self, f"_tool_{name}", None)
             if handler is None:
                 return False, f"unknown tool '{name}'"

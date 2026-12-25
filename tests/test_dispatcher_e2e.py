@@ -94,7 +94,7 @@ class DispatcherE2ETest(unittest.TestCase):
             b = service.create_actor(conn, "builder-1", "agent", "Builder 1")
             r = service.create_actor(conn, "reviewer-1", "agent", "Reviewer 1")
             opr = service._get_actor_row(conn, op["id"])
-            proj = service.create_project(conn, opr, "E2E Project", repo_path="", test_command="true")
+            proj = service.create_project(conn, opr, "E2E Project", repo_path="", test_command="echo ok")
             board = service.create_board(conn, opr, proj["id"], "Main")
             task = service.create_card(conn, opr, board["id"], "E2E task", description="write artifacts/response.md", acceptance_criteria="response.md exists with hello", verification_instructions="check workspace artifact", status="Pending")
             self.card_id = task["id"]
@@ -119,7 +119,7 @@ class DispatcherE2ETest(unittest.TestCase):
                 {"handle": "builder-1", "role": "builder", "model": "default", "token": self.tokens["builder-1"], "poll_seconds": 0.1},
                 {"handle": "reviewer-1", "role": "reviewer", "model": "default", "token": self.tokens["reviewer-1"], "poll_seconds": 0.1},
             ]},
-            "sandbox": {"mode": "auto"},
+            "sandbox": {"mode": "auto", "allow_weak_fallback": True},
         }
         self.paths = {"db_path": self.db_path, "storage_dir": self.storage, "workspace_root": self.ws}
 
@@ -227,7 +227,7 @@ class DispatcherImprovementE2ETest(unittest.TestCase):
             r1 = service.create_actor(conn, "reviewer-1", "agent", "Reviewer 1")
             r2 = service.create_actor(conn, "reviewer-2", "agent", "Reviewer 2")
             opr = service._get_actor_row(conn, op["id"])
-            proj = service.create_project(conn, opr, "E2E Project 2", repo_path="", test_command="true")
+            proj = service.create_project(conn, opr, "E2E Project 2", repo_path="", test_command="echo ok")
             board = service.create_board(conn, opr, proj["id"], "Main")
             task = service.create_card(conn, opr, board["id"], "E2E improvement task", description="write artifacts/response.md", acceptance_criteria="response.md exists", verification_instructions="check artifact", status="Pending")
             self.card_id = task["id"]
@@ -248,7 +248,7 @@ class DispatcherImprovementE2ETest(unittest.TestCase):
                 {"handle": "reviewer-1", "role": "reviewer", "model": "default", "token": self.tokens["reviewer-1"], "poll_seconds": 0.1},
                 {"handle": "reviewer-2", "role": "reviewer", "model": "default", "token": self.tokens["reviewer-2"], "poll_seconds": 0.1},
             ]},
-            "sandbox": {"mode": "auto"},
+            "sandbox": {"mode": "auto", "allow_weak_fallback": True},
         }
         self.paths = {"db_path": self.db_path, "storage_dir": self.storage, "workspace_root": self.ws}
         def auth(token):
@@ -418,7 +418,7 @@ class DispatcherPlannerE2ETest(unittest.TestCase):
                 {"handle": "reviewer-1", "role": "reviewer", "model": "default", "token": self.tokens["reviewer-1"], "poll_seconds": 0.1},
                 {"handle": "builder-1", "role": "builder", "model": "default", "token": self.tokens["builder-1"], "poll_seconds": 0.1},
             ]},
-            "sandbox": {"mode": "auto"},
+            "sandbox": {"mode": "auto", "allow_weak_fallback": True},
         }
         self.paths = {"db_path": self.db_path, "storage_dir": self.storage, "workspace_root": self.ws}
         def auth(token):
