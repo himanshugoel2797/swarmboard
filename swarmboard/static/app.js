@@ -163,16 +163,24 @@
       el.innerHTML = `<span class="faint" style="font-size:12px">no projects</span>`;
       return;
     }
+    const canCreate = isHuman();
     el.innerHTML = `<select id="project-select" aria-label="Project">${state.projects
       .map((p) => `<option value="${p.id}" ${p.id === state.projectId ? "selected" : ""}>${esc(p.name)}</option>`)
-      .join("")}</select>`;
+      .join("")}${canCreate ? `<option value="__new__">+ New project…</option>` : ""}</select>${canCreate ? `<button id="new-project-btn" class="btn btn-sm btn-ghost" title="New project" aria-label="New project">+</button>` : ""}`;
     $("#project-select").addEventListener("change", async (ev) => {
+      if (ev.target.value === "__new__") {
+        ev.target.value = String(state.projectId);
+        openProjectForm();
+        return;
+      }
       state.projectId = Number(ev.target.value);
       localStorage.setItem("sb_project", String(state.projectId));
       state.boardId = null;
       await loadBoards();
       navigate("board");
     });
+    const newBtn = $("#new-project-btn");
+    if (newBtn) newBtn.addEventListener("click", () => openProjectForm());
   }
 
   async function loadBoards() {
@@ -1588,7 +1596,8 @@ function openPromoteIdeaProjectForm() {
         token_budget: Number(fieldVal("token_budget") || 0),
       });
       closeModal(); toast("Project created", "ok");
-      await loadProjects(); state.projectId = created.id; localStorage.setItem("sb_project", String(created.id)); await loadBoards(); navigate("board");
+      state.projectId = created.id; localStorage.setItem("sb_project", String(created.id));
+      await loadProjects(); await loadBoards(); navigate("board");
     }, { submitLabel: "Create project" });
   }
 

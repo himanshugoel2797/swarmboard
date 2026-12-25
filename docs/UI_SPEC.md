@@ -4,7 +4,7 @@ Vanilla JS SPA served by the board server (`/`, `/static/app.js`, `/static/style
 
 ## Shell
 
-- Top bar: project switcher (`select`), nav (Board, Ideas, Integrate, Graph, Search, Status, Admin), identity (`whoami`) + Sign in/out (token stored in `localStorage` only; `auth_mode=none` uses default actor).
+- Top bar: project switcher (`select` with a "+ New project…" option and a `+` button for humans; creates additional projects and switches between them), nav (Board, Ideas, Integrate, Graph, Search, Status, Admin), identity (`whoami`) + Sign in/out (token stored in `localStorage` only; `auth_mode=none` uses default actor).
 - Board tabs row: one tab per flat board in the selected project.
 - Mobile (≤ 820px): nav wraps into its own scrollable row; board columns become horizontally snap-scrolling cards (86vw); drawer is full-screen; touch targets ≥ 30–36px.
 
