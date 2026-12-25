@@ -56,6 +56,11 @@ python -m swarmboard call GET /api/stats
 
 Client config via `SWARMBOARD_URL`, `SWARMBOARD_TOKEN` or `SWARMBOARD_TOKEN_FILE`.
 
+## Notifications & upstream retries
+
+- Set project policy `notify: "ntfy"` and configure `notifications.enabled=true` + `notifications.ntfy_url` (e.g. `https://ntfy.tenshipp.dev/ai_agent`) to push high-severity attention items (quarantine, integration problems, budget exhausted) to ntfy. Deduplicated per issue in `notifications`; preview with `POST /api/maintenance/notify {"dry_run": true}`; history at `GET /api/notifications`.
+- The proxy retries upstream 429/5xx/connection failures (`upstream_max_retries`, `upstream_retry_backoff_seconds`, `upstream_retry_max_delay_seconds`) before streaming/responding; 4xx are never retried.
+
 ## Docs
 
 - `docs/DESIGN.md` — architecture, data model, lifecycle, graph, compaction

@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import subprocess
 import tarfile
+import urllib.request
 from typing import Any
 
 from . import db, transcript as transcript_mod
@@ -3101,3 +3102,132 @@ def reject_integration(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: in
     return _integration_public(row)
 
 
+
+# ---------------------------------------------------------------------------
+# notifications (attention inbox -> ntfy, opt-in per project via notify='ntfy')
+
+
+def _ntfy_post(url: str, title: str, body: str, priority: str = "high", timeout: float = 5.0) -> None:
+    safe_title = " ".join(str(title or "").split())[:200]
+    req = urllib.request.Request(
+        url,
+        data=str(body or "").encode("utf-8"),
+        method="POST",
+        headers={"Title": safe_title, "Priority": str(priority or "default"), "Tags": "warning"},
+    )
+    with urllib.request.urlopen(req, timeout=max(0.5, float(timeout))) as resp:  # noqa: S310 - configured ntfy URL
+        resp.read(1)
+
+
+def _notification_dedupe_key(conn: sqlite3.Connection, item: dict[str, Any]) -> str:
+    typ = str(item.get("type") or "attention")
+    if typ == "blocked_card" and item.get("card_id") is not None:
+        row = conn.execute(
+            "SELECT id FROM events WHERE card_id=? AND type='quarantined' ORDER BY id DESC LIMIT 1",
+            (int(item["card_id"]),),
+        ).fetchone()
+        if row is not None:
+            return f"blocked_card:{int(item['card_id'])}:q{int(row['id'])}"
+        return f"blocked_card:{int(item['card_id'])}:t{int(float(item.get('updated_at') or 0))}"
+    if typ == "integration_problem" and item.get("integration_id") is not None:
+        detail = str(item.get("detail") or "")
+        status = detail.split()[1] if len(detail.split()) > 1 else "problem"
+        return f"integration:{int(item['integration_id'])}:{status}"
+    if typ == "project_budget_exhausted" and item.get("project_id") is not None:
+        row = conn.execute("SELECT token_budget FROM projects WHERE id=?", (int(item["project_id"]),)).fetchone()
+        return f"budget:{int(item['project_id'])}:{int(row['token_budget'] or 0) if row else 0}"
+    ref = item.get("card_id") if item.get("card_id") is not None else item.get("project_id")
+    return f"{typ}:{ref}:{int(float(item.get('updated_at') or 0))}"
+
+
+def dispatch_notifications(
+    conn: sqlite3.Connection,
+    *,
+    enabled: bool = True,
+    ntfy_url: str = "",
+    timeout_seconds: float = 5.0,
+    retry_failed_seconds: float = 300.0,
+    dry_run: bool = False,
+    sender: Any = None,
+) -> dict[str, Any]:
+    """Send high-severity attention items to ntfy for projects with notify='ntfy'.
+
+    Deduplicated via the notifications table (unique dedupe_key); failed sends are
+    retried after retry_failed_seconds. Never raises on delivery failure.
+    """
+    now = db.now()
+    items = get_attention(conn)["items"]
+    projects = {int(r["id"]): dict(r) for r in conn.execute("SELECT * FROM projects").fetchall()}
+    candidates: list[dict[str, Any]] = []
+    for item in items:
+        if str(item.get("severity") or "") != "high":
+            continue
+        pid = item.get("project_id")
+        if pid is None:
+            continue
+        proj = projects.get(int(pid))
+        if not proj or str(proj.get("notify") or "none") != "ntfy":
+            continue
+        key = _notification_dedupe_key(conn, item)
+        existing = conn.execute("SELECT * FROM notifications WHERE dedupe_key=?", (key,)).fetchone()
+        if existing is not None:
+            if existing["status"] == "sent":
+                continue
+            last_try = float(existing["sent_at"] or existing["created_at"] or 0)
+            if existing["status"] == "failed" and (now - last_try) < max(0.0, float(retry_failed_seconds)):
+                continue
+        typ = str(item.get("type") or "attention")
+        title = f"swarmboard: {proj.get('name') or 'project'} - {typ.replace('_', ' ')}"
+        body = f"{item.get('title') or ''}\n{item.get('detail') or ''}\n(project: {proj.get('name') or proj.get('id')})"
+        candidates.append({
+            "dedupe_key": key,
+            "project_id": int(pid),
+            "card_id": int(item["card_id"]) if item.get("card_id") is not None else None,
+            "type": typ,
+            "severity": "high",
+            "title": title,
+            "body": body,
+        })
+    if dry_run:
+        return {"dry_run": True, "candidates": len(candidates), "items": candidates, "sent": 0, "failed": 0, "skipped": 0}
+    if not enabled or not str(ntfy_url or "").strip():
+        return {"dry_run": False, "candidates": len(candidates), "items": [], "sent": 0, "failed": 0, "skipped": len(candidates), "error": "notifications disabled or ntfy_url not configured"}
+    send = sender or (lambda url, title, body, priority="high", timeout=5.0: _ntfy_post(url, title, body, priority=priority, timeout=timeout))
+    sent = failed = 0
+    results: list[dict[str, Any]] = []
+    for cand in candidates:
+        ok = False
+        err: str | None = None
+        try:
+            send(str(ntfy_url).strip(), cand["title"], cand["body"], priority="high", timeout=float(timeout_seconds))
+            ok = True
+        except Exception as exc:  # noqa: BLE001
+            err = f"{type(exc).__name__}: {str(exc)[:300]}"
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO notifications (dedupe_key, project_id, card_id, type, severity, title, body, status, attempts, created_at, sent_at, error)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(dedupe_key) DO UPDATE SET status=excluded.status, attempts=notifications.attempts+1,
+                     sent_at=excluded.sent_at, error=excluded.error""",
+                (cand["dedupe_key"], cand["project_id"], cand["card_id"], cand["type"], cand["severity"], cand["title"], cand["body"],
+                 "sent" if ok else "failed", 1, now, now, err),
+            )
+            _log_event(
+                conn,
+                card_id=cand["card_id"],
+                actor_id=None,
+                type_="notification_sent" if ok else "notification_failed",
+                payload={"dedupe_key": cand["dedupe_key"], "project_id": cand["project_id"], "type": cand["type"], "error": err},
+            )
+        if ok:
+            sent += 1
+        else:
+            failed += 1
+        results.append({"dedupe_key": cand["dedupe_key"], "project_id": cand["project_id"], "card_id": cand["card_id"], "type": cand["type"], "status": "sent" if ok else "failed", "error": err})
+    return {"dry_run": False, "candidates": len(candidates), "items": results, "sent": sent, "failed": failed, "skipped": 0}
+
+
+def list_notifications(conn: sqlite3.Connection, limit: int = 100) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit or 100), 500))
+    rows = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]

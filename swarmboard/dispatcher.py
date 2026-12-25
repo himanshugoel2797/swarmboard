@@ -70,14 +70,29 @@ def _local_proxy_url(cfg: dict[str, Any]) -> str:
     return f"http://{host}:{port}/v1"
 
 
-def _reaper_loop(paths: dict[str, str], stop_event: threading.Event, interval: float = 15.0) -> None:
+def _reaper_loop(paths: dict[str, str], stop_event: threading.Event, interval: float = 15.0, cfg: dict[str, Any] | None = None) -> None:
     conn = db.connect(paths["db_path"])
+    ncfg = ((cfg or {}).get("notifications") or {})
+    notify_every = float(ncfg.get("interval_seconds", 60) or 60)
+    last_notify = 0.0
     try:
         while not stop_event.is_set():
             try:
                 service.reap_expired_claims(conn)
             except Exception:
                 pass
+            if ncfg.get("enabled", False) and str(ncfg.get("ntfy_url") or "").strip() and (time.time() - last_notify) >= notify_every:
+                last_notify = time.time()
+                try:
+                    service.dispatch_notifications(
+                        conn,
+                        enabled=True,
+                        ntfy_url=str(ncfg.get("ntfy_url") or ""),
+                        timeout_seconds=float(ncfg.get("timeout_seconds", 5)),
+                        retry_failed_seconds=float(ncfg.get("retry_failed_seconds", 300)),
+                    )
+                except Exception:
+                    pass
             stop_event.wait(interval)
     finally:
         try:
@@ -113,7 +128,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
             c.close()
     except Exception:
         pass
-    reaper_thread = threading.Thread(target=_reaper_loop, args=(paths, stop_event), name="swarmboard-lease-reaper", daemon=True)
+    reaper_thread = threading.Thread(target=_reaper_loop, args=(paths, stop_event, 15.0, cfg), name="swarmboard-lease-reaper", daemon=True)
     reaper_thread.start()
 
     for worker in workers:

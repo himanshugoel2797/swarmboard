@@ -257,6 +257,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cors_origin=srv_cfg.get("cors_origin") or None,
             proxy=proxy,
             agents_enabled=agents_enabled,
+            config=cfg,
         )
     finally:
         if agents_handle is not None:

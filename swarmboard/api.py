@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, db, service
+from . import __version__, config as config_mod, db, service
 from .service import ApiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -272,6 +272,29 @@ class Handler(BaseHTTPRequestHandler):
             return
         if resource == "attention" and method == "GET" and len(parts) == 2:
             self._send_json(200, service.get_attention(conn))
+            return
+        if resource == "notifications" and method == "GET" and len(parts) == 2:
+            self._send_json(200, {"notifications": service.list_notifications(conn, limit=_q_int(q, "limit", 100) or 100)})
+            return
+        if resource == "maintenance" and len(parts) == 3 and parts[2] == "notify" and method == "POST":
+            if actor["kind"] != "human":
+                raise ApiError(403, "forbidden", "only human actors can trigger notification dispatch")
+            p = self._json()
+            cfg = getattr(self.server, "config", None) or config_mod.DEFAULTS
+            ncfg = cfg.get("notifications") or {}
+            dry_run = bool(p.get("dry_run", False))
+            url = str(p.get("ntfy_url") or ncfg.get("ntfy_url") or "").strip()
+            if not dry_run and (not ncfg.get("enabled", False) or not url):
+                raise ApiError(400, "notifications_not_configured", "notifications are disabled or notifications.ntfy_url is not set")
+            result = service.dispatch_notifications(
+                conn,
+                enabled=bool(ncfg.get("enabled", False)),
+                ntfy_url=url,
+                timeout_seconds=float(ncfg.get("timeout_seconds", 5)),
+                retry_failed_seconds=float(ncfg.get("retry_failed_seconds", 300)),
+                dry_run=dry_run,
+            )
+            self._send_json(200, result)
             return
         if resource == "proxy" and len(parts) == 3 and parts[2] == "usage" and method == "GET":
             self._send_json(200, service.list_proxy_usage(conn, limit=_q_int(q, "limit", 100) or 100))

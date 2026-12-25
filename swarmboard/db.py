@@ -239,6 +239,22 @@ CREATE TABLE IF NOT EXISTS idempotency (
   created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  project_id INTEGER,
+  card_id INTEGER,
+  type TEXT,
+  severity TEXT,
+  title TEXT,
+  body TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  sent_at REAL,
+  error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS ideas (
   id INTEGER PRIMARY KEY,
   scope TEXT NOT NULL DEFAULT 'task' CHECK (scope IN ('project','task')),

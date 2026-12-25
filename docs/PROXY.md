@@ -29,6 +29,11 @@ Codes include `unauthorized`, `invalid_json`, `invalid_request`, `request_too_la
   `human_reserve = total - swarm` (default 2). `human_idle_seconds` (default 60),
   `admission_timeout_seconds` (default 10), `request_timeout_seconds` (default 300),
   `max_body_bytes` (default 25 MiB).
+- Upstream resilience: `upstream_max_retries` (default 2, 0-5), `upstream_retry_backoff_seconds`
+  (default 0.5, exponential), `upstream_retry_max_delay_seconds` (default 5.0). Retries are attempted
+  only before any response bytes are sent to the client (safe for streaming too) for upstream
+  429/500/502/503/504 and connection errors; numeric `Retry-After` is honored (capped), and 4xx
+  validation/context errors are never retried.
 - `discovery_enabled` (default true), `discovery_interval_seconds` (default 60), `static_models`
   (fallback list), `model_overrides` (per-model field overrides), `model_aliases` (alias -> model).
 - Auth/classification: `human_keys`, `swarm_keys`, optional `token_classifier(token) -> "human"|"swarm"|None`

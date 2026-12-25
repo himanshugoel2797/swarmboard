@@ -62,6 +62,21 @@ _HOP_BY_HOP = {
 }
 
 
+_UPSTREAM_RETRYABLE_STATUSES = (429, 500, 502, 503, 504)
+
+
+def _upstream_retry_delay(attempt: int, base: float, max_delay: float, retry_after: str | None = None) -> float:
+    """Exponential backoff for upstream retries; honors numeric Retry-After (capped)."""
+    if retry_after:
+        try:
+            val = float(str(retry_after).strip())
+            if val >= 0:
+                return min(max_delay, val)
+        except ValueError:
+            pass
+    return min(max_delay, max(0.0, base) * (2 ** attempt))
+
+
 def _openai_error(message: str, *, code: str, type_: str = "invalid_request_error", param: str | None = None) -> dict[str, Any]:
     return {"error": {"message": message, "type": type_, "param": param, "code": code}}
 
@@ -146,6 +161,9 @@ class ProxyConfig:
     human_idle_seconds: float = 60.0
     admission_timeout_seconds: float = 10.0
     request_timeout_seconds: float = 300.0
+    upstream_max_retries: int = 2
+    upstream_retry_backoff_seconds: float = 0.5
+    upstream_retry_max_delay_seconds: float = 5.0
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     discovery_enabled: bool = True
     discovery_interval_seconds: float = 60.0
@@ -171,6 +189,9 @@ class ProxyConfig:
         self.human_idle_seconds = max(0.0, float(self.human_idle_seconds))
         self.admission_timeout_seconds = max(0.0, float(self.admission_timeout_seconds))
         self.request_timeout_seconds = max(0.1, float(self.request_timeout_seconds))
+        self.upstream_max_retries = max(0, min(5, int(self.upstream_max_retries)))
+        self.upstream_retry_backoff_seconds = max(0.0, float(self.upstream_retry_backoff_seconds))
+        self.upstream_retry_max_delay_seconds = max(0.0, float(self.upstream_retry_max_delay_seconds))
         self.max_body_bytes = max(1024, int(self.max_body_bytes))
         self.discovery_interval_seconds = max(0.0, float(self.discovery_interval_seconds))
         if self.default_class not in ("human", "swarm"):
@@ -969,13 +990,45 @@ class ProxyHandler(BaseHTTPRequestHandler):
         usage_payload: dict[str, Any] | None = None
         upstream_conn: http.client.HTTPConnection | None = None
         try:
-            upstream_conn = self._open_upstream()
             target_path = self._upstream_path("/chat/completions")
             headers = self._upstream_headers(stream=streamed)
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            upstream_conn.request("POST", target_path, body=body, headers=headers)
-            resp = upstream_conn.getresponse()
-            resp_status = int(resp.status)
+            max_retries = int(getattr(self.cfg, "upstream_max_retries", 2) or 0)
+            retry_base = float(getattr(self.cfg, "upstream_retry_backoff_seconds", 0.5) or 0.0)
+            retry_cap = float(getattr(self.cfg, "upstream_retry_max_delay_seconds", 5.0) or 0.0)
+            retry_attempt = 0
+            while True:
+                upstream_conn = self._open_upstream()
+                try:
+                    upstream_conn.request("POST", target_path, body=body, headers=headers)
+                    resp = upstream_conn.getresponse()
+                except (OSError, http.client.HTTPException, socket.timeout):
+                    try:
+                        upstream_conn.close()
+                    except Exception:
+                        pass
+                    upstream_conn = None
+                    if retry_attempt < max_retries:
+                        time.sleep(_upstream_retry_delay(retry_attempt, retry_base, retry_cap))
+                        retry_attempt += 1
+                        continue
+                    raise
+                resp_status = int(resp.status)
+                if resp_status in _UPSTREAM_RETRYABLE_STATUSES and retry_attempt < max_retries:
+                    retry_after = resp.getheader("Retry-After")
+                    try:
+                        resp.read(MAX_ERROR_BODY_BYTES)
+                    except Exception:
+                        pass
+                    try:
+                        upstream_conn.close()
+                    except Exception:
+                        pass
+                    upstream_conn = None
+                    time.sleep(_upstream_retry_delay(retry_attempt, retry_base, retry_cap, retry_after))
+                    retry_attempt += 1
+                    continue
+                break
             ctype = resp.getheader("Content-Type") or "application/json"
             status = resp_status
             if resp_status >= 400:
@@ -1302,6 +1355,9 @@ def config_from_dict(cfg: dict[str, Any] | None = None, **overrides: Any) -> Pro
         "swarm_concurrency": p.get("swarm_concurrency", 14),
         "human_idle_seconds": p.get("human_idle_seconds", 60.0),
         "request_timeout_seconds": p.get("request_timeout_seconds", 300.0),
+        "upstream_max_retries": p.get("upstream_max_retries", 2),
+        "upstream_retry_backoff_seconds": p.get("upstream_retry_backoff_seconds", 0.5),
+        "upstream_retry_max_delay_seconds": p.get("upstream_retry_max_delay_seconds", 5.0),
         "discovery_enabled": bool(p.get("enabled", True)) and bool(disc.get("enabled", True)),
         "discovery_interval_seconds": disc.get("refresh_seconds", p.get("discovery_interval_seconds", 60.0)),
     }
@@ -1567,11 +1623,43 @@ class ProxyApp:
         cost_usd: float | None = None
         upstream_conn: http.client.HTTPConnection | None = None
         try:
-            upstream_conn = self._open_upstream()
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            upstream_conn.request("POST", self._upstream_path("/chat/completions"), body=body, headers=self._upstream_headers(stream=streamed))
-            resp = upstream_conn.getresponse()
-            resp_status = int(resp.status)
+            max_retries = int(getattr(self.config, "upstream_max_retries", 2) or 0)
+            retry_base = float(getattr(self.config, "upstream_retry_backoff_seconds", 0.5) or 0.0)
+            retry_cap = float(getattr(self.config, "upstream_retry_max_delay_seconds", 5.0) or 0.0)
+            retry_attempt = 0
+            while True:
+                upstream_conn = self._open_upstream()
+                try:
+                    upstream_conn.request("POST", self._upstream_path("/chat/completions"), body=body, headers=self._upstream_headers(stream=streamed))
+                    resp = upstream_conn.getresponse()
+                except (OSError, http.client.HTTPException, socket.timeout):
+                    try:
+                        upstream_conn.close()
+                    except Exception:
+                        pass
+                    upstream_conn = None
+                    if retry_attempt < max_retries:
+                        time.sleep(_upstream_retry_delay(retry_attempt, retry_base, retry_cap))
+                        retry_attempt += 1
+                        continue
+                    raise
+                resp_status = int(resp.status)
+                if resp_status in _UPSTREAM_RETRYABLE_STATUSES and retry_attempt < max_retries:
+                    retry_after = resp.getheader("Retry-After")
+                    try:
+                        resp.read(MAX_ERROR_BODY_BYTES)
+                    except Exception:
+                        pass
+                    try:
+                        upstream_conn.close()
+                    except Exception:
+                        pass
+                    upstream_conn = None
+                    time.sleep(_upstream_retry_delay(retry_attempt, retry_base, retry_cap, retry_after))
+                    retry_attempt += 1
+                    continue
+                break
             ctype = resp.getheader("Content-Type") or "application/json"
             status = resp_status
             if resp_status >= 400:
