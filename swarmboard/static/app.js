@@ -312,7 +312,7 @@
     if (c.kind !== "task") badges.push(`<span class="pill kind-${esc(c.kind)}">${esc(c.kind)}</span>`);
     if (c.review_lease_active) badges.push(`<span class="pill inreview">in review · ${esc(c.review_owner ? c.review_owner.handle : "")}</span>`);
     else if (c.lease_active && c.owner) badges.push(`<span class="pill claimed">claimed · ${esc(c.owner.handle)}</span>`);
-    if (c.is_blocked) badges.push(`<span class="pill status-Blocked">blocked by dep</span>`);
+    if (c.is_blocked) { const waiting = (c.blockers || []).filter((b) => !b.done).map((b) => "#" + b.id).join(", "); badges.push(`<span class="pill status-Pending" title="Dependency not Done yet">waiting on ${esc(waiting || "dependency")}</span>`); }
     (c.labels || []).slice(0, 3).forEach((l) => badges.push(`<span class="pill label">${esc(l)}</span>`));
     const sub = [];
     if (c.kind === "epic") {
