@@ -759,8 +759,10 @@ function openPromoteIdeaProjectForm() {
     const plannerReq = events.find((e) => (e.type === "idea_plan_requested" || e.type === "plan_requested") && e.actor && /planner/i.test(e.actor.handle || ""));
     const projectOrigin = c.project && c.project.origin_idea ? { id: c.project.origin_idea.id, title: c.project.origin_idea.title || "" } : null;
     const autoIntake = !!(plannerReq && (ownIdeas.length > 0 || (c.kind === "plan" && projectOrigin)));
+    const lineage = c.lineage || {};
+    const siblings = lineage.siblings || c.idea_siblings || [];
     return {
-      ownIdeas, planCards, planFor, split, rationale, planReq, plannerReq, autoIntake, projectOrigin,
+      ownIdeas, planCards, planFor, split, rationale, planReq, plannerReq, autoIntake, projectOrigin, siblings,
       parent: c.parent_card ? { id: c.parent_card.id, title: c.parent_card.title || "" } : null,
       createdBy: c.created_by_handle || (c.created_by != null ? "actor #" + c.created_by : "unknown"),
     };
@@ -774,6 +776,7 @@ function openPromoteIdeaProjectForm() {
       parts.push(`<span class="pill lineage-idea" data-lineage="idea"><span class="faint">${rel}</span> idea #${idea.id} ${esc(idea.title)}</span>`);
     });
     if (lin.split) parts.push(`<span class="pill lineage-split" data-lineage="split" title="idea split into multiple tasks">idea split</span>`);
+    if (lin.siblings && lin.siblings.length) parts.push(`<span class="pill lineage-siblings" data-lineage="siblings" title="other cards derived from the same idea: ${esc(lin.siblings.map((s) => s.title).join(", "))}">+${lin.siblings.length} sibling derived</span>`);
     if (lin.autoIntake) parts.push(`<span class="pill lineage-intake" data-lineage="intake" title="created by planner intake · ${esc(lin.createdBy)}">planner intake</span>`);
     lin.planCards.forEach((p) => parts.push(`<a class="pill lineage-plan" data-lineage="plan" href="#/card/${p.id}" data-action="open-card" data-id="${p.id}">plan #${p.id} ${esc(p.title)}</a>`));
     lin.planFor.forEach((p) => parts.push(`<span class="pill lineage-plan-for" data-lineage="plan-for">plan for project #${p.id} ${esc(p.title)}</span>`));
@@ -1102,8 +1105,13 @@ function openPromoteIdeaProjectForm() {
       lin.split ? `<span class="pill lineage-split" data-lineage="split">idea split</span>` : "",
       lin.autoIntake ? `<span class="pill lineage-intake" data-lineage="intake">planner intake</span>` : "",
     ].filter(Boolean).join(" ");
+    const siblingIdeaId = lin.ownIdeas.length ? lin.ownIdeas[0].id : (lin.siblings.length && c.lineage && c.lineage.idea ? c.lineage.idea.id : null);
+    const siblingsHtml = lin.siblings && lin.siblings.length
+      ? `<div class="prov-meta" data-lineage="siblings" style="margin-top:5px">Derived from idea${siblingIdeaId != null ? ` #${siblingIdeaId}` : ""} - sibling cards (${lin.siblings.length}):</div><div class="list">${lin.siblings.map((s) => `<div class="row"><span class="pill ${statusClass(s.status)}">${esc(s.status)}</span><a href="#/card/${s.id}" data-action="open-card" data-id="${s.id}">#${s.id} ${esc(s.title)}</a><span class="pill">${esc(s.kind)}</span></div>`).join("")}</div>`
+      : "";
     const originBody = `
       ${ownIdeasHtml}
+      ${siblingsHtml}
       ${originBadges ? `<div class="row" style="margin-top:5px">${originBadges}</div>` : ""}
       ${lin.rationale ? `<div class="prov-meta">rationale: ${esc(lin.rationale)}</div>` : ""}
       ${lin.projectOrigin ? `<div class="prov-meta">Project origin: <span class="pill lineage-project-origin" data-lineage="project-origin">idea #${lin.projectOrigin.id}</span> ${esc(lin.projectOrigin.title)}</div>` : ""}

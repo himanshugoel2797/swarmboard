@@ -40,3 +40,10 @@ No fake data: stats/proxy/status/transcript viewer read live server state; trans
 - Idea modal (human/planner, Open project-scoped ideas): "Split into tasks" opens a multi-row form (title, acceptance criteria, verification instructions per task + rationale) posting to `/api/ideas/{id}/split`; "Plan with planner" posts `/api/ideas/{id}/plan` and opens the created plan card. The modal lists **Derived tasks** (all tasks linked to the idea) and **Plan cards** (plans derived from the idea) with status pills and click-through to the card.
 - Card drawer provenance: idea -> plan card / idea -> task links are exposed in card detail `edges` (`derived_from`/`promoted_from`/`planned_by`); deeper provenance timeline / Ready-to-integrate UI is owned by the UI slice.
 - Plan cards for ideas are titled "Plan idea: <title>" and show the source idea + planner transcript/rationale through the standard attempts/provenance UI.
+
+### Idea lineage in Provenance / Integrate UI (Slice A2, on top of the provenance lineage polish)
+
+- Builds on the `lineageOf`/`lineageChips` helpers and provenance/Integrate lineage UI (card-level idea origin, idea split / planner intake badges, plan links, rationale): the card detail `lineage` field (`idea`, `siblings`, `plan_cards`, `split`) feeds additive sibling rendering.
+- **Provenance timeline (card drawer)**: the Origin stage additionally shows `Derived from idea #X - sibling cards (N)` with status pills and click-through links to each sibling derived card (e.g. the other tasks produced by an idea split); cards without siblings render unchanged.
+- **Ready-to-integrate queue**: each integration card's lineage row adds a `+N sibling derived` pill (tooltip lists sibling titles) next to the idea lineage chips; integrations also carry `card_title`, `source_idea` and `origin_idea` from the API.
+- **Playwright coverage**: `tests/test_ui_idea_provenance.py` (desktop + mobile) covers the Integrate lineage chips + sibling pill, the Provenance sibling derived-task list, and the Ideas modal derived-tasks list / Split-Plan actions.

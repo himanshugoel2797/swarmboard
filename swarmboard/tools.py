@@ -41,12 +41,32 @@ class BoardTools:
         self.max_plan_size = max(1, int(max_plan_size or service.MAX_PLAN_SIZE_DEFAULT))
         self.safe_repo_roots = [str(x) for x in (safe_repo_roots or []) if str(x).strip()]
 
+    def _source_idea_ids(self) -> list[int]:
+        """Idea ids the source plan card was derived from (so planned tasks inherit idea lineage)."""
+        if self.source_card_id is None:
+            return []
+        rows = self.conn.execute(
+            "SELECT dst_id FROM edges WHERE src_type='card' AND src_id=? AND dst_type='idea' AND kind IN ('derived_from','promoted_from') ORDER BY id",
+            (int(self.source_card_id),),
+        ).fetchall()
+        out: list[int] = []
+        for r in rows:
+            iid = int(r["dst_id"])
+            if iid not in out:
+                out.append(iid)
+        return out
+
     def _link_planned_by(self, card_id: int) -> None:
         if self.source_card_id is not None:
             try:
                 service._edge_add(self.conn, "card", int(card_id), "card", int(self.source_card_id), "planned_by", self.actor["id"])
             except Exception:
                 pass
+            for idea_id in self._source_idea_ids():
+                try:
+                    service._edge_add(self.conn, "card", int(card_id), "idea", idea_id, "derived_from", self.actor["id"])
+                except Exception:
+                    pass
 
     def planned_card_ids(self) -> list[int]:
         if self.source_card_id is None:
