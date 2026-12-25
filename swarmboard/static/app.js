@@ -738,6 +738,51 @@ function openPromoteIdeaProjectForm() {
   function isProblemIntegration(status) { return ["conflict", "protected_path_violation", "failed"].includes(status); }
   function canManage() { return isHuman() || !!(state.whoami && state.whoami.role === "planner"); }
 
+  function lineageOf(c) {
+    const out = (c.edges && c.edges.outgoing) || [];
+    const ideaMap = new Map();
+    for (const e of out) {
+      if (e.node && e.node.type === "idea" && (e.kind === "promoted_from" || e.kind === "derived_from")) {
+        const id = e.node.id;
+        if (!ideaMap.has(id)) ideaMap.set(id, { id, title: e.node.title || "", kinds: [] });
+        if (!ideaMap.get(id).kinds.includes(e.kind)) ideaMap.get(id).kinds.push(e.kind);
+      }
+    }
+    const ownIdeas = Array.from(ideaMap.values());
+    const planCards = out.filter((e) => e.node && e.node.type === "card" && e.kind === "planned_by").map((e) => ({ id: e.node.id, title: e.node.title || "" }));
+    const planFor = out.filter((e) => e.node && e.node.type === "project" && e.kind === "plan_for").map((e) => ({ id: e.node.id, title: e.node.title || "" }));
+    const events = c.events || [];
+    const promoted = events.filter((e) => e.type === "promoted_from" && e.payload);
+    const split = promoted.some((e) => e.payload && e.payload.split);
+    const rationale = (promoted.map((e) => (e.payload && e.payload.rationale) || "").find((r) => String(r).trim()) || "");
+    const planReq = events.find((e) => e.type === "idea_plan_requested") || events.find((e) => e.type === "plan_requested") || null;
+    const plannerReq = events.find((e) => (e.type === "idea_plan_requested" || e.type === "plan_requested") && e.actor && /planner/i.test(e.actor.handle || ""));
+    const projectOrigin = c.project && c.project.origin_idea ? { id: c.project.origin_idea.id, title: c.project.origin_idea.title || "" } : null;
+    const autoIntake = !!(plannerReq && (ownIdeas.length > 0 || (c.kind === "plan" && projectOrigin)));
+    return {
+      ownIdeas, planCards, planFor, split, rationale, planReq, plannerReq, autoIntake, projectOrigin,
+      parent: c.parent_card ? { id: c.parent_card.id, title: c.parent_card.title || "" } : null,
+      createdBy: c.created_by_handle || (c.created_by != null ? "actor #" + c.created_by : "unknown"),
+    };
+  }
+
+  function lineageChips(lin) {
+    if (!lin) return "";
+    const parts = [];
+    lin.ownIdeas.forEach((idea) => {
+      const rel = idea.kinds.includes("promoted_from") ? (lin.split ? "idea split · from" : "promoted from") : "derived from";
+      parts.push(`<span class="pill lineage-idea" data-lineage="idea"><span class="faint">${rel}</span> idea #${idea.id} ${esc(idea.title)}</span>`);
+    });
+    if (lin.split) parts.push(`<span class="pill lineage-split" data-lineage="split" title="idea split into multiple tasks">idea split</span>`);
+    if (lin.autoIntake) parts.push(`<span class="pill lineage-intake" data-lineage="intake" title="created by planner intake · ${esc(lin.createdBy)}">planner intake</span>`);
+    lin.planCards.forEach((p) => parts.push(`<a class="pill lineage-plan" data-lineage="plan" href="#/card/${p.id}" data-action="open-card" data-id="${p.id}">plan #${p.id} ${esc(p.title)}</a>`));
+    lin.planFor.forEach((p) => parts.push(`<span class="pill lineage-plan-for" data-lineage="plan-for">plan for project #${p.id} ${esc(p.title)}</span>`));
+    if (lin.parent) parts.push(`<span class="pill lineage-parent" data-lineage="parent">epic #${lin.parent.id} ${esc(lin.parent.title)}</span>`);
+    if (!lin.ownIdeas.length && lin.projectOrigin) parts.push(`<span class="pill lineage-project-origin" data-lineage="project-origin">project origin idea #${lin.projectOrigin.id} ${esc(lin.projectOrigin.title)}</span>`);
+    if (lin.rationale) parts.push(`<span class="lineage-rationale">rationale: ${esc(lin.rationale)}</span>`);
+    return parts.join(" ");
+  }
+
   async function renderIntegrate() {
     const main = $("#main");
     let integrations = [], cards = [], projectDetail = null;
@@ -756,6 +801,10 @@ function openPromoteIdeaProjectForm() {
     state.integrations = integrations;
     const cardById = {};
     cards.forEach((c) => { cardById[c.id] = c; });
+    const detailById = {};
+    await Promise.all(Array.from(new Set(integrations.map((ig) => ig.card_id))).slice(0, 50).map((cid) =>
+      api("GET", `/api/cards/${cid}`).then((d) => { detailById[cid] = d; }).catch(() => null)
+    ));
     const patterns = (projectDetail && projectDetail.protected_paths) || [];
     const counts = { pending: 0, problems: 0, integrated: 0, rejected: 0 };
     integrations.forEach((ig) => {
@@ -782,7 +831,9 @@ function openPromoteIdeaProjectForm() {
       const problem = isProblemIntegration(ig.status);
       const canIntegrate = manager && (ig.status === "pending" || problem);
       const canReject = manager && ig.status === "pending";
-      return `<article class="integration-card ${problem ? "problem" : ""}" data-integration-id="${ig.id}" data-status="${esc(ig.status)}">
+      const lin = detailById[ig.card_id] ? lineageOf(detailById[ig.card_id]) : null;
+      const linHtml = lin ? lineageChips(lin) : "";
+      return `<article class="integration-card ${problem ? "problem" : ""}" data-integration-id="${ig.id}" data-status="${esc(ig.status)}" data-card-id="${ig.card_id}">
         <div class="box-head">
           <span class="pill ${integrationStatusClass(ig.status)}">${esc(integrationStatusLabel(ig.status))}</span>
           <a href="#/card/${ig.card_id}" data-action="open-card" data-id="${ig.card_id}"><b>#${ig.card_id} ${esc(title)}</b></a>
@@ -790,6 +841,7 @@ function openPromoteIdeaProjectForm() {
           <span class="grow"></span>
           <span class="faint" style="font-size:11.5px">${timeAgo(ig.created_at)}${ig.integrated_at ? " · integrated " + timeAgo(ig.integrated_at) : ""}</span>
         </div>
+        ${linHtml ? `<div class="row integration-lineage" data-lineage-for="${ig.card_id}">${linHtml}</div>` : ""}
         <div class="row integration-meta">
           ${ig.branch ? `<span class="mono">${esc(ig.branch)}${ig.target_branch ? " → " + esc(ig.target_branch) : ""}</span>` : `<span class="faint mono">branch not created yet</span>`}
           ${ig.commit_sha ? `<span class="mono faint">commit ${esc(String(ig.commit_sha).slice(0, 12))}</span>` : ""}
@@ -979,6 +1031,7 @@ function openPromoteIdeaProjectForm() {
         links.push(`<span class="pill">${esc(e.kind)} → ${esc(e.node.type)} #${e.node.id} ${esc(e.node.title || "")}</span>`);
       }
     });
+    const lin = lineageOf(c);
     const v = c.verification || {};
     const vBox = (c.verifications || []).length
       ? `<div class="list">${c.verifications.slice().reverse().map((x) => `<div class="box"><div class="box-head"><span class="pill ${x.result === "verified" ? "status-Done" : (x.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(x.result)}</span><b>${esc(x.reviewer ? x.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(x.created_at)}</span></div><div class="prose">${esc(x.evidence)}</div></div>`).join("")}</div>`
@@ -990,6 +1043,7 @@ function openPromoteIdeaProjectForm() {
       ${c.result_summary ? `<div class="section"><h3>Result summary</h3><div class="prose">${esc(c.result_summary)}</div></div>` : ""}
       <div class="section"><h3>Provenance</h3>
         <dl class="kv">
+          <dt>Card origin</dt><dd>${lineageChips(lin) || `<span class="faint">created directly</span>`}</dd>
           <dt>Project origin</dt><dd>${c.project && c.project.origin_idea ? `<span class="pill">idea #${c.project.origin_idea.id}</span> ${esc(c.project.origin_idea.title || "")}` : `<span class="faint">created directly</span>`}</dd>
           <dt>Planned by</dt><dd>${(((c.edges || {}).outgoing || []).filter((e) => e.kind === "planned_by").map((e) => `<a href="#/card/${e.node.id}" data-action="open-card" data-id="${e.node.id}">plan card #${e.node.id} ${esc(e.node.title || "")}</a>`).join(" ")) || `<span class="faint">—</span>`}</dd>
           <dt>Attempts</dt><dd>${(c.attempts || []).length ? c.attempts.map((a) => `<span class="pill">${esc(a.kind)} #${a.id} ${esc(a.status)} · ${esc(a.actor ? a.actor.handle : "?")}${a.model ? " · " + esc(a.model) : ""} · ${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} tok</span>`).join(" ") : `<span class="faint">none</span>`}</dd>
@@ -1028,8 +1082,7 @@ function openPromoteIdeaProjectForm() {
 
   function renderProvenanceTab(c) {
     const patterns = (c.project && c.project.protected_paths) || [];
-    const origin = c.project && c.project.origin_idea;
-    const creator = c.created_by_handle || (c.created_by != null ? "actor #" + c.created_by : "unknown");
+    const lin = lineageOf(c);
     const plannedBy = (((c.edges || {}).outgoing || []).filter((e) => e.kind === "planned_by" && e.node));
     const workAttempts = (c.attempts || []).filter((a) => a.kind === "work" || a.kind === "improvement").slice().sort((a, b) => a.id - b.id);
     const reviewAttempts = (c.attempts || []).filter((a) => a.kind === "review").slice().sort((a, b) => a.id - b.id);
@@ -1039,12 +1092,39 @@ function openPromoteIdeaProjectForm() {
     const totalCost = (c.attempts || []).reduce((n, a) => n + Number(a.cost_usd || 0), 0);
     const stage = (key, title, icon, body, extraClass) => `<li class="prov-stage ${extraClass || ""}" data-stage="${key}"><div class="prov-rail"><span class="prov-dot">${icon}</span></div><div class="prov-card"><div class="prov-stage-head"><b>${esc(title)}</b></div>${body}</div></li>`;
 
+    const ownIdeasHtml = lin.ownIdeas.length
+      ? `<div class="list">${lin.ownIdeas.map((idea) => {
+          const rel = idea.kinds.includes("promoted_from") ? (lin.split ? "split from idea" : "promoted from idea") : "derived from idea (planning request)";
+          return `<div class="row"><span class="pill lineage-idea" data-lineage="idea">idea #${idea.id}</span><b>${esc(idea.title)}</b><span class="faint" style="font-size:12px">${rel}</span></div>`;
+        }).join("")}</div>`
+      : `<div>Created directly (no card-level idea origin).</div>`;
+    const originBadges = [
+      lin.split ? `<span class="pill lineage-split" data-lineage="split">idea split</span>` : "",
+      lin.autoIntake ? `<span class="pill lineage-intake" data-lineage="intake">planner intake</span>` : "",
+    ].filter(Boolean).join(" ");
     const originBody = `
-      ${origin ? `<div><span class="pill">idea #${origin.id}</span> <b>${esc(origin.title || "")}</b></div><div class="faint" style="font-size:12px;margin-top:3px">promoted from project idea</div>` : `<div>Created directly (no origin idea).</div>`}
-      <div class="prov-meta">created by <b>${esc(creator)}</b> · ${fmtTime(c.created_at)}</div>`;
+      ${ownIdeasHtml}
+      ${originBadges ? `<div class="row" style="margin-top:5px">${originBadges}</div>` : ""}
+      ${lin.rationale ? `<div class="prov-meta">rationale: ${esc(lin.rationale)}</div>` : ""}
+      ${lin.projectOrigin ? `<div class="prov-meta">Project origin: <span class="pill lineage-project-origin" data-lineage="project-origin">idea #${lin.projectOrigin.id}</span> ${esc(lin.projectOrigin.title)}</div>` : ""}
+      <div class="prov-meta">created by <b>${esc(lin.createdBy)}</b> · ${fmtTime(c.created_at)}</div>`;
 
-    const planningBody = plannedBy.length
-      ? `<div class="list">${plannedBy.map((e) => `<div class="row"><span class="pill kind-plan">plan</span><a href="#/card/${e.node.id}" data-action="open-card" data-id="${e.node.id}">#${e.node.id} ${esc(e.node.title || "")}</a></div>`).join("")}</div><div class="faint" style="font-size:12px;margin-top:4px">Planned by a planner agent; plan review is tracked on the plan card.</div>`
+    const planBits = [];
+    if (plannedBy.length) {
+      planBits.push(`<div class="list">${plannedBy.map((e) => `<div class="row"><span class="pill kind-plan">plan</span><a href="#/card/${e.node.id}" data-action="open-card" data-id="${e.node.id}" data-lineage="plan">#${e.node.id} ${esc(e.node.title || "")}</a></div>`).join("")}</div><div class="faint" style="font-size:12px;margin-top:4px">Planned by a planner agent; plan review is tracked on the plan card.</div>`);
+    }
+    if (lin.planFor.length) {
+      planBits.push(`<div class="prov-meta">Plan card for project ${lin.planFor.map((p) => `#${p.id} ${esc(p.title)}`).join(", ")}</div>`);
+    }
+    if (lin.planReq) {
+      const reqLabel = lin.planReq.type === "idea_plan_requested" ? "Idea planning request" : "Plan requested";
+      planBits.push(`<div class="prov-meta" data-lineage="plan-request">${reqLabel}${lin.planReq.actor ? ` by <b>${esc(lin.planReq.actor.handle)}</b>` : ""} · ${fmtTime(lin.planReq.created_at)}</div>`);
+    }
+    if (lin.autoIntake) {
+      planBits.push(`<div class="prov-meta" data-lineage="intake-detail">Planner auto-intake: planner picked this up from the Ideas inbox${lin.plannerReq && lin.plannerReq.actor ? ` (${esc(lin.plannerReq.actor.handle)})` : ""}.</div>`);
+    }
+    const planningBody = planBits.length
+      ? planBits.join("")
       : `<span class="faint">No plan-card provenance (created manually or via idea promotion).</span>`;
 
     const workBody = workAttempts.length
