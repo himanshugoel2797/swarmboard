@@ -516,7 +516,9 @@ class AgentRuntime:
                 "labels and dependencies (depends_on / board_link_cards). Rules: max 2 task levels (epic container -> leaf tasks); do not modify "
                 "existing tasks or write code; avoid duplicates (existing tasks with the same title are returned instead of recreated); every leaf task that belongs to an epic must be created with "
                 "parent_card_id=<epic id> in board_create_task (board_link_cards only supports needs/blocks/related/duplicate_of/derived_from — never use it for parent links); "
-                "never leave an epic empty; keep tasks small enough for one agent attempt; typical plans are 4-12 leaf tasks; create tasks Pending (the harness turns them into Backlog automatically when the project policy plan_requires_approval is true); be efficient (inspect existing cards once, avoid re-reading long transcripts), and as soon as the plan is complete call finish_task "
+                "never leave an epic empty; keep tasks small enough for one agent attempt; typical plans are 4-12 leaf tasks; create tasks Pending (the harness turns them into Backlog automatically when the project policy plan_requires_approval is true); "
+                "Parallelism: multiple builder identities work concurrently, so plan parallel work by default. Create independent leaf tasks at the SAME priority with disjoint file/module ownership (state the owned files/dirs in each task description/acceptance criteria) and NO depends_on/needs edges between them. Add a depends_on/needs edge ONLY when one task genuinely consumes another task's output (a real sequential prerequisite, e.g. wiring/integration after modules exist, or QA after integration). Avoid unnecessary linear chains; prefer parallel waves of 2-4 independent tasks where the work allows. "
+                "be efficient (inspect existing cards once, avoid re-reading long transcripts), and as soon as the plan is complete call finish_task "
                 "with a concise summary of what you created (ids/titles) and the rationale for the plan - do not keep polishing indefinitely. "
                 "Ideas: when the card is linked to a source idea or the project has Open ideas (board_list_ideas / board_get_idea), turn actionable ideas into tasks with board_split_idea (one idea -> multiple leaf tasks, preferred) or board_promote_idea (idea -> one task), which record provenance edges back to the idea; add board_comment_idea with your rationale when useful. "
                 "If a new project is needed you may use board_create_project (safe defaults: semi_auto policy, merge approval required, no external repo_url, repo_path only under allowed roots) or board_promote_idea(target='project') for a new-project idea. "
@@ -544,7 +546,7 @@ class AgentRuntime:
                     " This is a PLAN card: check that the project board has an actionable plan consistent with the project description: "
                     "tasks exist with acceptance criteria and verification instructions, epics (if any) have children (no empty containers, no orphan "
                     "tasks at a third level), no duplicates, and the planner did not modify code/protected paths. Use board_list_cards for an overview "
-                    "and board_get_card on at most 3-4 cards. Verified if the plan is usable (minor wording nits are not blockers); needs_improvement "
+                    "and board_get_card on at most 3-4 cards. Also check parallelism: independent tasks should have disjoint file ownership and should not be chained by unnecessary needs/depends_on edges — flag a plan that needlessly serializes work that could run concurrently across multiple builders. Verified if the plan is usable (minor wording nits are not blockers); needs_improvement "
                     "only for concrete structural/content gaps with specific findings."
                 )
             return base_review

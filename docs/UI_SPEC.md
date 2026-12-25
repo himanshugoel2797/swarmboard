@@ -50,3 +50,6 @@ No fake data: stats/proxy/status/transcript viewer read live server state; trans
 
 
 Token accounting: UI shows **billed tokens** = prompt tokens (full context re-sent every step, parallel prefill) + completion tokens (generated), summed over all model calls, with the prompt/generated split on the Status page, card drawer Attempts/Cost, attempt metadata, and transcript viewer. Project token budget forms label the budget as billed tokens; per-attempt generation is separately capped by `max_completion_tokens`.
+
+
+Project result preview: projects whose `repo_path` contains an `index.html` expose `preview_available` + `preview_url` (`/preview/<project_id>/`, read-only static serving of the repo working tree with `.git`/traversal blocked). The board toolbar shows an **Open app ↗** button linking to it in a new tab, and Admin → Projects shows an **Open app** link per previewable project.

@@ -90,6 +90,12 @@ Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`
 - Failure messages distinguish the two: `attempt billed token budget exceeded (...)` vs `attempt completion token budget exceeded (...)`. Project-level `token_budget` also counts billed tokens (prompt + completion, summed over attempts in the project).
 - UI labels these as "billed tokens" with the prompt/generated split (Status page, Admin budget pill, card drawer Attempts/Cost, attempt metadata, transcript viewer, project forms) so cumulative billed counts are not mistaken for generation length.
 
+## Project app preview & parallel planning
+
+- **Project app preview**: `GET /preview/<project_id>/<path>` serves the project's `repo_path` working tree read-only (no auth, same visibility as the static UI; `index.html` at root, static assets, SPA fallback for extensionless paths; `.git` and path traversal/outside files blocked). Project API objects include `preview_available` and `preview_url`; the UI shows an **Open app ↗** link in the board toolbar and Admin → Projects so the built result is one click away instead of requiring shell/git access on the server.
+- **Parallel planning**: planner prompt instructs independent tasks at the same priority with disjoint file/module ownership and no `depends_on`/`needs` edges unless one task genuinely consumes another's output; plan reviewer flags needless serialization/overlapping ownership. Multiple builder identities claim independent Pending cards concurrently (verified by live concurrent attempts), while per-project repo lock serializes integrations.
+- **Parallel tool calls & SQLite**: `board_*` tools are serialized by a registry lock and the shared SQLite connection is opened with `check_same_thread=False` so parallel tool calls (ThreadPoolExecutor) can execute board tools safely.
+
 ## Agent loop: parallel tool calls & continuation
 
 - **Parallel tool calls**: when an assistant turn contains multiple tool calls, the runtime executes independent tools concurrently (`ThreadPoolExecutor`, default up to 8 workers; config `agents.parallel_tools`, `agents.parallel_tool_workers`), while serializing shared-state tools (`board_*` DB access and `browser*` session) with a lock. Transcript entries keep the original call order (all `tool_call` entries, then `tool_result` entries in the same order); `finish_task`/`submit_review` are handled on the main thread and never run in parallel with side-effecting tools.
