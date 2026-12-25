@@ -22,6 +22,8 @@
     searchQuery: "",
     proxyStatus: null,
     events: [],
+    integrations: [],
+    integrationFilter: "pending",
   };
 
   const STATUSES = ["Backlog", "Pending", "In Progress", "Pending Review", "Needs Improvement", "Done", "Promoted", "Blocked", "Cancelled"];
@@ -222,11 +224,12 @@
       return;
     }
     if (state.cardId) closeCard(true);
-    if (!["board", "ideas", "graph", "search", "status", "admin"].includes(view)) view = "board";
+    if (!["board", "ideas", "integrate", "graph", "search", "status", "admin"].includes(view)) view = "board";
     state.view = view;
     $all("#main-nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
     if (view === "board") await renderBoard();
     else if (view === "ideas") await renderIdeas();
+    else if (view === "integrate") await renderIntegrate();
     else if (view === "graph") await renderGraph();
     else if (view === "search") await renderSearch();
     else if (view === "status") await renderStatus();
@@ -654,6 +657,115 @@ function openPromoteIdeaProjectForm() {
     </div>`;
   }
 
+  // ------------------------------------------------------------------ integrations / provenance helpers
+  function isProtectedPath(file, patterns) {
+    const f = String(file || "").replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\//, "");
+    const pats = [".github/workflows/", ".forgejo/workflows/"].concat(patterns || []);
+    for (const raw of pats) {
+      const p = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\//, "");
+      if (!p) continue;
+      if (p.endsWith("/")) { if (f.startsWith(p)) return true; }
+      else if (f === p || f.startsWith(p + "/")) return true;
+    }
+    return false;
+  }
+  function protectedFileChips(files, patterns) {
+    if (!files || !files.length) return `<span class="faint">—</span>`;
+    return `<span class="file-chips">${files.map((f) => {
+      const prot = isProtectedPath(f, patterns);
+      return `<span class="file-chip ${prot ? "protected" : ""}" title="${prot ? "protected path" : "changed file"}">${prot ? "🔒 " : ""}${esc(f)}</span>`;
+    }).join("")}</span>`;
+  }
+  function integrationStatusClass(status) {
+    return ({ integrated: "status-Done", pending: "status-Pending", conflict: "status-Blocked", protected_path_violation: "status-Blocked", failed: "status-Blocked", rejected: "status-Cancelled" })[status] || "";
+  }
+  function integrationStatusLabel(status) {
+    return ({ pending: "pending approval", integrated: "integrated", conflict: "conflict", protected_path_violation: "protected-path violation", failed: "failed", rejected: "rejected" })[status] || status;
+  }
+  function isProblemIntegration(status) { return ["conflict", "protected_path_violation", "failed"].includes(status); }
+  function canManage() { return isHuman() || !!(state.whoami && state.whoami.role === "planner"); }
+
+  async function renderIntegrate() {
+    const main = $("#main");
+    let integrations = [], cards = [], projectDetail = null;
+    try {
+      const params = new URLSearchParams({ limit: "500" });
+      if (state.projectId) params.set("project_id", String(state.projectId));
+      [integrations, cards, projectDetail] = await Promise.all([
+        api("GET", `/api/integrations?${params.toString()}`).then((d) => d.integrations || []),
+        state.projectId ? api("GET", `/api/cards?project_id=${state.projectId}&limit=1000`).then((d) => d.cards || []).catch(() => []) : Promise.resolve([]),
+        state.projectId ? api("GET", `/api/projects/${state.projectId}`).catch(() => null) : Promise.resolve(null),
+      ]);
+    } catch (e) {
+      main.innerHTML = `<div class="empty">Failed to load integrations: ${esc(e.message)}</div>`;
+      return;
+    }
+    state.integrations = integrations;
+    const cardById = {};
+    cards.forEach((c) => { cardById[c.id] = c; });
+    const patterns = (projectDetail && projectDetail.protected_paths) || [];
+    const counts = { pending: 0, problems: 0, integrated: 0, rejected: 0 };
+    integrations.forEach((ig) => {
+      if (ig.status === "pending") counts.pending++;
+      else if (isProblemIntegration(ig.status)) counts.problems++;
+      else if (ig.status === "integrated") counts.integrated++;
+      else if (ig.status === "rejected") counts.rejected++;
+    });
+    const filter = state.integrationFilter || "all";
+    const filtered = integrations.filter((ig) => {
+      if (filter === "all") return true;
+      if (filter === "pending") return ig.status === "pending";
+      if (filter === "problems") return isProblemIntegration(ig.status);
+      if (filter === "integrated") return ig.status === "integrated";
+      if (filter === "rejected") return ig.status === "rejected";
+      return true;
+    });
+    const manager = canManage();
+    const rows = filtered.map((ig) => {
+      const card = cardById[ig.card_id] || {};
+      const title = card.title || `Card #${ig.card_id}`;
+      const files = ig.files_changed || [];
+      const protHits = files.filter((f) => isProtectedPath(f, patterns));
+      const problem = isProblemIntegration(ig.status);
+      const canIntegrate = manager && (ig.status === "pending" || problem);
+      const canReject = manager && ig.status === "pending";
+      return `<article class="integration-card ${problem ? "problem" : ""}" data-integration-id="${ig.id}" data-status="${esc(ig.status)}">
+        <div class="box-head">
+          <span class="pill ${integrationStatusClass(ig.status)}">${esc(integrationStatusLabel(ig.status))}</span>
+          <a href="#/card/${ig.card_id}" data-action="open-card" data-id="${ig.card_id}"><b>#${ig.card_id} ${esc(title)}</b></a>
+          <span class="pill">${esc(ig.policy || "human_approval")}</span>
+          <span class="grow"></span>
+          <span class="faint" style="font-size:11.5px">${timeAgo(ig.created_at)}${ig.integrated_at ? " · integrated " + timeAgo(ig.integrated_at) : ""}</span>
+        </div>
+        <div class="row integration-meta">
+          ${ig.branch ? `<span class="mono">${esc(ig.branch)}${ig.target_branch ? " → " + esc(ig.target_branch) : ""}</span>` : `<span class="faint mono">branch not created yet</span>`}
+          ${ig.commit_sha ? `<span class="mono faint">commit ${esc(String(ig.commit_sha).slice(0, 12))}</span>` : ""}
+          ${ig.diff_sha256 ? `<span class="mono faint">diff ${esc(String(ig.diff_sha256).slice(0, 12))}</span>` : ""}
+        </div>
+        ${ig.error ? `<div class="integration-error">${esc(ig.error)}</div>` : ""}
+        <div class="row"><span class="faint" style="font-size:12px">Changed files (${files.length})</span> ${protectedFileChips(files, patterns)}</div>
+        ${protHits.length ? `<div class="protected-callout">🔒 Protected paths modified: ${protHits.map((f) => `<span class="file-chip protected">${esc(f)}</span>`).join(" ")} — requires human/maintainer review.</div>` : ""}
+        ${(canIntegrate || canReject) ? `<div class="row integration-actions">
+          ${canIntegrate ? `<button class="btn btn-sm btn-ok" data-action="integrate-card" data-id="${ig.card_id}">${ig.status === "pending" ? "Integrate" : "Retry integration"}</button>` : ""}
+          ${canReject ? `<button class="btn btn-sm btn-ghost" data-action="reject-integration" data-id="${ig.card_id}">Reject integration</button>` : ""}
+        </div>` : ""}
+      </article>`;
+    }).join("");
+    const filterBtn = (key, label, n) => `<button class="btn btn-sm ${filter === key ? "" : "btn-ghost"}" data-action="integration-filter" data-filter="${key}">${label}${n != null ? ` (${n})` : ""}</button>`;
+    main.innerHTML = `
+      <div class="page-head"><h2>Ready to integrate</h2><span class="spacer"></span><button class="btn btn-sm btn-ghost" data-action="refresh-integrate">Refresh</button></div>
+      <div class="stat-grid">
+        <div class="stat"><div class="label">Pending approval</div><div class="value">${counts.pending}</div><div class="sub">verified work awaiting merge</div></div>
+        <div class="stat"><div class="label">Problems</div><div class="value">${counts.problems}</div><div class="sub">conflict · protected path · failed</div></div>
+        <div class="stat"><div class="label">Integrated</div><div class="value">${counts.integrated}</div><div class="sub">merged to target branch</div></div>
+        <div class="stat"><div class="label">Rejected</div><div class="value">${counts.rejected}</div><div class="sub">declined by human/planner</div></div>
+      </div>
+      <div class="row" style="margin-bottom:10px">${filterBtn("all", "All", integrations.length)}${filterBtn("pending", "Pending", counts.pending)}${filterBtn("problems", "Problems", counts.problems)}${filterBtn("integrated", "Integrated", counts.integrated)}${filterBtn("rejected", "Rejected", counts.rejected)}</div>
+      ${state.projectId && projectDetail ? `<div class="help" style="margin-bottom:8px">Project <b>${esc(projectDetail.name)}</b>${patterns.length ? ` · protected paths: ${patterns.map((p) => `<span class="file-chip protected">${esc(p)}</span>`).join(" ")}` : " · no custom protected paths"}</div>` : ""}
+      ${filtered.length ? `<div class="integration-list">${rows}</div>` : `<div class="empty">No integrations${filter !== "all" ? " in this filter" : ""} yet. Verified cards with workspace snapshots appear here for integration.</div>`}`;
+    bindActions(main);
+  }
+
   // ------------------------------------------------------------------ admin view
   async function renderAdmin() {
     const main = $("#main");
@@ -720,6 +832,7 @@ function openPromoteIdeaProjectForm() {
 
     const tabs = [
       ["overview", "Overview", ""],
+      ["provenance", "Provenance", ""],
       ["discussion", "Discussion", c.comments ? c.comments.length : 0],
       ["attempts", "Attempts", c.attempts ? c.attempts.length : 0],
       ["artifacts", "Artifacts", c.artifacts ? c.artifacts.length : 0],
@@ -790,6 +903,7 @@ function openPromoteIdeaProjectForm() {
   }
 
   function renderDrawerTab(c) {
+    if (state.drawerTab === "provenance") return renderProvenanceTab(c);
     if (state.drawerTab === "discussion") return renderDiscussion(c);
     if (state.drawerTab === "attempts") return renderAttempts(c);
     if (state.drawerTab === "artifacts") return renderArtifacts(c);
@@ -823,14 +937,15 @@ function openPromoteIdeaProjectForm() {
       ${c.result_summary ? `<div class="section"><h3>Result summary</h3><div class="prose">${esc(c.result_summary)}</div></div>` : ""}
       <div class="section"><h3>Provenance</h3>
         <dl class="kv">
-          <dt>Project origin</dt><dd>${c.project && c.project.origin_idea ? `<a href="#" data-action="noop">idea #${c.project.origin_idea.id} ${esc(c.project.origin_idea.title || "")}</a>` : `<span class="faint">created directly</span>`}</dd>
+          <dt>Project origin</dt><dd>${c.project && c.project.origin_idea ? `<span class="pill">idea #${c.project.origin_idea.id}</span> ${esc(c.project.origin_idea.title || "")}` : `<span class="faint">created directly</span>`}</dd>
           <dt>Planned by</dt><dd>${(((c.edges || {}).outgoing || []).filter((e) => e.kind === "planned_by").map((e) => `<a href="#/card/${e.node.id}" data-action="open-card" data-id="${e.node.id}">plan card #${e.node.id} ${esc(e.node.title || "")}</a>`).join(" ")) || `<span class="faint">—</span>`}</dd>
           <dt>Attempts</dt><dd>${(c.attempts || []).length ? c.attempts.map((a) => `<span class="pill">${esc(a.kind)} #${a.id} ${esc(a.status)} · ${esc(a.actor ? a.actor.handle : "?")}${a.model ? " · " + esc(a.model) : ""} · ${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} tok</span>`).join(" ") : `<span class="faint">none</span>`}</dd>
           <dt>Changes</dt><dd>${(c.artifacts || []).filter((a) => a.kind === "diff" || a.kind === "workspace").map((a) => `<a href="/api/artifacts/${a.id}/download" target="_blank" rel="noopener">${esc(a.filename)}</a> <span class="faint">${fmtBytes(a.size_bytes)}</span>`).join(" · ") || `<span class="faint">no workspace artifacts yet</span>`}</dd>
           <dt>Verification</dt><dd>${(c.verifications || []).length ? c.verifications.slice().reverse().map((v) => `<span class="pill ${v.result === "verified" ? "status-Done" : (v.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(v.result)} · ${esc(v.reviewer ? v.reviewer.handle : "?")}</span>`).join(" ") : `<span class="faint">not verified yet</span>`}</dd>
           <dt>Cost</dt><dd>${fmtNum((c.attempts || []).reduce((n, a) => n + (a.prompt_tokens || 0) + (a.completion_tokens || 0), 0))} tokens · $${((c.attempts || []).reduce((n, a) => n + Number(a.cost_usd || 0), 0)).toFixed(4)}</dd>
-          <dt>Integration</dt><dd>${c.integration ? `<span class="pill ${c.integration.status === "integrated" ? "status-Done" : (c.integration.status === "pending" ? "status-Pending" : "status-Blocked")}">${esc(c.integration.status)}</span> <span class="faint mono" style="font-size:11.5px">${c.integration.branch ? esc(c.integration.branch) + " → " + esc(c.integration.target_branch || "target") : ""}${c.integration.commit_sha ? " · " + esc(String(c.integration.commit_sha).slice(0, 12)) : ""}${c.integration.error ? " · " + esc(c.integration.error) : ""}</span>` : `<span class="faint">—</span>`}</dd>
+          <dt>Integration</dt><dd>${c.integration ? `<span class="pill ${integrationStatusClass(c.integration.status)}">${esc(integrationStatusLabel(c.integration.status))}</span> <span class="faint mono" style="font-size:11.5px">${c.integration.branch ? esc(c.integration.branch) + " → " + esc(c.integration.target_branch || "target") : ""}${c.integration.commit_sha ? " · " + esc(String(c.integration.commit_sha).slice(0, 12)) : ""}${c.integration.error ? " · " + esc(c.integration.error) : ""}</span>${(c.integration.files_changed || []).length ? `<div style="margin-top:4px">${protectedFileChips(c.integration.files_changed, (c.project && c.project.protected_paths) || [])}</div>` : ""}` : `<span class="faint">—</span>`}</dd>
         </dl>
+        <div class="row" style="margin-top:8px"><button class="btn btn-xs btn-ghost" data-action="drawer-tab" data-tab="provenance">Open provenance timeline →</button></div>
       </div>
       <div class="section"><h3>Details</h3>
         <dl class="kv">
@@ -856,6 +971,80 @@ function openPromoteIdeaProjectForm() {
       </div>
       ${(c.children || []).length ? `<div class="section"><h3>Children (${c.children.length})</h3>${children}</div>` : ""}
       <div class="section"><h3>Verification history</h3>${vBox}</div>`;
+  }
+
+  function renderProvenanceTab(c) {
+    const patterns = (c.project && c.project.protected_paths) || [];
+    const origin = c.project && c.project.origin_idea;
+    const creator = c.created_by_handle || (c.created_by != null ? "actor #" + c.created_by : "unknown");
+    const plannedBy = (((c.edges || {}).outgoing || []).filter((e) => e.kind === "planned_by" && e.node));
+    const workAttempts = (c.attempts || []).filter((a) => a.kind === "work" || a.kind === "improvement").slice().sort((a, b) => a.id - b.id);
+    const reviewAttempts = (c.attempts || []).filter((a) => a.kind === "review").slice().sort((a, b) => a.id - b.id);
+    const verifications = (c.verifications || []).slice().sort((a, b) => a.id - b.id);
+    const integrations = ((c.integrations && c.integrations.length) ? c.integrations : (c.integration ? [c.integration] : [])).slice().sort((a, b) => a.id - b.id);
+    const totalTokens = (c.attempts || []).reduce((n, a) => n + (a.prompt_tokens || 0) + (a.completion_tokens || 0), 0);
+    const totalCost = (c.attempts || []).reduce((n, a) => n + Number(a.cost_usd || 0), 0);
+    const stage = (key, title, icon, body, extraClass) => `<li class="prov-stage ${extraClass || ""}" data-stage="${key}"><div class="prov-rail"><span class="prov-dot">${icon}</span></div><div class="prov-card"><div class="prov-stage-head"><b>${esc(title)}</b></div>${body}</div></li>`;
+
+    const originBody = `
+      ${origin ? `<div><span class="pill">idea #${origin.id}</span> <b>${esc(origin.title || "")}</b></div><div class="faint" style="font-size:12px;margin-top:3px">promoted from project idea</div>` : `<div>Created directly (no origin idea).</div>`}
+      <div class="prov-meta">created by <b>${esc(creator)}</b> · ${fmtTime(c.created_at)}</div>`;
+
+    const planningBody = plannedBy.length
+      ? `<div class="list">${plannedBy.map((e) => `<div class="row"><span class="pill kind-plan">plan</span><a href="#/card/${e.node.id}" data-action="open-card" data-id="${e.node.id}">#${e.node.id} ${esc(e.node.title || "")}</a></div>`).join("")}</div><div class="faint" style="font-size:12px;margin-top:4px">Planned by a planner agent; plan review is tracked on the plan card.</div>`
+      : `<span class="faint">No plan-card provenance (created manually or via idea promotion).</span>`;
+
+    const workBody = workAttempts.length
+      ? `<div class="list">${workAttempts.map((a) => {
+          const tr = (a.transcript_artifacts || [])[0];
+          const changes = (a.artifacts || []).filter((x) => x.kind === "diff" || x.kind === "workspace");
+          return `<div class="box prov-attempt">
+            <div class="box-head"><span class="pill">${esc(a.kind)}</span><b>Attempt #${a.id}</b><span class="pill ${a.status === "succeeded" ? "status-Done" : (a.status === "failed" ? "status-Blocked" : "")}">${esc(a.status)}</span><span class="muted" style="font-size:12px">${esc(a.actor ? a.actor.handle : "actor #" + a.actor_id)}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtTime(a.started_at)}${a.ended_at ? " → " + fmtTime(a.ended_at) : ""}</span></div>
+            <div class="prov-meta">${a.model ? `model <b>${esc(a.model)}</b> · ` : ""}${a.session_id ? `session <span class="mono">${esc(a.session_id)}</span> · ` : ""}${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} tokens · $${Number(a.cost_usd || 0).toFixed(4)}${a.steps ? ` · ${a.steps} steps` : ""}${a.parent_attempt_id ? ` · resumed from #${a.parent_attempt_id}` : ""}</div>
+            ${a.summary ? `<div class="prose" style="margin-top:4px">${esc(a.summary)}</div>` : ""}
+            ${a.error ? `<div style="color:var(--danger);font-size:12px;margin-top:4px">error: ${esc(a.error)}</div>` : ""}
+            <div class="row" style="margin-top:6px">
+              ${tr ? `<button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button>` : `<span class="faint" style="font-size:12px">no transcript uploaded</span>`}
+              ${changes.map((art) => `<a class="btn btn-xs btn-ghost" href="/api/artifacts/${art.id}/download" target="_blank" rel="noopener">${esc(art.filename)} · ${fmtBytes(art.size_bytes)}</a>`).join("")}
+            </div>
+          </div>`;
+        }).join("")}</div>`
+      : `<span class="faint">No work attempts yet.</span>`;
+
+    const reviewBody = (verifications.length || reviewAttempts.length)
+      ? `<div class="list">
+          ${verifications.map((v) => `<div class="box prov-verify"><div class="box-head"><span class="pill ${v.result === "verified" ? "status-Done" : (v.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(v.result)}</span><b>${esc(v.reviewer ? v.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtTime(v.created_at)}</span></div><div class="prose">${esc(v.evidence || "")}</div></div>`).join("")}
+          ${reviewAttempts.map((a) => `<div class="box"><div class="box-head"><span class="pill">review</span><b>Attempt #${a.id}</b><span class="pill ${a.status === "verified" ? "status-Done" : (a.status === "needs_improvement" ? "status-NeedsImprovement" : "")}">${esc(a.status)}</span><span class="muted" style="font-size:12px">${esc(a.actor ? a.actor.handle : "actor #" + a.actor_id)}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} tok${a.steps ? " · " + a.steps + " steps" : ""}</span></div>${a.summary ? `<div class="prose">${esc(a.summary)}</div>` : ""}${(a.transcript_artifacts || [])[0] ? `<div class="row" style="margin-top:5px"><button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button></div>` : ""}</div>`).join("")}
+        </div>`
+      : `<span class="faint">Not reviewed yet.</span>`;
+
+    const integrationBody = integrations.length
+      ? `<div class="list">${integrations.slice().reverse().map((ig) => {
+          const files = ig.files_changed || [];
+          const protHits = files.filter((f) => isProtectedPath(f, patterns));
+          return `<div class="box prov-integration ${isProblemIntegration(ig.status) ? "problem" : ""}">
+            <div class="box-head"><span class="pill ${integrationStatusClass(ig.status)}">${esc(integrationStatusLabel(ig.status))}</span><span class="pill">${esc(ig.policy || "human_approval")}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(ig.created_at)}${ig.integrated_at ? " · integrated " + timeAgo(ig.integrated_at) : ""}</span></div>
+            <div class="prov-meta">${ig.branch ? `<span class="mono">${esc(ig.branch)}${ig.target_branch ? " → " + esc(ig.target_branch) : ""}</span>` : "branch not created yet"}${ig.commit_sha ? ` · commit <span class="mono">${esc(String(ig.commit_sha).slice(0, 12))}</span>` : ""}${ig.diff_sha256 ? ` · diff <span class="mono">${esc(String(ig.diff_sha256).slice(0, 12))}</span>` : ""}</div>
+            ${ig.error ? `<div class="integration-error">${esc(ig.error)}</div>` : ""}
+            <div class="row" style="margin-top:4px"><span class="faint" style="font-size:12px">Files (${files.length})</span> ${protectedFileChips(files, patterns)}</div>
+            ${protHits.length ? `<div class="protected-callout">🔒 Protected paths modified: ${protHits.map((f) => `<span class="file-chip protected">${esc(f)}</span>`).join(" ")}</div>` : ""}
+          </div>`;
+        }).join("")}</div>`
+      : `<span class="faint">No integration record yet (created when a fresh review verifies the card).</span>`;
+
+    const costBody = `
+      <div class="prov-meta"><b>${fmtNum(totalTokens)}</b> tokens · <b>$${totalCost.toFixed(4)}</b> estimated cost across ${(c.attempts || []).length} attempt(s)</div>
+      ${(c.attempts || []).length ? `<div class="list" style="margin-top:6px">${(c.attempts || []).slice().sort((a, b) => a.id - b.id).map((a) => `<div class="row prov-meta"><span class="pill">${esc(a.kind)} #${a.id}</span><span>${esc(a.actor ? a.actor.handle : "actor")}</span><span>${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} tok</span><span>$${Number(a.cost_usd || 0).toFixed(4)}</span>${a.model ? `<span class="faint">${esc(a.model)}</span>` : ""}</div>`).join("")}</div>` : ""}`;
+
+    return `<div class="prov-summary"><span class="faint">Origin → Plan → Work → Review → Integration → Cost</span></div>
+      <ol class="prov-timeline">
+        ${stage("origin", "Origin", "◉", originBody)}
+        ${stage("planning", "Planning", "◇", planningBody)}
+        ${stage("work", "Work", "⚙", workBody)}
+        ${stage("review", "Review", "✓", reviewBody)}
+        ${stage("integration", "Integration", "⇄", integrationBody, integrations.some((ig) => isProblemIntegration(ig.status)) ? "problem" : "")}
+        ${stage("cost", "Cost", "$", costBody)}
+      </ol>`;
   }
 
   function renderDiscussion(c) {
@@ -1072,6 +1261,8 @@ function openPromoteIdeaProjectForm() {
         case "close-modal": closeModal(); return;
         case "refresh-board": await renderBoard(); return;
         case "refresh-status": await renderStatus(); return;
+        case "refresh-integrate": await renderIntegrate(); return;
+        case "integration-filter": state.integrationFilter = el.dataset.filter || "all"; await renderIntegrate(); return;
         case "new-project": return openProjectForm();
         case "new-board": return openBoardForm();
         case "new-card": return openCardForm();
@@ -1109,14 +1300,18 @@ function openPromoteIdeaProjectForm() {
           const ig = r.integration || {};
           toast(`Integration: ${ig.status}${ig.branch ? " · " + ig.branch : ""}${ig.error ? " · " + ig.error : ""}`, ig.status === "integrated" ? "ok" : "err");
           if (state.cardId === cid) await reloadCard();
-          if (state.view === "status") await renderStatus(); else if (state.view === "board") await renderBoard();
+          if (state.view === "integrate") await renderIntegrate();
+          else if (state.view === "status") await renderStatus(); else if (state.view === "board") await renderBoard();
           return;
         }
         case "reject-integration": {
-          const cid = Number(state.cardId);
+          const cid = Number(el.dataset.id || state.cardId);
           return openSimpleReason("Reject integration", "Reason", async (reason) => {
             await api("POST", `/api/cards/${cid}/reject-integration`, { reason });
-            closeModal(); toast("Integration rejected", "ok"); await reloadCard(); if (state.view === "status") await renderStatus();
+            closeModal(); toast("Integration rejected", "ok");
+            if (state.cardId === cid) await reloadCard();
+            if (state.view === "integrate") await renderIntegrate();
+            else if (state.view === "status") await renderStatus();
           });
         }
         case "unblock-attention": {

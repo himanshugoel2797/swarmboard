@@ -313,3 +313,67 @@ pre.code { background: var(--bg); border: 1px solid var(--border); border-radius
 .empty { text-align: center; color: var(--text-faint); padding: 28px 10px; }
 .help { font-size: 12.5px; color: var(--text-dim); }
 .pill.kind-plan { color: var(--info); border-color: rgba(75, 184, 232, .5); }
+
+/* Integrate view */
+.integration-list { display: flex; flex-direction: column; gap: 10px; }
+.integration-card {
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 12px; display: flex; flex-direction: column; gap: 7px; min-width: 0;
+}
+.integration-card.problem { border-left: 3px solid var(--danger); }
+.integration-card .box-head { margin-bottom: 0; }
+.integration-meta { font-size: 12px; color: var(--text-dim); gap: 10px; }
+.integration-error {
+  background: rgba(240, 100, 95, .1); border: 1px solid rgba(240, 100, 95, .45); color: var(--text);
+  border-radius: var(--radius-sm); padding: 7px 9px; font-size: 12.5px; word-break: break-word;
+}
+.integration-actions { margin-top: 2px; }
+
+/* Protected-path / changed-file chips */
+.file-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
+.file-chip {
+  display: inline-block; font-family: var(--mono); font-size: 11px; padding: 2px 6px;
+  border-radius: 999px; border: 1px solid var(--border); background: var(--bg-3);
+  color: var(--text-dim); max-width: 100%; overflow-wrap: anywhere; word-break: break-word;
+}
+.file-chip.protected {
+  color: #ffd7a3; border-color: rgba(240, 176, 63, .65); background: rgba(240, 176, 63, .14);
+  font-weight: 600;
+}
+@media (prefers-color-scheme: light) {
+  .file-chip.protected { color: #7a4b00; }
+}
+.protected-callout {
+  border: 1px dashed rgba(240, 176, 63, .7); background: rgba(240, 176, 63, .1);
+  border-radius: var(--radius-sm); padding: 7px 9px; font-size: 12.5px; word-break: break-word;
+  display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+}
+
+/* Provenance timeline (card drawer) */
+.prov-summary { font-size: 12px; margin-bottom: 8px; }
+.prov-timeline { list-style: none; margin: 0; padding: 0; }
+.prov-stage { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 8px; position: relative; padding-bottom: 12px; }
+.prov-stage:not(:last-child) .prov-rail::after {
+  content: ""; position: absolute; left: 13px; top: 26px; bottom: 0; width: 2px; background: var(--border);
+}
+.prov-rail { display: flex; justify-content: center; }
+.prov-dot {
+  width: 26px; height: 26px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  background: var(--bg-3); border: 1px solid var(--border); font-size: 12px; color: var(--accent); flex: 0 0 auto;
+}
+.prov-stage.problem .prov-dot { color: var(--danger); border-color: rgba(240, 100, 95, .6); }
+.prov-card {
+  background: var(--bg-3); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 9px 10px; min-width: 0;
+}
+.prov-stage.problem .prov-card { border-color: rgba(240, 100, 95, .45); }
+.prov-stage-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 13px; }
+.prov-meta { font-size: 12px; color: var(--text-dim); margin-top: 4px; overflow-wrap: anywhere; }
+.prov-card .box { background: var(--bg-2); }
+.prov-card .box + .box { margin-top: 6px; }
+@media (max-width: 520px) {
+  .prov-stage { grid-template-columns: 22px minmax(0, 1fr); gap: 6px; }
+  .prov-dot { width: 20px; height: 20px; font-size: 10px; }
+  .prov-stage:not(:last-child) .prov-rail::after { left: 10px; top: 20px; }
+  .prov-card { padding: 8px; }
+}
