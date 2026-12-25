@@ -24,6 +24,18 @@ DEFAULTS: dict[str, Any] = {
         "db_path": "data/swarmboard.db",
         "storage_dir": "data/storage",
         "workspace_root": "data/workspaces",
+        "retention": {
+            "enabled": True,
+            "workspace_keep_days": 7,
+            "orphan_grace_seconds": 3600,
+            "cleanup_interval_seconds": 3600,
+        },
+    },
+    "notifications": {
+        "enabled": False,
+        "ntfy_url": "",
+        "timeout_seconds": 5,
+        "interval_seconds": 60,
     },
     "proxy": {
         "enabled": True,

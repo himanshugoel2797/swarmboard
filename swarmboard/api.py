@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,8 @@ from . import __version__, config as config_mod, db, service
 from .service import ApiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+IDEMPOTENCY_TTL_SECONDS = 24 * 3600
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -104,20 +107,30 @@ class Handler(BaseHTTPRequestHandler):
         return self._db_conn
 
     def _auth(self) -> sqlite3.Row:
+        cached = getattr(self, "_actor_cache", None)
+        if cached is not None:
+            return cached
         mode = getattr(self.server, "auth_mode", "token")
         if mode == "none":
             handle = (self.headers.get("X-Swarmboard-Actor") or getattr(self.server, "default_actor", "operator") or "operator").strip().lower()
             row = service._get_actor_by_handle(self._conn(), handle)
             if row is None:
                 raise ApiError(401, "unknown_actor", f"actor '{handle}' does not exist")
+            self._actor_cache = row
             return row
         header = self.headers.get("Authorization") or ""
         token = header[7:].strip() if header.lower().startswith("bearer ") else None
-        return service.authenticate(self._conn(), token)
+        row = service.authenticate(self._conn(), token)
+        self._actor_cache = row
+        return row
 
     def _read_body(self) -> bytes:
+        if getattr(self, "_body_cached", False):
+            return self._raw_body_cache or b""
         length = self.headers.get("Content-Length")
         if not length:
+            self._raw_body_cache = b""
+            self._body_cached = True
             return b""
         try:
             n = int(length)
@@ -125,7 +138,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "invalid_content_length", "Content-Length must be an integer")
         if n < 0 or n > MAX_BODY:
             raise ApiError(413, "payload_too_large", f"request body must be <= {MAX_BODY} bytes")
-        return self.rfile.read(n)
+        data = self.rfile.read(n)
+        self._raw_body_cache = data
+        self._body_cached = True
+        return data
 
     def _json(self) -> dict[str, Any]:
         raw = self._read_body()
@@ -145,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Filename, X-Content-Type, X-Artifact-Kind, X-Swarmboard-Actor")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Filename, X-Content-Type, X-Artifact-Kind, X-Swarmboard-Actor, Idempotency-Key")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 
     def _send_bytes(self, status: int, data: bytes, content_type: str, extra: dict[str, str] | None = None) -> None:
@@ -165,6 +181,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
     def _send_json(self, status: int, payload: Any, extra: dict[str, str] | None = None) -> None:
+        self._last_response = (int(status), payload)
         data = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
         self._send_bytes(status, data, "application/json; charset=utf-8", extra=extra)
 
@@ -173,7 +190,45 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- dispatch ---------------------------------------------------------
     def _handle(self, method: str) -> None:
+        self._raw_body_cache = None
+        self._body_cached = False
+        self._actor_cache = None
+        self._last_response = None
+        idem: tuple[str, int, str, str, str] | None = None
         try:
+            if method in ("POST", "PATCH", "PUT", "DELETE"):
+                parsed_req = urlsplit(self.path)
+                key = (self.headers.get("Idempotency-Key") or "").strip()
+                if key and not parsed_req.path.startswith("/v1/") and not parsed_req.path.startswith("/api/proxy"):
+                    if not IDEMPOTENCY_KEY_RE.match(key):
+                        raise ApiError(400, "invalid_idempotency_key", "Idempotency-Key must match ^[A-Za-z0-9_.:-]{1,128}$")
+                    raw = self._read_body()
+                    actor = self._auth()
+                    body_hash = hashlib.sha256(raw).hexdigest()
+                    conn = self._conn()
+                    row = conn.execute("SELECT * FROM idempotency WHERE key=?", (key,)).fetchone()
+                    if row is not None:
+                        same = (
+                            row["actor_id"] == actor["id"]
+                            and row["method"] == method
+                            and row["path"] == parsed_req.path
+                            and row["body_hash"] == body_hash
+                        )
+                        if not same:
+                            raise ApiError(409, "idempotency_conflict", "Idempotency-Key was already used for a different request")
+                        stored_status = int(row["response_status"] or 0)
+                        if stored_status and stored_status < 500:
+                            try:
+                                stored_payload = json.loads(row["response_json"])
+                            except Exception:
+                                stored_payload = None
+                            if stored_payload is not None:
+                                self._send_json(stored_status, stored_payload, extra={"Idempotent-Replayed": "true"})
+                                return
+                        # failed 5xx attempts are retryable: drop the old record
+                        conn.execute("DELETE FROM idempotency WHERE key=?", (key,))
+                        conn.commit()
+                    idem = (key, int(actor["id"]), method, parsed_req.path, body_hash)
             self._dispatch(method)
         except ApiError as exc:
             self._send_json(exc.status, exc.to_dict())
@@ -182,6 +237,21 @@ class Handler(BaseHTTPRequestHandler):
                 traceback.print_exc()
             self._send_error(500, "internal_error", "internal server error")
         finally:
+            if idem is not None and self._last_response is not None:
+                status, payload = self._last_response
+                if status < 500:
+                    conn = getattr(self, "_db_conn", None)
+                    if conn is not None:
+                        try:
+                            now = db.now()
+                            with db.transaction(conn):
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO idempotency (key, actor_id, method, path, body_hash, response_status, response_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                                    (*idem, int(status), json.dumps(payload, ensure_ascii=False, sort_keys=True), now),
+                                )
+                                conn.execute("DELETE FROM idempotency WHERE created_at < ?", (now - IDEMPOTENCY_TTL_SECONDS,))
+                        except Exception:
+                            pass
             conn = getattr(self, "_db_conn", None)
             if conn is not None:
                 try:
@@ -189,6 +259,9 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 self._db_conn = None
+            self._actor_cache = None
+            self._body_cached = False
+            self._raw_body_cache = None
 
     def _dispatch(self, method: str) -> None:
         parsed = urlsplit(self.path)
@@ -298,6 +371,23 @@ class Handler(BaseHTTPRequestHandler):
             from . import notify as notify_mod
             cfg = getattr(self.server, "config", None) or config_mod.DEFAULTS
             self._send_json(200, notify_mod.send_test_notification(conn, cfg, actor_handle=actor["handle"]))
+            return
+        if resource == "maintenance" and len(parts) == 3 and parts[2] == "cleanup" and method == "POST":
+            if actor["kind"] != "human":
+                raise ApiError(403, "forbidden", "only human actors can run maintenance cleanup")
+            p = self._json()
+            cfg = getattr(self.server, "config", None) or config_mod.DEFAULTS
+            ret = (cfg.get("storage") or {}).get("retention") or {}
+            ws_root = getattr(self.server, "workspace_root", None) or os.path.join(os.path.dirname(os.path.abspath(self.server.storage_dir)), "workspaces")
+            result = service.cleanup_storage(
+                conn,
+                self.server.storage_dir,
+                ws_root,
+                workspace_keep_days=float(p.get("workspace_keep_days", ret.get("workspace_keep_days", 7))),
+                orphan_grace_seconds=float(p.get("orphan_grace_seconds", ret.get("orphan_grace_seconds", 3600))),
+                dry_run=bool(p.get("dry_run", False)),
+            )
+            self._send_json(200, result)
             return
         if resource == "proxy" and len(parts) == 3 and parts[2] == "usage" and method == "GET":
             self._send_json(200, service.list_proxy_usage(conn, limit=_q_int(q, "limit", 100) or 100))

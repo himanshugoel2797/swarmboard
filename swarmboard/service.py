@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import tarfile
@@ -1190,6 +1191,22 @@ def create_idea(
         labels = []
     if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
         raise ApiError(400, "invalid_labels", "labels must be a list of non-empty strings")
+    # Duplicate protection for agent-captured ideas: retries/loops must not flood the inbox
+    # with the same open idea from the same actor/scope/project/parent.
+    if actor["kind"] != "human":
+        norm = " ".join(title.casefold().split())
+        existing = conn.execute(
+            """SELECT * FROM ideas WHERE created_by=? AND status='Open' AND scope=?
+               AND COALESCE(project_id,-1)=? AND COALESCE(parent_card_id,-1)=?
+               ORDER BY id DESC LIMIT 50""",
+            (actor["id"], scope, int(project_id) if project_id is not None else -1, int(parent_card_id) if parent_card_id is not None else -1),
+        ).fetchall()
+        for r in existing:
+            if " ".join((r["title"] or "").casefold().split()) == norm:
+                out = _idea_public(conn, r)
+                out["deduplicated"] = True
+                out["note"] = "existing open idea with the same title returned instead of creating a duplicate"
+                return out
     ts = db.now()
     cur = conn.execute(
         """INSERT INTO ideas (scope, project_id, board_id, parent_card_id, title, description, labels, priority, status, created_by, created_at, updated_at)
@@ -3580,3 +3597,172 @@ def reject_integration(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: in
     return _integration_public(row)
 
 
+
+# ---------------------------------------------------------------------------
+# storage / workspace retention cleanup
+
+
+def _path_size(path: str) -> int:
+    total = 0
+    if os.path.isfile(path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def cleanup_storage(
+    conn: sqlite3.Connection,
+    storage_dir: str,
+    workspace_root: str | None = None,
+    *,
+    workspace_keep_days: float = 7.0,
+    orphan_grace_seconds: float = 3600.0,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Retention cleanup for workspaces and unreferenced artifact files.
+
+    Safety rules:
+    - Workspaces referenced by running attempts or by any non-terminal card
+      (Pending/In Progress/Pending Review/Needs Improvement/Blocked/Backlog)
+      are never deleted, regardless of age (Needs Improvement resume needs them).
+    - Workspaces of terminal cards (Done/Cancelled/Promoted) are deleted only
+      after ``workspace_keep_days``.
+    - Directories under workspace_root that are not referenced by any attempt
+      are deleted only after ``orphan_grace_seconds`` (guards freshly created dirs).
+    - Files under storage_dir/artifacts that have no artifacts DB row are
+      deleted after ``orphan_grace_seconds``; DB rows/evidence are preserved.
+    """
+    now = db.now()
+    keep_days = max(0.0, float(workspace_keep_days))
+    cutoff = now - keep_days * 86400.0
+    grace = max(0.0, float(orphan_grace_seconds))
+    grace_cutoff = now - grace
+
+    removed_workspaces: list[str] = []
+    removed_files: list[str] = []
+    bytes_freed = 0
+
+    active_refs: set[str] = set()
+    all_refs: set[str] = set()
+    for r in conn.execute(
+        """SELECT DISTINCT a.workspace_ref, a.status AS attempt_status, c.status AS card_status
+           FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.workspace_ref IS NOT NULL"""
+    ).fetchall():
+        ref = os.path.realpath(str(r["workspace_ref"]))
+        all_refs.add(ref)
+        if r["attempt_status"] == "running" or r["card_status"] not in ("Done", "Cancelled", "Promoted"):
+            active_refs.add(ref)
+
+    if workspace_root and os.path.isdir(workspace_root):
+        base = os.path.realpath(workspace_root)
+        # collect leaf workspace directories (card-*-attempt-*), deepest first
+        candidates: list[str] = []
+        for root, dirs, _files in os.walk(base):
+            # never descend into a workspace once identified
+            keep_dirs: list[str] = []
+            for d in dirs:
+                full = os.path.realpath(os.path.join(root, d))
+                if os.path.commonpath([base, full]) != base:
+                    continue
+                if d.startswith("card-") and "-attempt-" in d:
+                    candidates.append(full)
+                else:
+                    keep_dirs.append(d)
+            dirs[:] = keep_dirs
+        for full in sorted(candidates, key=lambda p: p.count(os.sep), reverse=True):
+            if full in active_refs:
+                continue
+            try:
+                mtime = os.path.getmtime(full)
+            except OSError:
+                continue
+            is_orphan = full not in all_refs
+            if is_orphan:
+                if mtime >= grace_cutoff:
+                    continue
+            elif mtime >= cutoff:
+                continue
+            size = _path_size(full)
+            if not dry_run:
+                shutil.rmtree(full, ignore_errors=True)
+            removed_workspaces.append(os.path.relpath(full, base).replace(os.sep, "/"))
+            bytes_freed += size
+        # prune now-empty worker dirs under workspace_root
+        if not dry_run and os.path.isdir(base):
+            for root, dirs, files in os.walk(base, topdown=False):
+                if os.path.realpath(root) == base:
+                    continue
+                try:
+                    if not os.listdir(root):
+                        os.rmdir(root)
+                except OSError:
+                    pass
+
+    artifacts_dir = os.path.join(storage_dir, "artifacts")
+    if os.path.isdir(artifacts_dir):
+        base_storage = os.path.realpath(storage_dir)
+        known = {
+            str(r["storage_path"]).replace("\\", "/")
+            for r in conn.execute("SELECT storage_path FROM artifacts").fetchall()
+        }
+        for root, dirs, files in os.walk(artifacts_dir):
+            for name in files:
+                full = os.path.realpath(os.path.join(root, name))
+                if os.path.commonpath([base_storage, full]) != base_storage:
+                    continue
+                rel = os.path.relpath(full, base_storage).replace(os.sep, "/")
+                if rel in known:
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if st.st_mtime >= grace_cutoff:
+                    continue
+                if not dry_run:
+                    try:
+                        os.remove(full)
+                    except OSError:
+                        continue
+                removed_files.append(rel)
+                bytes_freed += int(st.st_size)
+        if not dry_run:
+            for root, dirs, files in os.walk(artifacts_dir, topdown=False):
+                if os.path.realpath(root) == os.path.realpath(artifacts_dir):
+                    continue
+                try:
+                    if not os.listdir(root):
+                        os.rmdir(root)
+                except OSError:
+                    pass
+
+    result = {
+        "dry_run": bool(dry_run),
+        "removed_workspaces": removed_workspaces,
+        "removed_orphan_files": removed_files,
+        "bytes_freed": int(bytes_freed),
+        "active_workspaces_kept": len(active_refs),
+        "workspace_keep_days": keep_days,
+        "orphan_grace_seconds": grace,
+        "generated_at": now,
+    }
+    if not dry_run and (removed_workspaces or removed_files):
+        _log_event(
+            conn,
+            actor_id=None,
+            type_="storage_cleanup",
+            payload={
+                "removed_workspaces": len(removed_workspaces),
+                "removed_orphan_files": len(removed_files),
+                "bytes_freed": int(bytes_freed),
+            },
+        )
+    return result

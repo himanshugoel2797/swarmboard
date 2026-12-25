@@ -281,6 +281,23 @@ class BoardTools:
         self._link_planned_by(int(card["id"]))
         return card
 
+    def _find_duplicate_child(self, parent_card_id: int, title: str) -> dict[str, Any] | None:
+        norm = " ".join((title or "").strip().lower().split())
+        if not norm:
+            return None
+        rows = self.conn.execute(
+            "SELECT id FROM cards WHERE parent_card_id=? AND status NOT IN ('Cancelled','Done','Promoted') ORDER BY id",
+            (int(parent_card_id),),
+        ).fetchall()
+        for r in rows:
+            row = service._get_card_row(self.conn, int(r["id"]))
+            if " ".join((row["title"] or "").strip().lower().split()) == norm:
+                out = service._card_public(self.conn, row)
+                out["existing"] = True
+                out["note"] = "existing child card with the same title returned instead of creating a duplicate"
+                return out
+        return None
+
     def create_child_card(
         self,
         parent_card_id: int,
@@ -292,6 +309,9 @@ class BoardTools:
     ) -> dict[str, Any]:
         parent = service.get_card_detail(self.conn, int(parent_card_id))
         board_id = int(parent["board_id"])
+        dup = self._find_duplicate_child(int(parent_card_id), title)
+        if dup is not None:
+            return dup
         return service.create_card(
             self.conn,
             self.actor,

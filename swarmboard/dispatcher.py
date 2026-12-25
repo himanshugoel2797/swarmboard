@@ -103,14 +103,29 @@ def _notify_loop(paths: dict[str, str], stop_event: threading.Event, cfg: dict[s
             pass
 
 
-def _reaper_loop(paths: dict[str, str], stop_event: threading.Event, interval: float = 15.0) -> None:
+def _reaper_loop(paths: dict[str, str], stop_event: threading.Event, interval: float = 15.0, cfg: dict[str, Any] | None = None) -> None:
     conn = db.connect(paths["db_path"])
+    ret = (((cfg or {}).get("storage") or {}).get("retention") or {})
+    cleanup_every = float(ret.get("cleanup_interval_seconds", 3600) or 3600)
+    last_cleanup = 0.0
     try:
         while not stop_event.is_set():
             try:
                 service.reap_expired_claims(conn)
             except Exception:
                 pass
+            if ret.get("enabled", False) and (time.time() - last_cleanup) >= cleanup_every:
+                last_cleanup = time.time()
+                try:
+                    service.cleanup_storage(
+                        conn,
+                        paths["storage_dir"],
+                        paths.get("workspace_root"),
+                        workspace_keep_days=float(ret.get("workspace_keep_days", 7)),
+                        orphan_grace_seconds=float(ret.get("orphan_grace_seconds", 3600)),
+                    )
+                except Exception:
+                    pass
             stop_event.wait(interval)
     finally:
         try:
@@ -146,7 +161,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
             c.close()
     except Exception:
         pass
-    reaper_thread = threading.Thread(target=_reaper_loop, args=(paths, stop_event), name="swarmboard-lease-reaper", daemon=True)
+    reaper_thread = threading.Thread(target=_reaper_loop, args=(paths, stop_event, 15.0, cfg), name="swarmboard-lease-reaper", daemon=True)
     reaper_thread.start()
     notify_thread = threading.Thread(target=_notify_loop, args=(paths, stop_event, cfg), name="swarmboard-notifications", daemon=True)
     notify_thread.start()
