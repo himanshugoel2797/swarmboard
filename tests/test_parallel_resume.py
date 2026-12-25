@@ -123,6 +123,35 @@ class ParallelAndResumeTest(unittest.TestCase):
         self.assertEqual(a2["workspace_ref"], a1["workspace_ref"])
         self.assertIn("partial", observed.get("read", ""))
 
+    def test_board_tool_works_inside_parallel_tool_execution(self):
+        # Regression: board_* tools run in ThreadPoolExecutor threads under a lock; the shared SQLite
+        # connection must allow cross-thread use (previously raised ProgrammingError and broke planner tools).
+        task = self._task("Parallel board tool")
+        state = {"n": 0}
+
+        def fake(payload):
+            state["n"] += 1
+            if state["n"] == 1:
+                return self._resp([
+                    self._call("b1", "board_list_cards", {"board_id": self.board["id"]}),
+                    self._call("w1", "write_file", {"path": "x.txt", "content": "X\n"}),
+                    self._call("b2", "board_get_card", {"card_id": task["id"]}),
+                ])
+            return self._resp([self._call("f1", "finish_task", {"summary": "board tools ok"})])
+
+        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(parallel_tools=True, max_steps=6), proxy_call=fake)
+        res = rt.run_once()
+        self.assertEqual(res["status"], "succeeded", res.get("error"))
+        d = service.get_card_detail(self.conn, task["id"])
+        self.assertEqual(d["status"], "Pending Review")
+        work = [a for a in d["attempts"] if a["kind"] == "work"][0]
+        tr = service.get_attempt_transcript(self.conn, work["id"], self.storage)
+        results = {e["tool_call_id"]: e for e in tr["entries"] if e["type"] == "tool_result"}
+        self.assertTrue(results["b1"]["ok"], results["b1"].get("error"))
+        self.assertTrue(results["b2"]["ok"], results["b2"].get("error"))
+        self.assertIn("Parallel board tool", results["b1"].get("output", ""))
+        self.assertTrue(results["w1"]["ok"])
+
     def test_unblock_resets_quarantine_failure_counter(self):
         service.update_project(self.conn, self.human_row, self.project["id"], {"max_work_attempts": 2})
         t = self._task("Quarantine reset")
