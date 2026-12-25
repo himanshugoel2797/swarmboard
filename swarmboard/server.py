@@ -24,6 +24,8 @@ class SwarmboardServer(ThreadingHTTPServer):
         cors_origin: str | None = None,
         proxy: Any = None,
         agents_enabled: bool = False,
+        agents_cfg: dict[str, Any] | None = None,
+        workspace_root: str | None = None,
     ):
         super().__init__(addr, Handler)
         self.db_path = db_path
@@ -34,6 +36,8 @@ class SwarmboardServer(ThreadingHTTPServer):
         self.cors_origin = cors_origin
         self.proxy = proxy
         self.agents_enabled = agents_enabled
+        self.agents_cfg = agents_cfg or {}
+        self.workspace_root = workspace_root
 
 
 def create_server(
@@ -47,6 +51,8 @@ def create_server(
     cors_origin: str | None = None,
     proxy: Any = None,
     agents_enabled: bool = False,
+    agents_cfg: dict[str, Any] | None = None,
+    workspace_root: str | None = None,
 ) -> SwarmboardServer:
     os.makedirs(storage_dir, exist_ok=True)
     return SwarmboardServer(
@@ -59,6 +65,8 @@ def create_server(
         cors_origin=cors_origin,
         proxy=proxy,
         agents_enabled=agents_enabled,
+        agents_cfg=agents_cfg,
+        workspace_root=workspace_root,
     )
 
 
@@ -73,6 +81,8 @@ def run_server(
     cors_origin: str | None = None,
     proxy: Any = None,
     agents_enabled: bool = False,
+    agents_cfg: dict[str, Any] | None = None,
+    workspace_root: str | None = None,
 ) -> None:
     server = create_server(
         host,
@@ -85,6 +95,8 @@ def run_server(
         cors_origin=cors_origin,
         proxy=proxy,
         agents_enabled=agents_enabled,
+        agents_cfg=agents_cfg,
+        workspace_root=workspace_root,
     )
     actual_host, actual_port = server.server_address[0], server.server_address[1]
     print(

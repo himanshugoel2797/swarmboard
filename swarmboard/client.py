@@ -255,6 +255,12 @@ class SwarmboardClient:
     def promote_idea(self, idea_id: int, **fields: Any) -> dict[str, Any]:
         return self.post(f"/api/ideas/{idea_id}/promote", fields)
 
+    def split_idea(self, idea_id: int, tasks: list[dict[str, Any]], **fields: Any) -> dict[str, Any]:
+        return self.post(f"/api/ideas/{idea_id}/split", {"tasks": tasks, **fields})
+
+    def plan_idea(self, idea_id: int, **fields: Any) -> dict[str, Any]:
+        return self.post(f"/api/ideas/{idea_id}/plan", fields)
+
     def dismiss_idea(self, idea_id: int, reason: str = "") -> dict[str, Any]:
         return self.post(f"/api/ideas/{idea_id}/dismiss", {"reason": reason})
 

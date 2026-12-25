@@ -195,6 +195,9 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     sandbox=sb_cfg,
                     browser_allowlist=list(worker.get("browser_allowlist") or sb_cfg_dict.get("browser_egress_allowlist") or []) + [f"http://127.0.0.1:{int(cfg.get('server', {}).get('port', 8765))}"],
                     runner_name=f"builtin-agent:{handle}",
+                    max_plan_size=int(agents_cfg.get("max_plan_size") or 50),
+                    safe_repo_roots=[str(x) for x in (agents_cfg.get("safe_repo_roots") or []) if str(x).strip()] + ([paths["workspace_root"]] if paths.get("workspace_root") else []),
+                    planner_auto_intake=bool(agents_cfg.get("planner_auto_intake", True)),
                 )
                 runtime = agent_mod.AgentRuntime(conn, actor, paths["storage_dir"], a_cfg)
                 poll_seconds = float(worker.get("poll_seconds") or agents_cfg.get("poll_seconds", 2.0))

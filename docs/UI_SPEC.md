@@ -32,3 +32,9 @@ Tabs:
 ## Observability honesty
 
 No fake data: stats/proxy/status/transcript viewer read live server state; transcripts are validated canonical JSONL; attempts without transcripts show "no transcript uploaded"; sample data is explicitly labelled `[SAMPLE]` and creates no fake attempts.
+
+## Ideas & provenance additions (Slice A completion)
+
+- Idea modal (human/planner, Open project-scoped ideas): "Split into tasks" opens a multi-row form (title, acceptance criteria, verification instructions per task + rationale) posting to `/api/ideas/{id}/split`; "Plan with planner" posts `/api/ideas/{id}/plan` and opens the created plan card. The modal lists **Derived tasks** (all tasks linked to the idea) and **Plan cards** (plans derived from the idea) with status pills and click-through to the card.
+- Card drawer Provenance section adds a **Source idea** row (idea -> plan card / idea -> task `derived_from`/`promoted_from` link) alongside Project origin, Planned by, Attempts, Changes, Verification, Cost and Integration.
+- Plan cards for ideas are titled "Plan idea: <title>" and show the source idea + planner transcript/rationale through the standard attempts/provenance UI.

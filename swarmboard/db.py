@@ -250,7 +250,7 @@ CREATE TABLE IF NOT EXISTS ideas (
   labels TEXT NOT NULL DEFAULT '[]',
   priority INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open','Promoted','Dismissed')),
-  promoted_type TEXT CHECK (promoted_type IN ('project','task')),
+  promoted_type TEXT CHECK (promoted_type IN ('project','task','tasks')),
   promoted_id INTEGER,
   created_by INTEGER REFERENCES actors(id),
   created_at REAL NOT NULL,
@@ -433,6 +433,48 @@ def migrate(conn: sqlite3.Connection) -> None:
             conn.execute("PRAGMA foreign_keys=ON")
         # recreate any indexes dropped with the rebuilt tables
         conn.executescript(SCHEMA)
+    # ideas.promoted_type CHECK may predate 'tasks' (split idea -> multiple tasks): rebuild preserving rows
+    idea_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='ideas'").fetchone()
+    if idea_row is not None and "'tasks'" not in (idea_row[0] or ""):
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("PRAGMA legacy_alter_table=ON")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ALTER TABLE ideas RENAME TO ideas_old")
+            conn.execute(
+                """CREATE TABLE ideas (
+  id INTEGER PRIMARY KEY,
+  scope TEXT NOT NULL DEFAULT 'task' CHECK (scope IN ('project','task')),
+  project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+  board_id INTEGER REFERENCES boards(id) ON DELETE SET NULL,
+  parent_card_id INTEGER REFERENCES cards(id) ON DELETE SET NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  labels TEXT NOT NULL DEFAULT '[]',
+  priority INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open','Promoted','Dismissed')),
+  promoted_type TEXT CHECK (promoted_type IN ('project','task','tasks')),
+  promoted_id INTEGER,
+  created_by INTEGER REFERENCES actors(id),
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL
+)"""
+            )
+            old_cols = [r[1] for r in conn.execute("PRAGMA table_info(ideas_old)").fetchall()]
+            new_cols = [r[1] for r in conn.execute("PRAGMA table_info(ideas)").fetchall()]
+            common = [c for c in new_cols if c in old_cols]
+            cols_sql = ", ".join(common)
+            conn.execute(f"INSERT INTO ideas ({cols_sql}) SELECT {cols_sql} FROM ideas_old")
+            conn.execute("DROP TABLE ideas_old")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ideas_project ON ideas(project_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ideas_status ON ideas(status)")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.execute("PRAGMA legacy_alter_table=OFF")
+            conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (str(SCHEMA_VERSION),),

@@ -46,6 +46,9 @@ DEFAULTS: dict[str, Any] = {
         "lease_seconds": 1800,
         "heartbeat_seconds": 30,
         "max_attempt_seconds": 3600,
+        "max_plan_size": 50,
+        "safe_repo_roots": [],
+        "planner_auto_intake": True,
         "compaction": {
             "enabled": True,
             "threshold_ratio": 0.5,

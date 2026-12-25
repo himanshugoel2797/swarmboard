@@ -63,6 +63,40 @@ FINAL_ATTEMPT_STATUSES = ("succeeded", "failed", "cancelled", "preempted", "veri
 IDEA_STATUSES = ("Open", "Promoted", "Dismissed")
 PLAN_ACCEPTANCE = "Project plan contains concrete, actionable tasks (max 2 levels: optional epics + leaf tasks), each with acceptance criteria and verification instructions, priorities/dependencies where relevant, and matches the project description."
 PLAN_VERIFICATION = "Fresh reviewer checks that the plan tasks exist on the project board, are actionable and consistent with the project description, have acceptance criteria and verification instructions, and that no protected paths/code were modified by planning."
+MAX_PLAN_SIZE_DEFAULT = 50
+PLANNER_PROJECT_AUTONOMY = "semi_auto"
+
+
+def _path_within_roots(path: str, roots: list[str] | None) -> bool:
+    """True when path (after realpath/normcase) is inside one of the configured roots."""
+    if not str(path or "").strip():
+        return True
+    try:
+        p = os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+    except Exception:
+        return False
+    for root in roots or []:
+        if not str(root or "").strip():
+            continue
+        try:
+            r = os.path.normcase(os.path.realpath(os.path.expanduser(str(root))))
+            if os.path.commonpath([r, p]) == r:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _validate_planner_project_policy(autonomy: str, plan_requires_approval: bool | None, merge_requires_approval: bool | None, max_work_attempts: int, token_budget: int) -> None:
+    """Planner-created projects use safe defaults: no autonomy escalation, no budget changes, merges need approval."""
+    if str(autonomy or PLANNER_PROJECT_AUTONOMY) != PLANNER_PROJECT_AUTONOMY:
+        raise ApiError(403, "forbidden_policy", f"planner-created projects must use autonomy '{PLANNER_PROJECT_AUTONOMY}' (a human can change policy later)")
+    if merge_requires_approval is False:
+        raise ApiError(403, "forbidden_policy", "planner-created projects cannot disable merge approval")
+    if int(token_budget or 0) != 0:
+        raise ApiError(403, "forbidden_policy", "planner-created projects cannot set a token budget")
+    if int(max_work_attempts or 5) != 5:
+        raise ApiError(403, "forbidden_policy", "planner-created projects must use the default max_work_attempts (5)")
 
 
 class ApiError(Exception):
@@ -435,11 +469,21 @@ def create_project(
     max_work_attempts: int = 5,
     token_budget: int = 0,
     notify: str = "none",
+    safe_repo_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     _require_human_or_planner(actor)
     name = (name or "").strip()
     if not name:
         raise ApiError(400, "invalid_name", "project name is required")
+    if actor["kind"] != "human":
+        # Planner-created projects: safe policy defaults, no external repo URL, repo_path only under safe roots.
+        _validate_planner_project_policy(autonomy, plan_requires_approval, merge_requires_approval, max_work_attempts, token_budget)
+        if str(repo_url or "").strip():
+            raise ApiError(403, "forbidden_repo_url", "planner-created projects cannot set repo_url (a human must configure external repositories)")
+        if str(repo_path or "").strip() and not _path_within_roots(repo_path, safe_repo_roots):
+            raise ApiError(403, "unsafe_repo_path", "planner-created project repo_path must be inside an allowed repository root")
+        if protected_paths is not None and (not isinstance(protected_paths, list) or not all(isinstance(x, str) for x in protected_paths)):
+            raise ApiError(400, "invalid_fields", "protected_paths must be a list of strings")
     base = _slugify(slug or name)
     candidate = base
     suffix = 2
@@ -492,7 +536,14 @@ def create_project(
             ts,
         ),
     )
-    return _project_public(_get_project_row(conn, int(cur.lastrowid)))
+    project_id = int(cur.lastrowid)
+    _log_event(
+        conn,
+        actor_id=actor["id"],
+        type_="project_created",
+        payload={"project_id": project_id, "name": name, "slug": candidate, "autonomy": pol["autonomy"], "by_planner": actor["kind"] != "human"},
+    )
+    return _project_public(_get_project_row(conn, project_id))
 
 
 def update_project(conn: sqlite3.Connection, actor: sqlite3.Row, project_id: int, fields: dict[str, Any]) -> dict[str, Any]:
@@ -1200,6 +1251,25 @@ def get_idea_detail(conn: sqlite3.Connection, idea_id: int) -> dict[str, Any]:
         idea["promoted"] = _node_label(conn, "project" if idea["promoted_type"] == "project" else "card", int(idea["promoted_id"]))
     else:
         idea["promoted"] = None
+    # Provenance: every card derived from / promoted out of this idea (supports idea -> many tasks).
+    card_ids: list[int] = []
+    for r in conn.execute("SELECT src_id FROM edges WHERE src_type='card' AND dst_type='idea' AND dst_id=? AND kind IN ('promoted_from','derived_from') ORDER BY id", (idea_id,)).fetchall():
+        cid = int(r["src_id"])
+        if cid not in card_ids:
+            card_ids.append(cid)
+    for r in conn.execute("SELECT dst_id FROM edges WHERE src_type='idea' AND src_id=? AND dst_type='card' AND kind IN ('promoted_to','derived_from') ORDER BY id", (idea_id,)).fetchall():
+        cid = int(r["dst_id"])
+        if cid not in card_ids:
+            card_ids.append(cid)
+    linked_cards = []
+    for cid in card_ids:
+        try:
+            row_c = _get_card_row(conn, cid)
+        except ApiError:
+            continue
+        linked_cards.append(_card_public(conn, row_c))
+    idea["promoted_tasks"] = [c for c in linked_cards if c.get("kind") != "plan"]
+    idea["plan_cards"] = [c for c in linked_cards if c.get("kind") == "plan"]
     edges_out = conn.execute("SELECT * FROM edges WHERE src_type='idea' AND src_id=? ORDER BY id", (idea_id,)).fetchall()
     edges_in = conn.execute("SELECT * FROM edges WHERE dst_type='idea' AND dst_id=? ORDER BY id", (idea_id,)).fetchall()
     idea["edges"] = {
@@ -1322,6 +1392,62 @@ def create_plan_request(conn: sqlite3.Connection, actor: sqlite3.Row, project_id
     return {"plan_card": card, "created": True, "board_id": board_id, "project_id": int(project_id)}
 
 
+def create_idea_plan_request(conn: sqlite3.Connection, actor: sqlite3.Row, idea_id: int, *, title: str | None = None, description: str | None = None) -> dict[str, Any]:
+    """Ask a planner to turn an Open project-scoped idea into tasks: creates a kind='plan' card on the
+    idea's project board linked to the idea (derived_from). Idempotent while an active plan card for the
+    idea exists. A human or planner can request it; the planner loop also calls this for unplanned ideas."""
+    _require_human_or_planner(actor)
+    idea = _get_idea_row(conn, idea_id)
+    if idea["status"] != "Open":
+        raise ApiError(409, "invalid_state", f"idea is {idea['status']} and cannot be planned")
+    project_id = idea["project_id"]
+    if project_id is None:
+        raise ApiError(400, "missing_project", "idea planning requires an idea scoped to an existing project (promote new-project ideas to a project instead)")
+    project = _get_project_row(conn, int(project_id))
+    if int(project["paused"] or 0) == 1:
+        raise ApiError(409, "project_paused", f"project '{project['name']}' is paused; resume it before planning")
+    active = conn.execute(
+        """SELECT c.* FROM cards c JOIN edges e ON e.src_type='card' AND e.src_id=c.id AND e.dst_type='idea' AND e.dst_id=? AND e.kind='derived_from'
+           WHERE c.kind='plan' AND c.status NOT IN ('Done','Cancelled') ORDER BY c.id DESC LIMIT 1""",
+        (int(idea_id),),
+    ).fetchone()
+    if active is not None:
+        return {"plan_card": _card_public(conn, active), "created": False, "board_id": int(active["board_id"]), "project_id": int(project_id), "idea_id": int(idea_id)}
+    boards = list_boards(conn, int(project_id))
+    if not boards:
+        board = create_board(conn, actor, int(project_id), "Main", description="Default project board")
+        boards = [board]
+    board_id = int(boards[0]["id"])
+    idea_comments = _idea_comments(conn, int(idea_id))
+    comment_text = "\n".join(f"- {c.get('author', {}).get('handle', '?')}: {c.get('body', '')}" for c in idea_comments[-10:])
+    desc = description or (
+        f"Plan the idea '{idea['title']}' into concrete tasks for project '{project['name']}'.\n\n"
+        f"Idea description:\n{idea['description'] or '(none)'}\n\n"
+        + (f"Idea discussion:\n{comment_text}\n\n" if comment_text else "")
+        + f"Project description:\n{project['description'] or '(none)'}\n\n"
+        "Use board_split_idea (preferred for multiple tasks) or board_promote_idea to turn this idea into one or more leaf tasks with "
+        "acceptance_criteria and verification_instructions, linked to the idea with provenance edges; add any other follow-up tasks needed. "
+        "Do not write code."
+    )
+    card = create_card(
+        conn,
+        actor,
+        board_id,
+        title or f"Plan idea: {idea['title']}",
+        kind="plan",
+        description=desc,
+        acceptance_criteria=PLAN_ACCEPTANCE,
+        verification_instructions=PLAN_VERIFICATION,
+        status="Pending",
+        priority=max(10, int(idea["priority"] or 0)),
+        labels=["planning", "idea"],
+    )
+    _edge_add(conn, "card", int(card["id"]), "project", int(project_id), "plan_for", actor["id"])
+    _edge_add(conn, "card", int(card["id"]), "idea", int(idea_id), "derived_from", actor["id"])
+    _log_event(conn, card_id=int(card["id"]), actor_id=actor["id"], type_="idea_plan_requested", payload={"idea_id": int(idea_id), "project_id": int(project_id), "board_id": board_id})
+    return {"plan_card": card, "created": True, "board_id": board_id, "project_id": int(project_id), "idea_id": int(idea_id)}
+
+
 def promote_idea(
     conn: sqlite3.Connection,
     actor: sqlite3.Row,
@@ -1338,6 +1464,9 @@ def promote_idea(
     parent_card_id: int | None = None,
     project_fields: dict[str, Any] | None = None,
     request_plan: bool = True,
+    rationale: str = "",
+    source_card_id: int | None = None,
+    safe_repo_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     """Promote an idea seed: target='task' creates a linked Pending task; target='project' creates a linked
     project (+ default board + plan card when request_plan). Allowed for humans and planner actors."""
@@ -1371,6 +1500,7 @@ def promote_idea(
             merge_target=str(fields.get("merge_target") or "main"),
             default_model=str(fields.get("default_model") or ""),
             default_tools=fields.get("default_tools"),
+            safe_repo_roots=safe_repo_roots,
         )
         board = create_board(conn, actor, int(project["id"]), str(fields.get("board_name") or "Main"), description="Default project board")
         _edge_add(conn, "project", int(project["id"]), "idea", idea_id, "promoted_from", actor["id"])
@@ -1379,11 +1509,12 @@ def promote_idea(
             "UPDATE ideas SET status='Promoted', promoted_type='project', promoted_id=?, updated_at=? WHERE id=?",
             (int(project["id"]), ts, idea_id),
         )
-        _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "project", "project_id": int(project["id"])})
+        _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "project", "project_id": int(project["id"]), "rationale": rationale or ""})
         out: dict[str, Any] = {"idea": _idea_public(conn, _get_idea_row(conn, idea_id)), "project": project, "board": board, "plan_card": None}
         if request_plan:
             plan = create_plan_request(conn, actor, int(project["id"]))
             out["plan_card"] = plan["plan_card"]
+            _edge_add(conn, "card", int(plan["plan_card"]["id"]), "idea", idea_id, "derived_from", actor["id"])
         return out
     # target == task
     project_id = idea["project_id"]
@@ -1393,6 +1524,7 @@ def promote_idea(
         raise ApiError(400, "missing_acceptance_criteria", "promotion requires acceptance_criteria")
     if not verification_instructions.strip():
         raise ApiError(400, "missing_verification_instructions", "promotion requires verification_instructions")
+    project_row = _get_project_row(conn, int(project_id))
     if board_id is None and idea["board_id"] is not None:
         board_id = int(idea["board_id"])
     if board_id is None:
@@ -1400,6 +1532,9 @@ def promote_idea(
         if not boards:
             raise ApiError(409, "no_board", "project has no board; create one first")
         board_id = int(boards[0]["id"])
+    status = "Pending"
+    if actor["kind"] != "human" and bool(project_row["plan_requires_approval"]):
+        status = "Backlog"  # supervised policy: planner proposes Backlog tasks for human approval
     task = create_card(
         conn,
         actor,
@@ -1410,16 +1545,146 @@ def promote_idea(
         description=description if description is not None else (idea["description"] or ""),
         acceptance_criteria=acceptance_criteria,
         verification_instructions=verification_instructions,
-        status="Pending",
+        status=status,
         priority=priority if priority else int(idea["priority"] or 0),
         labels=labels if labels is not None else db.json_load(idea["labels"], []),
     )
     _edge_add(conn, "card", int(task["id"]), "idea", idea_id, "promoted_from", actor["id"])
     _edge_add(conn, "idea", idea_id, "card", int(task["id"]), "promoted_to", actor["id"])
+    if source_card_id is not None:
+        _edge_add(conn, "card", int(task["id"]), "card", int(source_card_id), "planned_by", actor["id"])
     conn.execute("UPDATE ideas SET status='Promoted', promoted_type='task', promoted_id=?, updated_at=? WHERE id=?", (int(task["id"]), ts, idea_id))
-    _log_event(conn, card_id=int(task["id"]), actor_id=actor["id"], type_="promoted_from", payload={"idea_id": idea_id})
-    _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "task", "task_id": int(task["id"])})
+    _log_event(conn, card_id=int(task["id"]), actor_id=actor["id"], type_="promoted_from", payload={"idea_id": idea_id, "rationale": rationale or ""})
+    _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "task", "task_id": int(task["id"]), "rationale": rationale or ""})
     return {"idea": _idea_public(conn, _get_idea_row(conn, idea_id)), "task": task}
+
+
+def split_idea(
+    conn: sqlite3.Connection,
+    actor: sqlite3.Row,
+    idea_id: int,
+    tasks: list[dict[str, Any]],
+    *,
+    board_id: int | None = None,
+    parent_card_id: int | None = None,
+    rationale: str = "",
+    source_card_id: int | None = None,
+    max_tasks: int = MAX_PLAN_SIZE_DEFAULT,
+    safe_repo_roots: list[str] | None = None,
+) -> dict[str, Any]:
+    """Split one Open idea into multiple linked task cards (idea -> tasks provenance).
+    Each task requires title + acceptance_criteria + verification_instructions. Honors the project
+    supervised policy (planner-created tasks go Backlog when plan_requires_approval is true), reuses
+    existing same-title cards (dedupe) and enforces a maximum number of tasks per split."""
+    _require_human_or_planner(actor)
+    idea = _get_idea_row(conn, idea_id)
+    if idea["status"] != "Open":
+        raise ApiError(409, "invalid_state", f"idea is {idea['status']} and cannot be split")
+    if not isinstance(tasks, list) or not tasks:
+        raise ApiError(400, "invalid_tasks", "tasks must be a non-empty list")
+    limit = max(1, int(max_tasks or MAX_PLAN_SIZE_DEFAULT))
+    if len(tasks) > limit:
+        raise ApiError(400, "too_many_tasks", f"split supports at most {limit} tasks (got {len(tasks)})")
+    project_id = idea["project_id"]
+    if project_id is None:
+        raise ApiError(400, "missing_project", "splitting an idea requires an idea scoped to an existing project")
+    project = _get_project_row(conn, int(project_id))
+    if board_id is None and idea["board_id"] is not None:
+        board_id = int(idea["board_id"])
+    if board_id is None:
+        boards = list_boards(conn, int(project_id))
+        if not boards:
+            raise ApiError(409, "no_board", "project has no board; create one first")
+        board_id = int(boards[0]["id"])
+    board = _get_board_row(conn, int(board_id))
+    if int(board["project_id"]) != int(project_id):
+        raise ApiError(400, "invalid_board", "board does not belong to the idea's project")
+    default_parent = parent_card_id if parent_card_id is not None else idea["parent_card_id"]
+    # Validate all specs before creating anything (atomic split).
+    cleaned: list[dict[str, Any]] = []
+    for idx, spec in enumerate(tasks):
+        if not isinstance(spec, dict):
+            raise ApiError(400, "invalid_tasks", f"task #{idx + 1} must be an object")
+        t = str(spec.get("title") or "").strip()
+        if not t:
+            raise ApiError(400, "invalid_title", f"task #{idx + 1} requires a title")
+        ac = str(spec.get("acceptance_criteria") or "").strip()
+        vi = str(spec.get("verification_instructions") or "").strip()
+        if not ac:
+            raise ApiError(400, "missing_acceptance_criteria", f"task '{t}' requires acceptance_criteria")
+        if not vi:
+            raise ApiError(400, "missing_verification_instructions", f"task '{t}' requires verification_instructions")
+        p = spec.get("parent_card_id", default_parent)
+        if p is not None:
+            p = int(p)
+            prow = _get_card_row(conn, p)
+            if prow["kind"] != "epic" or int(prow["board_id"]) != int(board_id):
+                raise ApiError(400, "invalid_parent", f"task '{t}' parent must be an epic on the same board")
+        labels = spec.get("labels")
+        if labels is not None and (not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels)):
+            raise ApiError(400, "invalid_labels", f"task '{t}' labels must be a list of non-empty strings")
+        cleaned.append({
+            "title": t,
+            "description": str(spec.get("description") or ""),
+            "acceptance_criteria": ac,
+            "verification_instructions": vi,
+            "parent_card_id": p,
+            "priority": int(spec.get("priority") or 0),
+            "labels": labels,
+            "status": str(spec.get("status") or "Pending"),
+        })
+    force_backlog = actor["kind"] != "human" and bool(project["plan_requires_approval"])
+    ts = db.now()
+    created: list[dict[str, Any]] = []
+    reused: list[dict[str, Any]] = []
+    for spec in cleaned:
+        status = spec["status"]
+        if status not in ("Pending", "Backlog"):
+            raise ApiError(400, "invalid_status", "split tasks must be Pending or Backlog")
+        if force_backlog:
+            status = "Backlog"
+        # dedupe: reuse an existing same-title non-cancelled task/bug on this board
+        norm = " ".join(spec["title"].lower().split())
+        existing = None
+        for r in conn.execute("SELECT * FROM cards WHERE board_id=? AND kind IN ('task','bug') AND status != 'Cancelled' ORDER BY id", (int(board_id),)).fetchall():
+            if " ".join((r["title"] or "").strip().lower().split()) == norm:
+                existing = r
+                break
+        is_new = existing is None
+        if existing is not None:
+            card = _card_public(conn, existing)
+            reused.append(card)
+        else:
+            card = create_card(
+                conn,
+                actor,
+                int(board_id),
+                spec["title"],
+                kind="task",
+                parent_card_id=spec["parent_card_id"],
+                description=spec["description"],
+                acceptance_criteria=spec["acceptance_criteria"],
+                verification_instructions=spec["verification_instructions"],
+                status=status,
+                priority=spec["priority"] or int(idea["priority"] or 0),
+                labels=spec["labels"] if spec["labels"] is not None else db.json_load(idea["labels"], []),
+            )
+            created.append(card)
+        cid = int(card["id"])
+        _edge_add(conn, "card", cid, "idea", idea_id, "promoted_from", actor["id"])
+        _edge_add(conn, "idea", idea_id, "card", cid, "promoted_to", actor["id"])
+        if source_card_id is not None and is_new:
+            _edge_add(conn, "card", cid, "card", int(source_card_id), "planned_by", actor["id"])
+        _log_event(conn, card_id=cid, actor_id=actor["id"], type_="promoted_from", payload={"idea_id": idea_id, "split": True, "rationale": rationale or ""})
+    task_ids = [int(c["id"]) for c in (created + reused)]
+    conn.execute(
+        "UPDATE ideas SET status='Promoted', promoted_type='tasks', promoted_id=?, updated_at=? WHERE id=?",
+        (task_ids[0], ts, idea_id),
+    )
+    _log_event(conn, actor_id=actor["id"], type_="idea_split", payload={"idea_id": idea_id, "task_ids": task_ids, "created": len(created), "reused": len(reused), "rationale": rationale or ""})
+    _log_event(conn, actor_id=actor["id"], type_="idea_promoted", payload={"idea_id": idea_id, "target": "tasks", "task_ids": task_ids, "rationale": rationale or ""})
+    detail = get_idea_detail(conn, idea_id)
+    return {"idea": detail, "tasks": created + reused, "created": created, "reused": reused}
 
 
 def block_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, reason: str = "") -> dict[str, Any]:
