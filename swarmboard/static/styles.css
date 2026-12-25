@@ -388,3 +388,11 @@ pre.code { background: var(--bg); border: 1px solid var(--border); border-radius
 .lineage-parent { color: var(--text-dim); white-space: normal; overflow-wrap: anywhere; }
 .lineage-rationale { color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
 a.pill.lineage-plan:hover { text-decoration: none; border-color: var(--accent); }
+
+/* Project app preview links (board toolbar/header, Admin projects) */
+.preview-link { white-space: nowrap; text-decoration: none; }
+.preview-link:hover { text-decoration: none; filter: brightness(1.08); }
+.preview-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -4px 0 12px; padding: 6px 10px; border: 1px solid rgba(53, 196, 138, .35); border-radius: var(--radius-sm); background: rgba(53, 196, 138, .07); max-width: 100%; overflow: hidden; }
+.preview-pill { color: var(--ok); border-color: rgba(53, 196, 138, .5); background: rgba(53, 196, 138, .1); white-space: nowrap; }
+.preview-url { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; word-break: break-all; font-size: 12px; color: var(--text-dim); text-decoration: none; }
+.preview-url:hover { color: var(--text); text-decoration: underline; }

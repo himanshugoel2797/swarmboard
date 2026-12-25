@@ -253,7 +253,10 @@
       return;
     }
     if (!state.boardId) {
-      main.innerHTML = `<div class="empty"><p>This project has no boards yet.</p>${isHuman() ? `<button class="btn" data-action="new-board">Create a board</button>` : ""}</div>`;
+      let pdNoBoard = null;
+      try { pdNoBoard = await api("GET", `/api/projects/${state.projectId}`).catch(() => null); } catch (_) { pdNoBoard = null; }
+      const pvNoBoard = pdNoBoard && pdNoBoard.preview_available && pdNoBoard.preview_url ? String(pdNoBoard.preview_url) : "";
+      main.innerHTML = `<div class="empty"><p>This project has no boards yet.</p>${pvNoBoard ? `<p><a class="btn btn-sm btn-ok preview-link" data-preview-link href="${esc(pvNoBoard)}" target="_blank" rel="noopener">Open app &#8599;</a></p>` : ""}${isHuman() ? `<button class="btn" data-action="new-board">Create a board</button>` : ""}</div>`;
       bindActions(main);
       return;
     }
@@ -269,6 +272,8 @@
       return;
     }
     state.projectDetail = projectDetail;
+    const previewUrl = projectDetail && projectDetail.preview_available && projectDetail.preview_url ? String(projectDetail.preview_url) : "";
+    const previewAbs = previewUrl ? (previewUrl.startsWith("http") ? previewUrl : (window.location.origin + (previewUrl.startsWith("/") ? previewUrl : "/" + previewUrl))) : "";
     state.cards = cardsData.cards || [];
     const columns = (board.columns || COLUMN_ORDER).filter((c) => c !== "Promoted");
     const leafCards = state.cards.filter((c) => c.kind !== "idea" && c.kind !== "question");
@@ -286,12 +291,13 @@
         <span class="spacer"></span>
         ${projectDetail && projectDetail.plan_status && projectDetail.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(projectDetail.plan_status)}</span>` : ""}
         ${projectDetail && projectDetail.paused ? `<span class="pill status-Blocked">paused</span>` : ""}
-        ${projectDetail && projectDetail.preview_available ? `<a id="open-app-link" class="btn btn-sm" href="${esc(projectDetail.preview_url)}" target="_blank" rel="noopener" title="Open the project's app preview in a new tab">Open app ↗</a>` : ""}
+        ${previewUrl ? `<a class="btn btn-sm btn-ok preview-link" data-preview-link href="${esc(previewUrl)}" target="_blank" rel="noopener">Open app &#8599;</a>` : ""}
         <button class="btn btn-sm btn-ghost" data-action="refresh-board">Refresh</button>
         ${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-sm btn-ghost" data-action="plan-project">Plan project</button>` : ""}
         ${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-sm btn-ghost" data-action="${projectDetail && projectDetail.paused ? "resume-project" : "pause-project"}">${projectDetail && projectDetail.paused ? "Resume project" : "Pause project"}</button>` : ""}
         <button class="btn btn-sm" data-action="new-card">New card</button>
       </div>
+      ${previewUrl ? `<div class="preview-bar" data-preview-bar><span class="pill preview-pill">App preview</span><a class="preview-url mono" data-preview-url href="${esc(previewUrl)}" target="_blank" rel="noopener">${esc(previewAbs)}</a><button class="btn btn-xs btn-ghost" data-action="copy-preview-url" data-url="${esc(previewAbs)}">Copy link</button></div>` : ""}
       <div class="board-columns">
         ${columns.map((col) => {
           const cards = byStatus[col] || [];
@@ -893,7 +899,7 @@ function openPromoteIdeaProjectForm() {
       <div class="page-head"><h2>Admin</h2><span class="spacer"></span>${isHuman() ? `<button class="btn btn-sm btn-ghost" data-action="demo-data">Load sample data</button>` : ""}</div>
       ${!isHuman() ? `<div class="help" style="margin-bottom:10px">Signed in as ${state.whoami ? esc(state.whoami.handle) : "nobody"} (${state.whoami ? state.whoami.kind : "?"}). Admin actions require a human actor.</div>` : ""}
       <div class="panel"><h3>Projects</h3>
-        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.paused ? `<span class="pill status-Blocked">paused</span>` : ""}${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="pill">autonomy: ${esc(p.autonomy || "semi_auto")}</span><span class="pill">plan ${p.plan_requires_approval ? "approval" : "auto"}</span><span class="pill">merge ${p.merge_requires_approval ? "approval" : "auto"}</span>${p.token_budget ? `<span class="pill" title="Project token budget counts billed tokens: prompt (context re-sent each step) + completion (generated), summed over all attempts.">budget ${fmtNum(p.token_budget)} billed tok</span>` : ""}<span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${p.preview_available ? `<a class="btn btn-xs" href="${esc(p.preview_url)}" target="_blank" rel="noopener" title="Open the project's app preview in a new tab">Open app ↗</a>` : ""} ${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button> <button class="btn btn-xs btn-ghost" data-action="edit-project-policy" data-project-id="${p.id}">Edit policy</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
+        ${projects.length ? projects.map((p) => `<div class="box"><div class="box-head"><b>${esc(p.name)}</b><span class="pill">${esc(p.slug)}</span>${p.paused ? `<span class="pill status-Blocked">paused</span>` : ""}${p.plan_status && p.plan_status !== "unplanned" ? `<span class="pill kind-plan">plan: ${esc(p.plan_status)}</span>` : `<span class="pill">unplanned</span>`}<span class="grow"></span><span class="pill">autonomy: ${esc(p.autonomy || "semi_auto")}</span><span class="pill">plan ${p.plan_requires_approval ? "approval" : "auto"}</span><span class="pill">merge ${p.merge_requires_approval ? "approval" : "auto"}</span>${p.token_budget ? `<span class="pill" title="Project token budget counts billed tokens: prompt (context re-sent each step) + completion (generated), summed over all attempts.">budget ${fmtNum(p.token_budget)} billed tok</span>` : ""}<span class="faint">${p.board_count} boards · ${p.card_count} cards · ${p.open_ideas != null ? p.open_ideas + " open ideas" : ""}</span></div><div class="muted" style="font-size:12.5px">${esc(p.description || "")}</div><div class="faint mono" style="font-size:11.5px;margin-top:4px">repo: ${esc(p.repo_path || p.repo_url || "—")} · branch ${esc(p.base_branch)} · test: ${esc(p.test_command || "—")}</div><div class="row" style="margin-top:6px">${p.preview_available && p.preview_url ? `<a class="btn btn-xs btn-ok preview-link" data-preview-link href="${esc(p.preview_url)}" target="_blank" rel="noopener">Open app &#8599;</a> ` : ""}${(isHuman() || (state.whoami && state.whoami.role === "planner")) ? `<button class="btn btn-xs" data-action="plan-project" data-project-id="${p.id}">Plan project</button> <button class="btn btn-xs btn-ghost" data-action="edit-project-policy" data-project-id="${p.id}">Edit policy</button>` : ""}</div></div>`).join("") : `<div class="empty">No projects.</div>`}
         ${isHuman() ? `<div style="margin-top:8px"><button class="btn btn-sm" data-action="new-project">New project</button> <button class="btn btn-sm btn-ghost" data-action="new-board">New board</button></div>` : ""}
       </div>
       <div class="panel"><h3>Actors</h3>
@@ -1412,6 +1418,12 @@ function openPromoteIdeaProjectForm() {
         case "close-card": closeCard(); return;
         case "close-modal": closeModal(); return;
         case "refresh-board": await renderBoard(); return;
+        case "copy-preview-url": {
+          const url = el.dataset.url || "";
+          try { await navigator.clipboard.writeText(url); } catch (_) { /* clipboard may be unavailable; still confirm the URL below */ }
+          toast("Preview link copied: " + url, "ok");
+          return;
+        }
         case "refresh-status": await renderStatus(); return;
         case "refresh-integrate": await renderIntegrate(); return;
         case "integration-filter": state.integrationFilter = el.dataset.filter || "all"; await renderIntegrate(); return;
