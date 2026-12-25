@@ -65,3 +65,6 @@ Token accounting: UI shows **billed tokens** = prompt tokens (full context re-se
 
 
 Column ordering: epics first within each column; **Done/Cancelled/Promoted** sorted newest-finished first (`updated_at` desc, id desc) so the Done column reflects completion order; **Backlog/Pending/In Progress/Pending Review/Needs Improvement/Blocked** sorted by priority desc, then sort_key/id asc.
+
+
+Markdown rendering: agent-authored prose is rendered with a safe, dependency-free Markdown renderer (`md()` in app.js: HTML is escaped first; supports headings, bold/italic/strikethrough, inline code, fenced code blocks, lists, blockquotes, hr, http(s)/mailto links only). Applied to card/idea descriptions, acceptance criteria, verification instructions, result summaries, attempt summaries, verification evidence, threaded comments (card + idea), and transcript message content.

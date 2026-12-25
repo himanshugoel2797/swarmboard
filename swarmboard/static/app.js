@@ -33,6 +33,64 @@
   function esc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
+  // Safe, dependency-free Markdown renderer for agent-authored prose (comments, summaries, evidence,
+  // descriptions, transcripts). Escapes all HTML first; only http(s)/mailto links are linkified.
+  function md(src) {
+    let text = String(src == null ? "" : src).replace(/\r\n?/g, "\n");
+    if (!text.trim()) return "";
+    const blocks = [];
+    let s = text.replace(/```([^\n`]*)\n([\s\S]*?)```/g, (m, _lang, code) => {
+      blocks.push(`<pre><code>${esc(code.replace(/\n$/, ""))}</code></pre>`);
+      return `\u0000CODE${blocks.length - 1}\u0000`;
+    });
+    s = esc(s);
+    const inlines = [];
+    s = s.replace(/`([^`\n]+)`/g, (m, code) => {
+      inlines.push(`<code>${code}</code>`);
+      return `\u0000INL${inlines.length - 1}\u0000`;
+    });
+    s = s.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+      if (!/^(https?:\/\/|mailto:)/i.test(url)) return label;
+      return `<a href="${url}" target="_blank" rel="noopener">${label}</a>`;
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+    const out = [];
+    let para = [];
+    let list = null;
+    let quote = [];
+    const flushPara = () => { if (para.length) { out.push(`<p>${para.join("<br>")}</p>`); para = []; } };
+    const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+    const flushQuote = () => { if (quote.length) { out.push(`<blockquote>${quote.join("<br>")}</blockquote>`); quote = []; } };
+    for (const rawLine of s.split("\n")) {
+      const codeM = /^\u0000CODE(\d+)\u0000$/.exec(rawLine.trim());
+      if (codeM) { flushPara(); closeList(); flushQuote(); out.push(blocks[Number(codeM[1])] || ""); continue; }
+      if (!rawLine.trim()) { flushPara(); closeList(); flushQuote(); continue; }
+      const h = /^(#{1,6})\s+(.*)$/.exec(rawLine);
+      if (h) { flushPara(); closeList(); flushQuote(); const n = h[1].length; out.push(`<h${n}>${h[2]}</h${n}>`); continue; }
+      if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(rawLine)) { flushPara(); closeList(); flushQuote(); out.push("<hr>"); continue; }
+      const q = /^\s*>\s?(.*)$/.exec(rawLine);
+      if (q) { flushPara(); closeList(); quote.push(q[1]); continue; }
+      const ul = /^\s*[-*+]\s+(.*)$/.exec(rawLine);
+      const ol = /^\s*\d+[.)]\s+(.*)$/.exec(rawLine);
+      if (ul || ol) {
+        flushPara(); flushQuote();
+        const type = ul ? "ul" : "ol";
+        if (list !== type) { closeList(); out.push(`<${type}>`); list = type; }
+        out.push(`<li>${ul ? ul[1] : ol[1]}</li>`);
+        continue;
+      }
+      closeList(); flushQuote();
+      para.push(rawLine);
+    }
+    flushPara(); closeList(); flushQuote();
+    let html = out.join("");
+    html = html.replace(/\u0000INL(\d+)\u0000/g, (m, i) => inlines[Number(i)] || "");
+    html = html.replace(/\u0000CODE(\d+)\u0000/g, (m, i) => blocks[Number(i)] || "");
+    return html;
+  }
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $all(sel, root) { return Array.from((root || document).querySelectorAll(sel)); }
   function timeAgo(ts) {
@@ -416,7 +474,7 @@ function renderIdeaModal() {
   const canPromote = isHuman() || (state.whoami && state.whoami.role === "planner");
   const comments = it.comments || [];
   const commentsHtml = comments.length
-    ? comments.map((x) => `<div class="comment ${x.reply_to ? "reply" : ""}"><div class="comment-head"><b>${esc(x.author ? x.author.handle : "actor")}</b><span>${timeAgo(x.created_at)}</span></div><div class="comment-body">${esc(x.body)}</div></div>`).join("")
+    ? comments.map((x) => `<div class="comment ${x.reply_to ? "reply" : ""}"><div class="comment-head"><b>${esc(x.author ? x.author.handle : "actor")}</b><span>${timeAgo(x.created_at)}</span></div><div class="comment-body">${md(x.body)}</div></div>`).join("")
     : `<div class="empty">No comments yet.</div>`;
   const scopeLabel = it.scope === "project" ? (it.project_id == null ? "new project seed" : "project seed") : "task seed";
   const derivedTasks = (it.promoted_tasks || []).length
@@ -437,7 +495,7 @@ function renderIdeaModal() {
   modal(`Idea #${it.id} — ${it.title}`, `
     <div class="row" style="margin-bottom:8px"><span class="pill kind-idea">${esc(scopeLabel)}</span><span class="pill">${esc(it.status)}</span>${it.project ? `<span class="pill">${esc(it.project.name)}</span>` : ""}<span class="faint" style="font-size:12px">by ${esc(it.author ? it.author.handle : "?")} · ${timeAgo(it.created_at)}</span></div>
     ${actions}${promoted}${derivedTasks}${planCards}
-    <div class="section"><h3>Description</h3><div class="prose">${esc(it.description) || `<span class="faint">No description.</span>`}</div></div>
+    <div class="section"><h3>Description</h3><div class="prose">${md(it.description) || `<span class="faint">No description.</span>`}</div></div>
     <div class="section"><h3>Discussion (${comments.length})</h3>${commentsHtml}
       <div class="field" style="margin-top:8px"><textarea id="idea-comment-body" placeholder="Add a comment…"></textarea></div>
       <div class="row" style="margin-top:6px"><span class="grow"></span><button class="btn btn-sm" data-action="idea-comment">Post comment</button></div>
@@ -1064,13 +1122,13 @@ function openPromoteIdeaProjectForm() {
     const lin = lineageOf(c);
     const v = c.verification || {};
     const vBox = (c.verifications || []).length
-      ? `<div class="list">${c.verifications.slice().reverse().map((x) => `<div class="box"><div class="box-head"><span class="pill ${x.result === "verified" ? "status-Done" : (x.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(x.result)}</span><b>${esc(x.reviewer ? x.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(x.created_at)}</span></div><div class="prose">${esc(x.evidence)}</div></div>`).join("")}</div>`
+      ? `<div class="list">${c.verifications.slice().reverse().map((x) => `<div class="box"><div class="box-head"><span class="pill ${x.result === "verified" ? "status-Done" : (x.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(x.result)}</span><b>${esc(x.reviewer ? x.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${timeAgo(x.created_at)}</span></div><div class="prose">${md(x.evidence)}</div></div>`).join("")}</div>`
       : `<span class="faint">No verification outcomes yet.</span>`;
     return `
-      <div class="section"><h3>Description</h3><div class="prose">${esc(c.description) || `<span class="faint">No description.</span>`}</div></div>
-      <div class="section"><h3>Acceptance criteria</h3><div class="prose">${esc(c.acceptance_criteria) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
-      <div class="section"><h3>Verification instructions</h3><div class="prose">${esc(c.verification_instructions) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
-      ${c.result_summary ? `<div class="section"><h3>Result summary</h3><div class="prose">${esc(c.result_summary)}</div></div>` : ""}
+      <div class="section"><h3>Description</h3><div class="prose">${md(c.description) || `<span class="faint">No description.</span>`}</div></div>
+      <div class="section"><h3>Acceptance criteria</h3><div class="prose">${md(c.acceptance_criteria) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
+      <div class="section"><h3>Verification instructions</h3><div class="prose">${md(c.verification_instructions) || `<span class="faint">Missing (required before Pending).</span>`}</div></div>
+      ${c.result_summary ? `<div class="section"><h3>Result summary</h3><div class="prose">${md(c.result_summary)}</div></div>` : ""}
       <div class="section"><h3>Provenance</h3>
         <dl class="kv">
           <dt>Card origin</dt><dd>${lineageChips(lin) || `<span class="faint">created directly</span>`}</dd>
@@ -1171,7 +1229,7 @@ function openPromoteIdeaProjectForm() {
           return `<div class="box prov-attempt">
             <div class="box-head"><span class="pill">${esc(a.kind)}</span><b>Attempt #${a.id}</b><span class="pill ${a.status === "succeeded" ? "status-Done" : (a.status === "failed" ? "status-Blocked" : "")}">${esc(a.status)}</span><span class="muted" style="font-size:12px">${esc(a.actor ? a.actor.handle : "actor #" + a.actor_id)}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtTime(a.started_at)}${a.ended_at ? " → " + fmtTime(a.ended_at) : ""}</span></div>
             <div class="prov-meta">${a.model ? `model <b>${esc(a.model)}</b> · ` : ""}${a.session_id ? `session <span class="mono">${esc(a.session_id)}</span> · ` : ""}<span title="prompt tokens are the full context re-sent every step (parallel prefill); completion tokens are generated">${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} billed tokens (${fmtNum(a.prompt_tokens || 0)} prompt + ${fmtNum(a.completion_tokens || 0)} generated)</span> · $${Number(a.cost_usd || 0).toFixed(4)}${a.steps ? ` · ${a.steps} steps` : ""}${a.parent_attempt_id ? ` · resumed from #${a.parent_attempt_id}` : ""}</div>
-            ${a.summary ? `<div class="prose" style="margin-top:4px">${esc(a.summary)}</div>` : ""}
+            ${a.summary ? `<div class="prose" style="margin-top:4px">${md(a.summary)}</div>` : ""}
             ${a.error ? `<div style="color:var(--danger);font-size:12px;margin-top:4px">error: ${esc(a.error)}</div>` : ""}
             <div class="row" style="margin-top:6px">
               ${tr ? `<button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button>` : `<span class="faint" style="font-size:12px">no transcript uploaded</span>`}
@@ -1183,8 +1241,8 @@ function openPromoteIdeaProjectForm() {
 
     const reviewBody = (verifications.length || reviewAttempts.length)
       ? `<div class="list">
-          ${verifications.map((v) => `<div class="box prov-verify"><div class="box-head"><span class="pill ${v.result === "verified" ? "status-Done" : (v.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(v.result)}</span><b>${esc(v.reviewer ? v.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtTime(v.created_at)}</span></div><div class="prose">${esc(v.evidence || "")}</div></div>`).join("")}
-          ${reviewAttempts.map((a) => `<div class="box"><div class="box-head"><span class="pill">review</span><b>Attempt #${a.id}</b><span class="pill ${a.status === "verified" ? "status-Done" : (a.status === "needs_improvement" ? "status-NeedsImprovement" : "")}">${esc(a.status)}</span><span class="muted" style="font-size:12px">${esc(a.actor ? a.actor.handle : "actor #" + a.actor_id)}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} billed tok (${fmtNum(a.completion_tokens || 0)} generated)${a.steps ? " · " + a.steps + " steps" : ""}</span></div>${a.summary ? `<div class="prose">${esc(a.summary)}</div>` : ""}${(a.transcript_artifacts || [])[0] ? `<div class="row" style="margin-top:5px"><button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button></div>` : ""}</div>`).join("")}
+          ${verifications.map((v) => `<div class="box prov-verify"><div class="box-head"><span class="pill ${v.result === "verified" ? "status-Done" : (v.result === "override" ? "status-Promoted" : "status-NeedsImprovement")}">${esc(v.result)}</span><b>${esc(v.reviewer ? v.reviewer.handle : "reviewer")}</b><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtTime(v.created_at)}</span></div><div class="prose">${md(v.evidence || "")}</div></div>`).join("")}
+          ${reviewAttempts.map((a) => `<div class="box"><div class="box-head"><span class="pill">review</span><b>Attempt #${a.id}</b><span class="pill ${a.status === "verified" ? "status-Done" : (a.status === "needs_improvement" ? "status-NeedsImprovement" : "")}">${esc(a.status)}</span><span class="muted" style="font-size:12px">${esc(a.actor ? a.actor.handle : "actor #" + a.actor_id)}</span><span class="grow"></span><span class="faint" style="font-size:11.5px">${fmtNum((a.prompt_tokens || 0) + (a.completion_tokens || 0))} billed tok (${fmtNum(a.completion_tokens || 0)} generated)${a.steps ? " · " + a.steps + " steps" : ""}</span></div>${a.summary ? `<div class="prose">${md(a.summary)}</div>` : ""}${(a.transcript_artifacts || [])[0] ? `<div class="row" style="margin-top:5px"><button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button></div>` : ""}</div>`).join("")}
         </div>`
       : `<span class="faint">Not reviewed yet.</span>`;
 
@@ -1224,7 +1282,7 @@ function openPromoteIdeaProjectForm() {
     const renderOne = (x, depth) => `
       <div class="comment ${depth ? "reply" : ""}">
         <div class="comment-head"><b>${esc(x.author ? x.author.handle : "actor")}</b><span>${timeAgo(x.created_at)}</span><span class="grow"></span><button class="btn btn-xs btn-ghost" data-action="reply-comment" data-id="${x.id}">Reply</button></div>
-        <div class="comment-body">${esc(x.body)}</div>
+        <div class="comment-body">${md(x.body)}</div>
         ${childrenOf(x.id).map((ch) => renderOne(ch, depth + 1)).join("")}
       </div>`;
     return `
@@ -1261,7 +1319,7 @@ function openPromoteIdeaProjectForm() {
           ${a.steps ? `<span>${a.steps} steps</span>` : ""}
           ${a.parent_attempt_id ? `<span>resumed from #${a.parent_attempt_id}</span>` : ""}
         </div>
-        ${a.summary ? `<div class="prose" style="margin-bottom:6px">${esc(a.summary)}</div>` : ""}
+        ${a.summary ? `<div class="prose" style="margin-bottom:6px">${md(a.summary)}</div>` : ""}
         ${a.error ? `<div class="faint" style="color:var(--danger);font-size:12.5px;margin-bottom:6px">error: ${esc(a.error)}</div>` : ""}
         <div class="row">
           ${tr ? `<button class="btn btn-xs" data-action="view-transcript" data-attempt-id="${a.id}">View transcript</button> <a class="btn btn-xs btn-ghost" href="/api/artifacts/${tr.id}/download" target="_blank" rel="noopener">Download JSONL</a>` : `<span class="faint" style="font-size:12px">no transcript uploaded</span>`}
@@ -1333,7 +1391,7 @@ function openPromoteIdeaProjectForm() {
       return `<div class="transcript-entry type-meta"><div class="te-head"><span class="te-role tool">meta</span><span class="faint">schema v${e.schema_version}</span></div><div class="te-body">${esc(JSON.stringify(e, null, 1))}</div></div>`;
     }
     if (t === "message") {
-      return `<div class="transcript-entry type-message"><div class="te-head"><span class="te-role ${esc(e.role)}">${esc(e.role)}</span></div><div class="te-body">${esc(e.content || "")}</div></div>`;
+      return `<div class="transcript-entry type-message"><div class="te-head"><span class="te-role ${esc(e.role)}">${esc(e.role)}</span></div><div class="te-body md">${md(e.content || "")}</div></div>`;
     }
     if (t === "tool_call") {
       return `<div class="transcript-entry type-tool_call"><div class="te-head"><span class="te-role tool">tool call</span><b>${esc(e.name || "")}</b><span class="faint mono">${esc(e.id || "")}</span></div><div class="te-body">${esc(JSON.stringify(e.arguments || {}, null, 1))}</div></div>`;
