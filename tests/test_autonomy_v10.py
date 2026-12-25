@@ -75,22 +75,19 @@ class AutonomyPolicyTest(unittest.TestCase):
         self.assertTrue(ok2, out2)
         self.assertEqual(_json.loads(out2)["status"], "Pending")
 
-    def test_project_token_budget_exhausted_blocks_claims_and_surfaces_attention(self):
+    def test_project_token_budget_is_not_enforced_and_creates_no_attention(self):
+        # Cumulative prompt+completion totals are not a meaningful budget (prompt context is re-sent/cached);
+        # the legacy token_budget field must not block claims or create attention items.
         proj = service.create_project(self.conn, self.op, "Budget", autonomy="auto", token_budget=100)
         board = service.create_board(self.conn, self.op, proj["id"], "Main")
         t1 = service.create_card(self.conn, self.op, board["id"], "T1", acceptance_criteria="a", verification_instructions="v", status="Pending")
         t2 = service.create_card(self.conn, self.op, board["id"], "T2", acceptance_criteria="a", verification_instructions="v", status="Pending")
         c = service.claim_card(self.conn, self.b1, t1["id"])
         service.finish_attempt(self.conn, self.b1, c["attempt"]["id"], "succeeded", summary="ok", prompt_tokens=80, completion_tokens=30)
-        with self.assertRaises(service.ApiError) as ctx:
-            service.claim_card(self.conn, self.b1, t2["id"])
-        self.assertEqual(ctx.exception.code, "budget_exhausted")
-        att = service.get_attention(self.conn)
-        self.assertTrue(any(i["type"] == "project_budget_exhausted" and i["project_id"] == proj["id"] for i in att["items"]))
-        # raising budget unblocks
-        service.update_project(self.conn, self.op, proj["id"], {"token_budget": 1000})
         c2 = service.claim_card(self.conn, self.b1, t2["id"])
         self.assertEqual(c2["card"]["status"], "In Progress")
+        att = service.get_attention(self.conn)
+        self.assertFalse(any(i["type"] == "project_budget_exhausted" for i in att["items"]))
 
     def test_project_quarantine_threshold_respected(self):
         proj = service.create_project(self.conn, self.op, "Q", autonomy="auto", max_work_attempts=2)

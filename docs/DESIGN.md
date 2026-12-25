@@ -96,10 +96,10 @@ Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`
 - Token counts come from the upstream OpenAI-compatible `usage` block on each model call and are **summed over every call in an attempt** (and across attempts for project budgets).
   - `prompt_tokens` = **billed input**: the full conversation context (system prompt, tool schemas, history) is re-sent on every step, so this accumulates quickly (~50k per step in a long builder attempt). It is processed by parallel prefill, not sequential generation, so it does not imply hours of generation.
   - `completion_tokens` = **generated output**: the actual model output tokens across all steps (~100-300 per step).
-- Budgets: there is **no billed/prompt-token cap** in the agent loop (the old per-attempt `max_tokens` billed cap was removed — cumulative prompt tokens are dominated by repeated context re-sends and killed legitimate long attempts). Attempt length is bounded by `max_steps` and wall-clock `max_attempt_seconds`.
-  - `max_completion_tokens` (default 500,000; per-attempt, configurable per worker/`agents.max_completion_tokens`; `0` = unlimited) caps **generated tokens only** (`completion_tokens`), independent of prompt/prefill volume. Failure message: `attempt completion token budget exceeded (...)`.
-  - Project-level `token_budget` remains an optional policy cap (default `0` = unlimited); it sums prompt+completion over attempts in the project.
-- UI shows token usage split into prompt (billed input, re-sent context) and generated (completion) tokens for accounting; only generated tokens have a per-attempt budget.
+- Budgets: there is **no prompt-token cap** in the agent loop (the old per-attempt `max_tokens` cumulative prompt+completion cap was removed — cumulative prompt tokens are repeated/cached context and are not a meaningful work or cost metric). Attempt length is bounded by `max_steps` and wall-clock `max_attempt_seconds`.
+  - `max_completion_tokens` (default 500,000; per-attempt, configurable per worker/`agents.max_completion_tokens`; `0` = unlimited) caps **generated tokens only** (`completion_tokens`). Failure message: `attempt completion token budget exceeded (...)`.
+  - The legacy project `token_budget` column/API field is accepted for backwards compatibility but is **not enforced** and creates no attention items; the UI no longer exposes it.
+- UI shows **generated tokens** (completion output) and steps per attempt; cumulative prompt-token totals are intentionally not displayed or summed as a budget metric (models use prompt caching, and repeated context re-sends make the cumulative number meaningless). Raw usage rows remain in the DB for debugging/cost only.
 
 ## Reasoning effort per stage
 

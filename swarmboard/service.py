@@ -1982,14 +1982,6 @@ def claim_card(
         project = _get_project_row(conn, int(board["project_id"]))
         if int(project["paused"] or 0) == 1:
             raise ApiError(409, "project_paused", f"project '{project['name']}' is paused; resume it before claiming work")
-        budget = int(project["token_budget"] or 0)
-        if budget > 0:
-            spent = int(conn.execute(
-                """SELECT COALESCE(SUM(a.prompt_tokens + a.completion_tokens),0) FROM attempts a JOIN cards c ON c.id=a.card_id JOIN boards b ON b.id=c.board_id WHERE b.project_id=?""",
-                (int(project["id"]),),
-            ).fetchone()[0])
-            if spent >= budget:
-                raise ApiError(409, "budget_exhausted", f"project '{project['name']}' token budget exhausted ({spent}/{budget}); raise token_budget to continue")
         _check_wip(conn, board, "In Progress", exclude_card_id=card_id)
         _expire_running_attempts(conn, card_id, ("work",), now)
         token = _new_token("sbclaim_")
@@ -3307,13 +3299,6 @@ def get_attention(conn: sqlite3.Connection, *, include_acked: bool = True) -> di
     rows = conn.execute("SELECT * FROM projects WHERE COALESCE(paused,0)=1 ORDER BY updated_at DESC").fetchall()
     for r in rows:
         items.append({"type": "project_paused", "severity": "low", "project_id": int(r["id"]), "title": r["name"], "detail": "project paused by human", "updated_at": r["updated_at"]})
-    for r in conn.execute("SELECT * FROM projects WHERE COALESCE(token_budget,0) > 0").fetchall():
-        spent = int(conn.execute(
-            "SELECT COALESCE(SUM(a.prompt_tokens + a.completion_tokens),0) FROM attempts a JOIN cards c ON c.id=a.card_id JOIN boards b ON b.id=c.board_id WHERE b.project_id=?",
-            (int(r["id"]),),
-        ).fetchone()[0])
-        if spent >= int(r["token_budget"]):
-            items.append({"type": "project_budget_exhausted", "severity": "high", "project_id": int(r["id"]), "title": r["name"], "detail": f"token budget exhausted ({spent}/{int(r['token_budget'])})", "updated_at": r["updated_at"]})
     acks: dict[str, sqlite3.Row] = {}
     try:
         for a in conn.execute("SELECT aa.*, ac.handle AS acked_by_handle FROM attention_acks aa LEFT JOIN actors ac ON ac.id=aa.acked_by").fetchall():

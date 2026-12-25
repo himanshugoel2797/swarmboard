@@ -53,7 +53,7 @@ No fake data: stats/proxy/status/transcript viewer read live server state; trans
 - **Playwright coverage**: `tests/test_ui_idea_provenance.py` (desktop + mobile) covers the Integrate lineage chips + sibling pill, the Provenance sibling derived-task list, and the Ideas modal derived-tasks list / Split-Plan actions.
 
 
-Token accounting: UI shows **billed tokens** = prompt tokens (full context re-sent every step, parallel prefill) + completion tokens (generated), summed over all model calls, with the prompt/generated split on the Status page, card drawer Attempts/Cost, attempt metadata, and transcript viewer. Per-attempt generation is capped by `max_completion_tokens` (generated tokens only); there is no per-attempt billed/prompt-token budget. Project-level token_budget (optional, default 0 = unlimited) sums prompt+completion over attempts.
+Token accounting: the UI shows **generated tokens** (model completion output) and steps — cumulative prompt-token totals are NOT shown or used as budgets, because prompt context is re-sent/cached across calls and the cumulative sum is not a meaningful metric. Per-attempt generation is capped by `max_completion_tokens` (generated tokens only); there is no per-attempt prompt-token budget, and the legacy project `token_budget` field is not enforced or exposed in the UI.
 
 ### Project result access (app preview links)
 

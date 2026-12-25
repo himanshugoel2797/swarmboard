@@ -93,15 +93,7 @@ class NotifyAttentionTest(unittest.TestCase):
         self.p_blocked, b1 = self._project("Blocked Project", "ntfy")
         self.c_blocked = self._card(b1, "Blocked card SECRET_TOKEN=supersecret123")
         self.conn.execute("UPDATE cards SET status='Blocked' WHERE id=?", (self.c_blocked["id"],))
-        # high-severity budget exhausted in notify=ntfy project
-        self.p_budget, b2 = self._project("Budget Project", "ntfy")
-        service.update_project(self.conn, self.op, self.p_budget["id"], {"token_budget": 10})
-        self.c_budget = self._card(b2, "Budget card")
         now = db.now()
-        self.conn.execute(
-            "INSERT INTO attempts (card_id, actor_id, kind, status, started_at, created_at, prompt_tokens, completion_tokens) VALUES (?,?,?,?,?,?,?,?)",
-            (self.c_budget["id"], self.agent["id"], "work", "succeeded", now, now, 8, 5),
-        )
         # high-severity integration problem in notify=ntfy project
         self.p_integ, b3 = self._project("Integ Project", "ntfy")
         self.c_integ = self._card(b3, "Integ card")
@@ -134,10 +126,9 @@ class NotifyAttentionTest(unittest.TestCase):
         self.assertTrue(all("key" in it and "acked" in it for it in att["items"]))
         digest = notify.compute_attention_digest(self.conn)
         kinds = sorted(it["kind"] for it in digest["items"])
-        self.assertEqual(kinds, ["blocked_card", "integration_problem", "project_budget_exhausted"], digest)
+        self.assertEqual(kinds, ["blocked_card", "integration_problem"], digest)
         dkeys = {it["key"] for it in digest["items"]}
         self.assertIn(f"blocked_card:card:{self.c_blocked['id']}", dkeys)
-        self.assertIn(f"project_budget_exhausted:project:{self.p_budget['id']}", dkeys)
         self.assertIn(f"integration_problem:integration:{self.integ_id}:conflict", dkeys)
         self.assertNotIn(f"needs_improvement:card:{self.c_medium['id']}", dkeys)
         self.assertNotIn(f"blocked_card:card:{self.c_none['id']}", dkeys)
@@ -146,13 +137,13 @@ class NotifyAttentionTest(unittest.TestCase):
         service.ack_attention(self.conn, self.op, f"blocked_card:card:{self.c_blocked['id']}", "looking into it")
         digest2 = notify.compute_attention_digest(self.conn)
         self.assertNotIn(f"blocked_card:card:{self.c_blocked['id']}", {it["key"] for it in digest2["items"]})
-        self.assertEqual(digest2["count"], 2)
+        self.assertEqual(digest2["count"], 1)
 
     def test_disabled_config_sends_nothing(self):
         cfg = {"notifications": {"enabled": False, "ntfy_url": f"http://127.0.0.1:{self.ntfy_port}", "topic": "ai_agent"}}
         res = notify.send_pending_notifications(self.conn, cfg)
         self.assertEqual((res["sent"], res["failed"]), (0, 0))
-        self.assertEqual(res["skipped"], 3)
+        self.assertEqual(res["skipped"], 2)
         self.assertEqual(self.rec.requests, [])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 0)
         # enabled but no URL also sends nothing
@@ -162,10 +153,10 @@ class NotifyAttentionTest(unittest.TestCase):
 
     def test_send_posts_to_ntfy_with_safe_title_body_and_dedupes(self):
         res = notify.send_pending_notifications(self.conn, self.cfg)
-        self.assertEqual((res["sent"], res["failed"], res["deduped"]), (3, 0, 0), res)
+        self.assertEqual((res["sent"], res["failed"], res["deduped"]), (2, 0, 0), res)
         with self.rec.lock:
             reqs = list(self.rec.requests)
-        self.assertEqual(len(reqs), 3)
+        self.assertEqual(len(reqs), 2)
         host = socket.gethostname()
         for r in reqs:
             self.assertEqual(r["path"], "/ai_agent")
@@ -178,22 +169,22 @@ class NotifyAttentionTest(unittest.TestCase):
         self.assertIn("Blocked card", bodies)
         self.assertIn("Blocked Project", bodies)
         rows = self.conn.execute("SELECT key, status, sent_at, title, body FROM notifications ORDER BY id").fetchall()
-        self.assertEqual([r["status"] for r in rows], ["sent", "sent", "sent"])
+        self.assertEqual([r["status"] for r in rows], ["sent", "sent"])
         self.assertTrue(all(r["sent_at"] is not None for r in rows))
         # dedupe: second call sends nothing and makes no HTTP requests
         res2 = notify.send_pending_notifications(self.conn, self.cfg)
-        self.assertEqual((res2["sent"], res2["deduped"]), (0, 3), res2)
+        self.assertEqual((res2["sent"], res2["deduped"]), (0, 2), res2)
         with self.rec.lock:
-            self.assertEqual(len(self.rec.requests), 3)
+            self.assertEqual(len(self.rec.requests), 2)
 
     def test_min_interval_and_max_per_hour_rate_limits(self):
         cfg = {"notifications": dict(self.cfg["notifications"], min_interval_seconds=3600, max_per_hour=10)}
         t0 = 1_800_000_000.0
         r1 = notify.send_pending_notifications(self.conn, cfg, now=t0)
-        self.assertEqual((r1["sent"], r1["rate_limited"]), (1, 2), r1)
+        self.assertEqual((r1["sent"], r1["rate_limited"]), (1, 1), r1)
         r2 = notify.send_pending_notifications(self.conn, cfg, now=t0 + 10)
         self.assertEqual(r2["sent"], 0)
-        self.assertEqual(r2["rate_limited"], 2)
+        self.assertEqual(r2["rate_limited"], 1)
         self.assertEqual(r2["deduped"], 1)
         with self.rec.lock:
             self.assertEqual(len(self.rec.requests), 1)
@@ -205,10 +196,10 @@ class NotifyAttentionTest(unittest.TestCase):
         cfg2 = {"notifications": dict(self.cfg["notifications"], min_interval_seconds=0, max_per_hour=2)}
         t1 = 1_800_100_000.0
         r4 = notify.send_pending_notifications(self.conn, cfg2, now=t1)
-        self.assertEqual((r4["sent"], r4["rate_limited"]), (2, 1), r4)
+        self.assertEqual((r4["sent"], r4["rate_limited"]), (2, 0), r4)
         r5 = notify.send_pending_notifications(self.conn, cfg2, now=t1 + 1)
         self.assertEqual(r5["sent"], 0)
-        self.assertEqual(r5["rate_limited"], 1)
+        self.assertEqual(r5["rate_limited"], 0)
         self.assertEqual(r5["deduped"], 2)
         with self.rec.lock:
             self.assertEqual(len(self.rec.requests), 2)
@@ -222,7 +213,7 @@ class NotifyAttentionTest(unittest.TestCase):
         cfg = {"notifications": dict(self.cfg["notifications"], ntfy_url=f"http://127.0.0.1:{port}", min_interval_seconds=0)}
         res = notify.send_pending_notifications(self.conn, cfg)
         self.assertEqual(res["sent"], 0)
-        self.assertEqual(res["failed"], 3)
+        self.assertEqual(res["failed"], 2)
         rows = self.conn.execute("SELECT status, error FROM notifications").fetchall()
         self.assertTrue(all(r["status"] == "failed" and r["error"] for r in rows), [dict(r) for r in rows])
 
@@ -350,7 +341,7 @@ class NotifyAttentionTest(unittest.TestCase):
         out = json.loads(buf.getvalue())
         self.assertTrue(out["dry_run"])
         self.assertTrue(out["enabled"])
-        self.assertEqual((out["eligible"], out["sent"], out["failed"]), (3, 3, 0), out)
+        self.assertEqual((out["eligible"], out["sent"], out["failed"]), (2, 2, 0), out)
         self.assertEqual(self.rec.requests, [])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 0)
         # 2) real delivery to local fake endpoint using the same config
@@ -359,10 +350,10 @@ class NotifyAttentionTest(unittest.TestCase):
             rc2 = cli.main(["notify", *base_args])
         self.assertEqual(rc2, 0)
         out2 = json.loads(buf2.getvalue())
-        self.assertEqual((out2["sent"], out2["failed"], out2["deduped"]), (3, 0, 0), out2)
+        self.assertEqual((out2["sent"], out2["failed"], out2["deduped"]), (2, 0, 0), out2)
         with self.rec.lock:
             reqs = list(self.rec.requests)
-        self.assertEqual(len(reqs), 3)
+        self.assertEqual(len(reqs), 2)
         host = socket.gethostname()
         for r in reqs:
             self.assertEqual(r["path"], "/ai_agent")
@@ -371,16 +362,16 @@ class NotifyAttentionTest(unittest.TestCase):
             self.assertNotIn("supersecret123", r["body"])
             self.assertNotIn("SECRET_TOKEN", r["body"])
         rows = self.conn.execute("SELECT status FROM notifications").fetchall()
-        self.assertEqual([r["status"] for r in rows], ["sent", "sent", "sent"])
+        self.assertEqual([r["status"] for r in rows], ["sent", "sent"])
         # 3) rerun is deduped and makes no further HTTP calls
         buf3 = io.StringIO()
         with redirect_stdout(buf3):
             rc3 = cli.main(["notify", *base_args])
         self.assertEqual(rc3, 0)
         out3 = json.loads(buf3.getvalue())
-        self.assertEqual((out3["sent"], out3["deduped"]), (0, 3), out3)
+        self.assertEqual((out3["sent"], out3["deduped"]), (0, 2), out3)
         with self.rec.lock:
-            self.assertEqual(len(self.rec.requests), 3)
+            self.assertEqual(len(self.rec.requests), 2)
 
     def test_cli_notify_dry_run_and_dispatch_loop(self):
         cfg_path = os.path.join(self.tmp.name, "cfg.json")
@@ -392,8 +383,8 @@ class NotifyAttentionTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         out = json.loads(buf.getvalue())
         self.assertTrue(out["dry_run"])
-        self.assertEqual(out["eligible"], 3)
-        self.assertEqual(out["sent"], 3)  # would-send count
+        self.assertEqual(out["eligible"], 2)
+        self.assertEqual(out["sent"], 2)  # would-send count
         self.assertEqual(self.rec.requests, [])
         # dispatcher periodic loop sends on its own
         stop = threading.Event()
@@ -403,11 +394,11 @@ class NotifyAttentionTest(unittest.TestCase):
             deadline = time.time() + 5
             while time.time() < deadline:
                 with self.rec.lock:
-                    if len(self.rec.requests) >= 3:
+                    if len(self.rec.requests) >= 2:
                         break
                 time.sleep(0.05)
             with self.rec.lock:
-                self.assertEqual(len(self.rec.requests), 3)
+                self.assertEqual(len(self.rec.requests), 2)
         finally:
             stop.set()
             t.join(timeout=3)
