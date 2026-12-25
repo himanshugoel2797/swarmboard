@@ -2571,6 +2571,52 @@ def get_attempt_transcript(conn: sqlite3.Connection, attempt_id: int, storage_di
     }
 
 
+def save_context_checkpoint(
+    conn: sqlite3.Connection,
+    actor: sqlite3.Row,
+    card_id: int,
+    *,
+    summary: str,
+    entries: list[dict[str, Any]] | None = None,
+    session_id: str | None = None,
+    transcript_artifact_id: int | None = None,
+) -> dict[str, Any]:
+    """Persist the compacted context checkpoint for (card, builder actor) so Needs Improvement resumes with context."""
+    with db.transaction(conn):
+        _get_card_row(conn, int(card_id))
+        conn.execute(
+            """INSERT INTO context_checkpoints (card_id, actor_id, session_id, summary, entries, transcript_artifact_id, updated_at)
+               VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(card_id, actor_id) DO UPDATE SET
+                 session_id=excluded.session_id, summary=excluded.summary, entries=excluded.entries,
+                 transcript_artifact_id=excluded.transcript_artifact_id, updated_at=excluded.updated_at""",
+            (int(card_id), int(actor["id"]), session_id, str(summary or ""), db.json_dump(list(entries or [])), transcript_artifact_id, db.now()),
+        )
+        _log_event(
+            conn,
+            card_id=int(card_id),
+            actor_id=actor["id"],
+            type_="checkpoint_saved",
+            payload={"entries": len(entries or []), "summary_chars": len(str(summary or "")), "session_id": session_id, "transcript_artifact_id": transcript_artifact_id},
+        )
+    return get_context_checkpoint(conn, card_id, int(actor["id"])) or {}
+
+
+def get_context_checkpoint(conn: sqlite3.Connection, card_id: int, actor_id: int) -> dict[str, Any] | None:
+    row = conn.execute("SELECT * FROM context_checkpoints WHERE card_id=? AND actor_id=?", (int(card_id), int(actor_id))).fetchone()
+    if row is None:
+        return None
+    return {
+        "card_id": int(row["card_id"]),
+        "actor_id": int(row["actor_id"]),
+        "session_id": row["session_id"],
+        "summary": row["summary"] or "",
+        "entries": db.json_load(row["entries"], []),
+        "transcript_artifact_id": row["transcript_artifact_id"],
+        "updated_at": row["updated_at"],
+    }
+
+
 def finish_attempt(
     conn: sqlite3.Connection,
     actor: sqlite3.Row,

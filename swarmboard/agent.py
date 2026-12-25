@@ -17,6 +17,7 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -289,6 +290,216 @@ class AgentRuntime:
                     continue
         return uploaded
 
+    # -- trusted project commands / diff manifest / checkpoints ------------
+    def _run_project_command(self, label: str, cmd: str, workspace: str) -> dict[str, Any]:
+        timeout = min(float(self.cfg.sandbox.default_timeout_seconds or 300), 300.0)
+        try:
+            r = sandbox.run_shell(cmd, workspace, timeout=timeout, config=self.cfg.sandbox)
+            out_txt = (r.get("stdout") or "") + ("\n" + r.get("stderr") if r.get("stderr") else "")
+            return {
+                "label": label,
+                "command": cmd,
+                "ran": True,
+                "ok": bool(r.get("ok")),
+                "exit_code": r.get("exit_code"),
+                "timed_out": bool(r.get("timed_out")),
+                "output": out_txt[:8000],
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "label": label,
+                "command": cmd,
+                "ran": True,
+                "ok": False,
+                "exit_code": None,
+                "timed_out": False,
+                "output": f"failed to run: {type(exc).__name__}: {str(exc)[:300]}",
+            }
+
+    def _run_trusted_checks(self, project_info: dict[str, Any], workspace: str, *, include_tests: bool) -> list[dict[str, Any]]:
+        """Run trusted project commands (setup always; test/lint for reviewers) in the workspace."""
+        labels = [("setup_command", "setup_command")]
+        if include_tests:
+            labels += [("test_command", "test_command"), ("lint_command", "lint_command")]
+        results: list[dict[str, Any]] = []
+        for label, key in labels:
+            cmd = str(project_info.get(key) or "").strip()
+            if not cmd:
+                continue
+            results.append(self._run_project_command(label, cmd, workspace))
+        return results
+
+    @staticmethod
+    def _format_trusted_checks(results: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for r in results:
+            parts.append(
+                f"[{r['label']}: {r['command']}] exit_code={r.get('exit_code')} ok={r.get('ok')} timed_out={r.get('timed_out')}\n{str(r.get('output') or '')[:4000]}"
+            )
+        return "\n\n".join(parts)
+
+    def _persist_trusted_checks(self, results: list[dict[str, Any]], attempt_id: int, secrets: list[str]) -> None:
+        for r in results:
+            try:
+                text = transcript_mod.redact_text(
+                    f"[{r['label']}: {r['command']}] exit_code={r.get('exit_code')} ok={r.get('ok')} timed_out={r.get('timed_out')}\n{str(r.get('output') or '')}",
+                    secrets,
+                )
+                service.upload_artifact(
+                    self.conn, self.actor, attempt_id, f"trusted-{r['label']}.log", "text/plain", text.encode("utf-8"), self.storage_dir, kind="log"
+                )
+            except Exception:
+                pass
+        try:
+            service.append_attempt_event(
+                self.conn,
+                self.actor,
+                attempt_id,
+                "trusted_checks",
+                {"checks": [{"label": r["label"], "command": r["command"], "ok": bool(r.get("ok")), "exit_code": r.get("exit_code"), "timed_out": bool(r.get("timed_out"))} for r in results]},
+            )
+        except Exception:
+            pass
+
+    def _checkpoint_messages(self, checkpoint: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+        summary = str(checkpoint.get("summary") or "").strip()
+        entries = [e for e in (checkpoint.get("entries") or []) if isinstance(e, dict) and not (e.get("type") == "message" and e.get("role") == "system")]
+        msgs: list[dict[str, Any]] = []
+        if summary:
+            msgs.append({"role": "system", "content": "[Previous attempt context checkpoint]\n" + summary})
+        if entries:
+            try:
+                msgs.extend(compaction.context_messages({"entries": entries}))
+            except Exception:
+                pass
+        return msgs, summary
+
+    def _save_checkpoint(
+        self,
+        card_id: int,
+        attempt_id: int,
+        *,
+        summary: str,
+        context_entries: list[dict[str, Any]],
+        compacted_entries: list[dict[str, Any]] | None,
+        compaction_summary: str,
+        session_id: str | None,
+        transcript_artifact_id: int | None,
+    ) -> None:
+        try:
+            parts: list[str] = []
+            if compaction_summary.strip():
+                parts.append("Earlier context summary: " + compaction_summary.strip()[:2500])
+            try:
+                parts.append("Prior transcript digest: " + compaction.deterministic_summary(context_entries, max_chars=2500))
+            except Exception:
+                pass
+            if summary.strip():
+                parts.append("Last attempt result: " + summary.strip()[:1000])
+            ck_summary = "\n".join(p for p in parts if p)[:6000]
+            # Only store explicit post-compaction entries (bounded, valid tool-call pairs); otherwise rely on summary.
+            entries = list(compacted_entries or [])
+            service.save_context_checkpoint(
+                self.conn,
+                self.actor,
+                int(card_id),
+                summary=ck_summary,
+                entries=entries,
+                session_id=session_id,
+                transcript_artifact_id=transcript_artifact_id,
+            )
+        except Exception:
+            pass
+
+    def _changed_files_manifest(self, ws: str) -> dict[str, Any] | None:
+        try:
+            base = subprocess.run(["git", "-C", ws, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+            base_commit = base.stdout.strip() if base.returncode == 0 else ""
+            ns = subprocess.run(["git", "-C", ws, "diff", "--cached", "--name-status", "-z"], capture_output=True, timeout=30)
+            if ns.returncode != 0:
+                return None
+            stats: dict[str, dict[str, Any]] = {}
+            num = subprocess.run(["git", "-C", ws, "diff", "--cached", "--numstat", "-z"], capture_output=True, timeout=30)
+            if num.returncode == 0 and num.stdout:
+                tokens = num.stdout.split(b"\0")
+                i = 0
+                while i < len(tokens):
+                    tok = tokens[i]
+                    if not tok:
+                        i += 1
+                        continue
+                    parts = tok.split(b"\t", 2)
+                    if len(parts) < 3:
+                        i += 1
+                        continue
+                    a, d, path = parts
+                    if path == b"" and i + 2 < len(tokens):
+                        p = tokens[i + 2].decode("utf-8", errors="replace")
+                        i += 3
+                    else:
+                        p = path.decode("utf-8", errors="replace")
+                        i += 1
+                    binary = a == b"-" or d == b"-"
+                    stats[p] = {
+                        "additions": None if binary else int(a or 0),
+                        "deletions": None if binary else int(d or 0),
+                        "binary": binary,
+                    }
+            files: list[dict[str, Any]] = []
+            toks = ns.stdout.split(b"\0")
+            i = 0
+            while i < len(toks):
+                st = toks[i].decode("utf-8", errors="replace")
+                i += 1
+                if not st:
+                    continue
+                entry: dict[str, Any] = {"status": st[0], "status_code": st}
+                if st[0] in ("R", "C") and i + 1 < len(toks):
+                    old = toks[i].decode("utf-8", errors="replace")
+                    new = toks[i + 1].decode("utf-8", errors="replace")
+                    i += 2
+                    entry["path"] = new
+                    entry["old_path"] = old
+                    key = new
+                else:
+                    if i >= len(toks):
+                        break
+                    key = toks[i].decode("utf-8", errors="replace")
+                    i += 1
+                    entry["path"] = key
+                st_info = stats.get(key, {})
+                entry.update(st_info)
+                files.append(entry)
+            if not files:
+                return None
+            return {"base_commit": base_commit, "count": len(files), "files": files}
+        except Exception:
+            return None
+
+    def _apply_patch_artifact(self, artifact_id: int, workspace: str) -> bool:
+        if not os.path.isdir(os.path.join(workspace, ".git")):
+            return False
+        tmp = None
+        try:
+            _meta, full = service.artifact_file(self.conn, int(artifact_id), self.storage_dir)
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".diff") as fh:
+                tmp = fh.name
+                with open(full, "rb") as src:
+                    shutil.copyfileobj(src, fh)
+            for extra in ([], ["--3way"]):
+                r = subprocess.run(["git", "-C", workspace, "apply", "--binary", "--whitespace=nowarn", *extra, tmp], capture_output=True, text=True, timeout=60)
+                if r.returncode == 0:
+                    return True
+            return False
+        except Exception:
+            return False
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
     def _system_prompt(self, mode: str, card_kind: str | None = None) -> str:
         if mode != "review" and (card_kind == "plan" or self.cfg.role == "planner"):
             planner = (
@@ -455,7 +666,7 @@ class AgentRuntime:
 
     def _call_model(self, messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]], ctx: dict[str, Any]) -> dict[str, Any]:
         """Call proxy with human-preemption pause handling; returns response dict."""
-        payload: dict[str, Any] = {"model": self.cfg.model, "messages": messages, "tools": tool_schemas, "tool_choice": "auto"}
+        payload: dict[str, Any] = {"model": str(ctx.get("model") or self.cfg.model), "messages": messages, "tools": tool_schemas, "tool_choice": "auto"}
         attempts = 0
         while True:
             attempts += 1
@@ -572,19 +783,45 @@ class AgentRuntime:
                 diff = subprocess.run(["git", "-C", ws, "diff", "--cached", "--binary", "--", ".", ":(exclude)artifacts"], capture_output=True, timeout=30)
                 if diff.returncode == 0 and diff.stdout:
                     out.append({"filename": "workspace.diff", "data": diff.stdout, "content_type": "text/x-diff", "kind": "diff"})
+                    manifest = self._changed_files_manifest(ws)
+                    if manifest is not None:
+                        out.append(
+                            {
+                                "filename": "changed-files.json",
+                                "data": json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"),
+                                "content_type": "application/json",
+                                "kind": "manifest",
+                            }
+                        )
             except Exception:
                 pass
         return out
 
     def _materialize_prior_workspace(self, detail: dict[str, Any], workspace: str) -> None:
-        """Extract the latest builder/improvement workspace snapshot artifact into the given workspace."""
+        """Materialize the latest builder/improvement workspace into the given workspace.
+
+        Preferred path for git workspaces: apply the captured `workspace.diff` patch to the fresh
+        base clone (works even when the tar snapshot was too large or skipped big files). Falls back
+        to extracting the `workspace-files.tar.gz` snapshot for non-git/large-patch cases.
+        """
         prior_ids = [int(a["id"]) for a in detail.get("attempts") or [] if a.get("kind") in ("work", "improvement")]
         if not prior_ids:
             return
+        placeholders = ",".join("?" for _ in prior_ids)
+        try:
+            diff_row = self.conn.execute(
+                f"""SELECT id FROM artifacts WHERE kind='diff' AND filename='workspace.diff' AND attempt_id IN ({placeholders})
+                    ORDER BY id DESC LIMIT 1""",
+                prior_ids,
+            ).fetchone()
+        except Exception:
+            diff_row = None
+        if diff_row is not None and self._apply_patch_artifact(int(diff_row["id"]), workspace):
+            return
         try:
             row = self.conn.execute(
-                """SELECT id FROM artifacts WHERE kind='workspace' AND filename='workspace-files.tar.gz' AND attempt_id IN (%s)
-                   ORDER BY id DESC LIMIT 1""" % ",".join("?" for _ in prior_ids),
+                f"""SELECT id FROM artifacts WHERE kind='workspace' AND filename='workspace-files.tar.gz' AND attempt_id IN ({placeholders})
+                    ORDER BY id DESC LIMIT 1""",
                 prior_ids,
             ).fetchone()
         except Exception:
@@ -685,6 +922,7 @@ class AgentRuntime:
         else:
             role_for_tools = "builder"
         project_info = detail.get("project") or {}
+        effective_model = str(project_info.get("default_model") or "").strip() or self.cfg.model
         registry = tools.ToolRegistry(
             self.conn,
             self.actor,
@@ -696,30 +934,26 @@ class AgentRuntime:
             source_card_id=card_id if detail.get("kind") == "plan" else None,
             max_plan_size=self.cfg.max_plan_size,
             safe_repo_roots=list(self.cfg.safe_repo_roots),
+            allowed_tools=list(project_info.get("default_tools") or []) or None,
         )
         if mode == "review":
             self._materialize_artifacts(detail, workspace)
-        trusted_checks = ""
+        secrets = self._secrets()
+        trusted_results: list[dict[str, Any]] = []
         if mode == "review":
-            project_info = detail.get("project") or {}
-            check_cmd = str(project_info.get("test_command") or "").strip()
-            lint_cmd = str(project_info.get("lint_command") or "").strip()
-            parts: list[str] = []
-            for label, cmd in (("test_command", check_cmd), ("lint_command", lint_cmd)):
-                if not cmd:
-                    continue
-                try:
-                    r = sandbox.run_shell(cmd, workspace, timeout=min(float(self.cfg.sandbox.default_timeout_seconds or 300), 300.0), config=self.cfg.sandbox)
-                    out_txt = (r.get("stdout") or "") + ("\n" + r.get("stderr") if r.get("stderr") else "")
-                    parts.append(f"[{label}: {cmd}] exit_code={r.get('exit_code')} ok={r.get('ok')} timed_out={r.get('timed_out')}\n{out_txt[:4000]}")
-                except Exception as exc:
-                    parts.append(f"[{label}: {cmd}] failed to run: {type(exc).__name__}: {str(exc)[:300]}")
-            trusted_checks = "\n\n".join(parts)
+            trusted_results = self._run_trusted_checks(project_info, workspace, include_tests=True)
+        else:
+            trusted_results = self._run_trusted_checks(project_info, workspace, include_tests=False)
+        trusted_checks = self._format_trusted_checks(trusted_results)
+        if trusted_results:
+            self._persist_trusted_checks(trusted_results, attempt_id, secrets)
+        trusted_failed = [r for r in trusted_results if not r.get("ok")]
         ctx: dict[str, Any] = {
             "start": time.monotonic(),
             "pause_seconds": 0.0,
             "last_heartbeat": time.monotonic(),
             "attempt_id": attempt_id,
+            "model": effective_model,
         }
         started_at = time.time()
         raw_entries: list[dict[str, Any]] = []
@@ -733,12 +967,36 @@ class AgentRuntime:
             e = {"type": "message", "role": m["role"], "content": m["content"]}
             raw_entries.append(e)
             context_entries.append(dict(e))
+        checkpoint = None
+        if mode == "improvement":
+            try:
+                checkpoint = service.get_context_checkpoint(self.conn, card_id, int(self.actor["id"]))
+            except Exception:
+                checkpoint = None
+            if checkpoint:
+                ck_msgs, ck_summary = self._checkpoint_messages(checkpoint)
+                if ck_msgs:
+                    messages = [messages[0]] + ck_msgs + [messages[1]]
+                if ck_summary:
+                    ck_entry = {"type": "message", "role": "system", "content": "[Previous attempt context checkpoint]\n" + ck_summary}
+                    raw_entries.insert(1, ck_entry)
+                    context_entries.insert(1, dict(ck_entry))
+                try:
+                    service.append_attempt_event(
+                        self.conn,
+                        self.actor,
+                        attempt_id,
+                        "checkpoint_loaded",
+                        {"entries": len(checkpoint.get("entries") or []), "summary_chars": len(ck_summary), "session_id": checkpoint.get("session_id")},
+                    )
+                except Exception:
+                    pass
         meta = {
             "type": "meta",
             "schema_version": 1,
             "producer": "swarmboard-agent-loop",
             "harness": "builtin",
-            "model": self.cfg.model,
+            "model": effective_model,
             "session_id": None,
             "created_at": started_at,
             "redacted": False,
@@ -749,6 +1007,12 @@ class AgentRuntime:
         cost_usd = 0.0
         steps = 0
         session_id: str | None = None
+        if mode == "improvement":
+            session_id = str((claimed.get("attempt") or {}).get("session_id") or "") or None
+            if session_id is None and checkpoint:
+                session_id = checkpoint.get("session_id")
+        last_compaction_summary = ""
+        compacted_entries: list[dict[str, Any]] | None = None
         summary = ""
         error: str | None = None
         review_decision: str | None = None
@@ -815,7 +1079,7 @@ class AgentRuntime:
                         max_output_tokens=self.cfg.max_output_tokens,
                         summary_fn=_summary_fn,
                         config=self.cfg.compaction,
-                        model=self.cfg.model,
+                        model=effective_model,
                     )
                     if comp["compacted"]:
                         ev = dict(comp["event"] or {})
@@ -826,6 +1090,8 @@ class AgentRuntime:
                         ev_entry["tokens_after"] = int(ev_entry.get("tokens_after", comp.get("tokens_after", 0)) or 0)
                         raw_entries.append(ev_entry)
                         context_entries = comp["entries"]
+                        compacted_entries = list(comp["entries"])
+                        last_compaction_summary = str(comp.get("summary") or ev_entry.get("summary") or "")
                         messages = compaction.context_messages(comp)
                 data = self._call_model(messages, registry.schemas(), ctx)
                 steps += 1
@@ -897,6 +1163,10 @@ class AgentRuntime:
                         elif not review_evidence.strip():
                             ok, out = False, "evidence is required for review decision"
                             review_decision = None
+                        elif review_decision == "verified" and detail.get("kind") != "plan" and trusted_failed:
+                            failed_txt = ", ".join(f"{r['label']} exit_code={r.get('exit_code')} ok={r.get('ok')}" for r in trusted_failed)
+                            ok, out = False, f"verified decision rejected: trusted project checks failed ({failed_txt}); submit needs_improvement with these findings or investigate further"
+                            review_decision = None
                         else:
                             summary = str(args.get("summary") or review_evidence[:300])
                             ok, out = True, "review recorded"
@@ -934,6 +1204,7 @@ class AgentRuntime:
             final_result = {
                 "summary": summary,
                 "session_id": session_id,
+                "model": effective_model,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "cost_usd": cost_usd,
@@ -942,13 +1213,17 @@ class AgentRuntime:
             if mode == "review":
                 final_result["decision"] = review_decision
                 final_result["evidence"] = review_evidence
+            if trusted_results:
+                final_result["trusted_checks"] = [
+                    {"label": r["label"], "command": r["command"], "ok": bool(r.get("ok")), "exit_code": r.get("exit_code"), "timed_out": bool(r.get("timed_out"))} for r in trusted_results
+                ]
             # upload workspace state (tar.gz/diff) + workspace artifacts before transcript (artifact refs resolve)
             secrets = self._secrets()
             if mode != "review":
                 for ws_art in self._workspace_artifacts(workspace):
                     try:
                         data = ws_art["data"]
-                        if ws_art["kind"] == "diff":
+                        if ws_art["kind"] in ("diff", "manifest"):
                             data = transcript_mod.redact_bytes(data, secrets)
                         service.upload_artifact(self.conn, self.actor, attempt_id, ws_art["filename"], ws_art["content_type"], data, self.storage_dir, kind=ws_art["kind"])
                     except Exception:
@@ -957,18 +1232,37 @@ class AgentRuntime:
             entries_out = [dict(meta, session_id=session_id, redacted=bool(secrets))] + raw_entries + [{"type": "result", "result": final_result}]
             entries_out = transcript_mod.redact_obj(entries_out, secrets)
             transcript_data = ("\n".join(json.dumps(e, ensure_ascii=False, sort_keys=True) for e in entries_out) + "\n").encode("utf-8")
+            transcript_artifact_id: int | None = None
             try:
-                service.upload_transcript(self.conn, self.actor, attempt_id, transcript_data, self.storage_dir)
+                tr_art = service.upload_transcript(self.conn, self.actor, attempt_id, transcript_data, self.storage_dir)
+                if isinstance(tr_art, dict) and tr_art.get("id") is not None:
+                    transcript_artifact_id = int(tr_art["id"])
             except Exception as exc:  # noqa: BLE001
                 error = f"transcript upload failed: {exc}"
+            if mode != "review":
+                self._save_checkpoint(
+                    card_id,
+                    attempt_id,
+                    summary=summary,
+                    context_entries=context_entries,
+                    compacted_entries=compacted_entries,
+                    compaction_summary=last_compaction_summary,
+                    session_id=session_id,
+                    transcript_artifact_id=transcript_artifact_id,
+                )
             if mode == "review":
+                evidence_out = review_evidence or ""
+                if trusted_results:
+                    evidence_out = (evidence_out.rstrip() + "\n\n[harness trusted checks] " + "; ".join(
+                        f"{r['label']}={'PASS' if r.get('ok') else 'FAIL'}(exit={r.get('exit_code')})" for r in trusted_results
+                    )).strip()
                 res = service.finish_attempt(
                     self.conn,
                     self.actor,
                     attempt_id,
                     review_decision,
                     summary=transcript_mod.redact_text(summary, secrets),
-                    evidence=transcript_mod.redact_text(review_evidence or "", secrets),
+                    evidence=transcript_mod.redact_text(evidence_out, secrets),
                     session_id=session_id,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,

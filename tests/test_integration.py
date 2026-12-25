@@ -47,7 +47,7 @@ class IntegrationTest(unittest.TestCase):
         self.conn.close()
         self.tmp.cleanup()
 
-    def _project(self, name, *, autonomy="semi_auto", protected=None, test_command="true"):
+    def _project(self, name, *, autonomy="semi_auto", protected=None, test_command="echo ok"):
         repo = os.path.join(self.tmp.name, f"repo-{name}")
         _make_repo(repo)
         proj = service.create_project(self.conn, self.op, name, repo_path=repo, test_command=test_command, protected_paths=protected or [], autonomy=autonomy)

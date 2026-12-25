@@ -255,6 +255,17 @@ CREATE TABLE IF NOT EXISTS attention_acks (
   note TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS context_checkpoints (
+  card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+  actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+  session_id TEXT,
+  summary TEXT NOT NULL DEFAULT '',
+  entries TEXT NOT NULL DEFAULT '[]',
+  transcript_artifact_id INTEGER,
+  updated_at REAL NOT NULL,
+  PRIMARY KEY (card_id, actor_id)
+);
+
 CREATE TABLE IF NOT EXISTS idempotency (
   key TEXT PRIMARY KEY,
   actor_id INTEGER,
