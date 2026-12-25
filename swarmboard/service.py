@@ -795,6 +795,49 @@ def _node_label(conn: sqlite3.Connection, node_type: str, node_id: int) -> dict[
     return {"type": node_type, "id": node_id, "title": f"{node_type} #{node_id}"}
 
 
+def _card_derived_idea_ids(conn: sqlite3.Connection, card_id: int) -> list[int]:
+    """Idea ids this card was derived from / promoted out of (idea -> task/plan/project provenance)."""
+    rows = conn.execute(
+        "SELECT dst_id FROM edges WHERE src_type='card' AND src_id=? AND dst_type='idea' AND kind IN ('promoted_from','derived_from') ORDER BY id",
+        (int(card_id),),
+    ).fetchall()
+    out: list[int] = []
+    for r in rows:
+        iid = int(r["dst_id"])
+        if iid not in out:
+            out.append(iid)
+    return out
+
+
+def _card_source_idea(conn: sqlite3.Connection, card_id: int) -> dict[str, Any] | None:
+    ids = _card_derived_idea_ids(conn, card_id)
+    if not ids:
+        return None
+    try:
+        row = _get_idea_row(conn, ids[0])
+    except ApiError:
+        return None
+    return {"id": int(row["id"]), "title": row["title"], "status": row["status"], "scope": row["scope"], "promoted_type": row["promoted_type"]}
+
+
+def _card_idea_siblings(conn: sqlite3.Connection, card_id: int, idea_id: int) -> list[dict[str, Any]]:
+    """Other cards derived from the same idea (e.g. all tasks produced by an idea split)."""
+    rows = conn.execute(
+        """SELECT DISTINCT c.* FROM cards c JOIN edges e ON e.src_type='card' AND e.src_id=c.id
+           WHERE e.dst_type='idea' AND e.dst_id=? AND e.kind IN ('promoted_from','derived_from') AND c.id != ? ORDER BY c.id""",
+        (int(idea_id), int(card_id)),
+    ).fetchall()
+    return [{"id": int(r["id"]), "title": r["title"], "status": r["status"], "kind": r["kind"]} for r in rows]
+
+
+def _project_origin_idea_label(conn: sqlite3.Connection, project_id: int) -> dict[str, Any] | None:
+    origin = conn.execute(
+        "SELECT dst_id FROM edges WHERE src_type='project' AND src_id=? AND dst_type='idea' AND kind='promoted_from' ORDER BY id LIMIT 1",
+        (int(project_id),),
+    ).fetchone()
+    return _node_label(conn, "idea", int(origin["dst_id"])) if origin is not None else None
+
+
 def _blockers(conn: sqlite3.Connection, card_id: int) -> list[dict[str, Any]]:
     rows = conn.execute(
         """SELECT * FROM (
@@ -2294,6 +2337,17 @@ def get_card_detail(conn: sqlite3.Connection, card_id: int, event_limit: int = 2
     card["created_by_handle"] = creator["handle"] if creator is not None else None
     origin = conn.execute("SELECT dst_id FROM edges WHERE src_type='project' AND src_id=? AND dst_type='idea' AND kind='promoted_from' ORDER BY id LIMIT 1", (int(project["id"]),)).fetchone()
     card["project"]["origin_idea"] = _node_label(conn, "idea", int(origin["dst_id"])) if origin is not None else None
+    # Direct idea lineage (idea split / idea plan card / planner task under an idea plan card)
+    source_idea = _card_source_idea(conn, card_id)
+    card["source_idea"] = source_idea
+    card["idea_siblings"] = _card_idea_siblings(conn, card_id, int(source_idea["id"])) if source_idea is not None else []
+    card["idea_split"] = bool(source_idea is not None and (source_idea.get("promoted_type") == "tasks" or card["idea_siblings"]))
+    card["lineage"] = {
+        "idea": source_idea,
+        "siblings": card["idea_siblings"],
+        "plan_cards": [s for s in card["idea_siblings"] if s.get("kind") == "plan"],
+        "split": card["idea_split"],
+    }
     children = conn.execute("SELECT * FROM cards WHERE parent_card_id=? ORDER BY sort_key, id", (card_id,)).fetchall()
     card["children"] = [_card_public(conn, c) for c in children]
     edges_out = conn.execute("SELECT * FROM edges WHERE src_type='card' AND src_id=? ORDER BY id", (card_id,)).fetchall()
@@ -3254,11 +3308,27 @@ def _integration_public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     return d
 
 
+def _enrich_integration(conn: sqlite3.Connection, d: dict[str, Any]) -> dict[str, Any]:
+    """Add read-only provenance context for the Integrate queue UI: card title + source/origin idea."""
+    card_id = d.get("card_id")
+    if card_id is not None:
+        card_row = conn.execute("SELECT id, title FROM cards WHERE id=?", (int(card_id),)).fetchone()
+        if card_row is not None:
+            d["card_title"] = card_row["title"]
+        src = _card_source_idea(conn, int(card_id))
+        d["source_idea"] = src
+        if src is None and d.get("project_id") is not None:
+            d["origin_idea"] = _project_origin_idea_label(conn, int(d["project_id"]))
+        else:
+            d["origin_idea"] = None
+    return d
+
+
 def get_integration(conn: sqlite3.Connection, integration_id: int) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM integrations WHERE id=?", (int(integration_id),)).fetchone()
     if row is None:
         raise ApiError(404, "integration_not_found", f"integration {integration_id} not found")
-    return _integration_public(row)
+    return _enrich_integration(conn, _integration_public(row))
 
 
 def list_integrations(conn: sqlite3.Connection, *, status: str | None = None, project_id: int | None = None, card_id: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
@@ -3278,7 +3348,7 @@ def list_integrations(conn: sqlite3.Connection, *, status: str | None = None, pr
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(max(1, min(int(limit), 1000)))
-    return [_integration_public(r) for r in conn.execute(sql, params).fetchall()]
+    return [_enrich_integration(conn, _integration_public(r)) for r in conn.execute(sql, params).fetchall()]
 
 
 def _latest_builder_attempt(conn: sqlite3.Connection, card_id: int) -> sqlite3.Row | None:
