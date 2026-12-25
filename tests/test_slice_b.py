@@ -289,6 +289,44 @@ class SliceBTest(unittest.TestCase):
         d = service.get_card_detail(self.conn, task["id"])
         self.assertEqual(d["status"], "Done")
 
+    def test_plan_card_trusted_check_regression_failing_test_command_does_not_block_plan_verification(self):
+        """Regression: plan cards review planning output (no code), so a failing project test_command
+        must still be recorded as trusted-check evidence but must NOT block submit_review(verified)."""
+        py = sys.executable
+        proj, board, _repo = self._project("PlanTrusted", test_command=f'"{py}" -c "import sys; print(\'PLAN_TEST_FAIL\'); sys.exit(2)"')
+        planner = service._get_actor_row(self.conn, service.create_actor(self.conn, "planner-1", "agent", "Planner 1", role="planner")["id"])
+        plan = service.create_plan_request(self.conn, self.op, proj["id"])
+        plan_card_id = int(plan["plan_card"]["id"])
+        pcfg = agent.AgentConfig(
+            proxy_url="http://127.0.0.1:1/v1", model="default", token="unused", actor_handle="planner-1", role="planner",
+            workspace_root=self.ws, lease_seconds=60, heartbeat_seconds=5, max_steps=6, max_attempt_seconds=60,
+            sandbox=sandbox.SandboxConfig(mode="unprivileged"),
+        )
+        # planner finishes the plan (no tasks needed for this trusted-check regression)
+        res = agent.AgentRuntime(self.conn, planner, self.storage, pcfg, proxy_call=self._builder_model({})).run_once()
+        self.assertIsNotNone(res)
+        d = service.get_card_detail(self.conn, plan_card_id)
+        self.assertEqual(d["status"], "Pending Review", [(a["kind"], a["status"], a.get("error")) for a in d["attempts"]])
+
+        payloads = []
+        res2 = agent.AgentRuntime(self.conn, self.r1, self.storage, self._cfg("reviewer"), proxy_call=self._reviewer_model([("verified", "plan structure inspected; planning card needs no code tests")], payloads)).run_once()
+        self.assertIsNotNone(res2)
+        d = service.get_card_detail(self.conn, plan_card_id)
+        self.assertEqual(d["status"], "Done", [(a["kind"], a["status"], a.get("error")) for a in d["attempts"]])
+        rev = [a for a in d["attempts"] if a["kind"] == "review"][0]
+        self.assertEqual(rev["status"], "verified")
+        # trusted check still ran and was recorded, including the failure in evidence
+        names = {a["filename"] for a in d["artifacts"]}
+        self.assertIn("trusted-test_command.log", names)
+        self.assertTrue(any(e["type"] == "trusted_checks" for e in d["events"]), [e["type"] for e in d["events"]])
+        ev = d["verifications"][-1]["evidence"]
+        self.assertIn("plan structure inspected", ev)
+        self.assertIn("[harness trusted checks]", ev)
+        self.assertIn("test_command=FAIL", ev)
+        # reviewer prompt contained the trusted failure output
+        first_prompt = "\n".join(str(m.get("content") or "") for m in payloads[0]["messages"])
+        self.assertIn("PLAN_TEST_FAIL", first_prompt)
+
     def test_disallowed_tool_rejected_by_registry(self):
         from swarmboard import tools as tools_mod
 

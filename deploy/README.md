@@ -15,6 +15,8 @@ Creates:
 
 Worker identities: `builder-*.token` / `reviewer-*.token` in `/var/lib/swarmboard/tokens/`, registered in config `agents.workers`.
 
+The generated `/etc/swarmboard/config.json` includes a disabled `notifications` section (`enabled: false`, `ntfy_url: "http://10.43.0.121:8080"`, `topic: "ai_agent"`, `min_interval_seconds: 300`, `max_per_hour: 10`, `interval_seconds: 60`, `timeout_seconds: 5`). To enable high-severity ntfy alerts: set `notifications.enabled=true` (and LAN/external `ntfy_url`), set the project's `notify` policy to `ntfy` (Admin -> Edit policy or `PATCH /api/projects/{id}`), preview with `python3 -m swarmboard notify --dry-run --config /etc/swarmboard/config.json`, then test with `POST /api/notifications/test` (human token). See `docs/SELF_HOSTING.md` "Optional: ntfy notifications".
+
 ## Docker
 
 ```bash

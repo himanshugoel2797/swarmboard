@@ -31,12 +31,6 @@ DEFAULTS: dict[str, Any] = {
             "cleanup_interval_seconds": 3600,
         },
     },
-    "notifications": {
-        "enabled": False,
-        "ntfy_url": "",
-        "timeout_seconds": 5,
-        "interval_seconds": 60,
-    },
     "proxy": {
         "enabled": True,
         "upstream_base_url": "http://llm.internal/v1",
@@ -81,6 +75,7 @@ DEFAULTS: dict[str, Any] = {
         "min_interval_seconds": 300,
         "max_per_hour": 10,
         "interval_seconds": 60,
+        "timeout_seconds": 5,
     },
     "sandbox": {
         "mode": "auto",

@@ -15,7 +15,7 @@ import urllib.request
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from swarmboard import cli, db, dispatcher, notify, server as server_mod, service
+from swarmboard import cli, config as config_mod, db, dispatcher, notify, server as server_mod, service
 
 
 class _NtfyRecorder:
@@ -304,6 +304,83 @@ class NotifyAttentionTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_notifications_config_defaults_and_example_are_merged(self):
+        n = config_mod.DEFAULTS["notifications"]
+        for key in ("enabled", "ntfy_url", "topic", "min_interval_seconds", "max_per_hour", "interval_seconds", "timeout_seconds"):
+            self.assertIn(key, n, f"missing notifications.{key} in DEFAULTS")
+        self.assertFalse(n["enabled"])
+        self.assertEqual(n["topic"], "ai_agent")
+        self.assertEqual((n["min_interval_seconds"], n["max_per_hour"], n["interval_seconds"], n["timeout_seconds"]), (300, 10, 60, 5))
+        example = os.path.join(os.path.dirname(os.path.dirname(__file__)), "docs", "config.example.json")
+        with open(example, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        ex = raw.get("notifications") or {}
+        for key in ("enabled", "ntfy_url", "topic", "min_interval_seconds", "max_per_hour", "interval_seconds", "timeout_seconds"):
+            self.assertIn(key, ex, f"missing notifications.{key} in docs/config.example.json")
+        merged = config_mod.load_config(example)
+        self.assertEqual(merged["notifications"]["topic"], "ai_agent")
+        self.assertEqual(merged["notifications"]["timeout_seconds"], 5)
+
+    def test_live_like_example_config_cli_dry_run_then_fake_endpoint_delivery(self):
+        """Verify a live-like config (docs/config.example.json shape) with dry-run first, then real delivery to a local fake ntfy endpoint."""
+        example = os.path.join(os.path.dirname(os.path.dirname(__file__)), "docs", "config.example.json")
+        with open(example, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["notifications"].update(
+            {
+                "enabled": True,
+                "ntfy_url": f"http://127.0.0.1:{self.ntfy_port}",
+                "topic": "ai_agent",
+                "min_interval_seconds": 0,
+                "max_per_hour": 10,
+                "interval_seconds": 60,
+                "timeout_seconds": 3,
+            }
+        )
+        cfg_path = os.path.join(self.tmp.name, "live-like-config.json")
+        with open(cfg_path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+        base_args = ["--config", cfg_path, "--db", self.db_path, "--storage", self.storage]
+        # 1) dry-run: reports candidates but sends nothing and records nothing
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["notify", "--dry-run", *base_args])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["dry_run"])
+        self.assertTrue(out["enabled"])
+        self.assertEqual((out["eligible"], out["sent"], out["failed"]), (3, 3, 0), out)
+        self.assertEqual(self.rec.requests, [])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0], 0)
+        # 2) real delivery to local fake endpoint using the same config
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli.main(["notify", *base_args])
+        self.assertEqual(rc2, 0)
+        out2 = json.loads(buf2.getvalue())
+        self.assertEqual((out2["sent"], out2["failed"], out2["deduped"]), (3, 0, 0), out2)
+        with self.rec.lock:
+            reqs = list(self.rec.requests)
+        self.assertEqual(len(reqs), 3)
+        host = socket.gethostname()
+        for r in reqs:
+            self.assertEqual(r["path"], "/ai_agent")
+            self.assertEqual(r["headers"].get("priority"), "high")
+            self.assertTrue(r["headers"].get("x-title", "").startswith(host + ": "))
+            self.assertNotIn("supersecret123", r["body"])
+            self.assertNotIn("SECRET_TOKEN", r["body"])
+        rows = self.conn.execute("SELECT status FROM notifications").fetchall()
+        self.assertEqual([r["status"] for r in rows], ["sent", "sent", "sent"])
+        # 3) rerun is deduped and makes no further HTTP calls
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            rc3 = cli.main(["notify", *base_args])
+        self.assertEqual(rc3, 0)
+        out3 = json.loads(buf3.getvalue())
+        self.assertEqual((out3["sent"], out3["deduped"]), (0, 3), out3)
+        with self.rec.lock:
+            self.assertEqual(len(self.rec.requests), 3)
 
     def test_cli_notify_dry_run_and_dispatch_loop(self):
         cfg_path = os.path.join(self.tmp.name, "cfg.json")

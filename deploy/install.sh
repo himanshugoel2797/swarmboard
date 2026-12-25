@@ -127,6 +127,15 @@ elif [ ! -f "$CONFIG" ]; then
     "swarm_concurrency": 14,
     "human_idle_seconds": 60
   },
+  "notifications": {
+    "enabled": false,
+    "ntfy_url": "http://10.43.0.121:8080",
+    "topic": "ai_agent",
+    "min_interval_seconds": 300,
+    "max_per_hour": 10,
+    "interval_seconds": 60,
+    "timeout_seconds": 5
+  },
   "agents": {"enabled": true, "workers": []}
 }
 EOF
