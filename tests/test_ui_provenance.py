@@ -66,7 +66,7 @@ def _provenance_data(db_path: str, storage: str, repo: str) -> dict:
         # project seeded from an idea (origin provenance) + plan card
         idea = service.create_idea(conn, b1r, "Provenance idea: greeting service", "seed idea", scope="project")
         promoted = service.promote_idea(
-            conn, plr, idea["id"], target="project",
+            conn, opr, idea["id"], target="project",
             project_fields={"name": "Provenance Demo", "description": "UI provenance test project", "repo_path": repo, "merge_target": "main", "protected_paths": ["tests/"]},
             request_plan=True,
         )
