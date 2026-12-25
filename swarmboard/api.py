@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, db, service
+from . import __version__, config as config_mod, db, service
 from .service import ApiError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -284,7 +284,20 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, service.get_stats(conn))
             return
         if resource == "attention" and method == "GET" and len(parts) == 2:
-            self._send_json(200, service.get_attention(conn))
+            self._send_json(200, service.get_attention(conn, include_acked=_q_bool(q, "include_acked", True)))
+            return
+        if resource == "attention" and len(parts) == 3 and parts[2] == "ack" and method == "POST":
+            p = self._json()
+            self._send_json(200, service.ack_attention(conn, actor, str(p.get("key") or ""), str(p.get("note") or "")))
+            return
+        if resource == "notifications" and method == "GET" and len(parts) == 2:
+            self._send_json(200, service.list_notifications(conn, limit=_q_int(q, "limit", 100) or 100))
+            return
+        if resource == "notifications" and len(parts) == 3 and parts[2] == "test" and method == "POST":
+            service._require_human(actor)
+            from . import notify as notify_mod
+            cfg = getattr(self.server, "config", None) or config_mod.DEFAULTS
+            self._send_json(200, notify_mod.send_test_notification(conn, cfg, actor_handle=actor["handle"]))
             return
         if resource == "proxy" and len(parts) == 3 and parts[2] == "usage" and method == "GET":
             self._send_json(200, service.list_proxy_usage(conn, limit=_q_int(q, "limit", 100) or 100))

@@ -26,6 +26,7 @@ class SwarmboardServer(ThreadingHTTPServer):
         agents_enabled: bool = False,
         agents_cfg: dict[str, Any] | None = None,
         workspace_root: str | None = None,
+        config: dict[str, Any] | None = None,
     ):
         super().__init__(addr, Handler)
         self.db_path = db_path
@@ -38,6 +39,7 @@ class SwarmboardServer(ThreadingHTTPServer):
         self.agents_enabled = agents_enabled
         self.agents_cfg = agents_cfg or {}
         self.workspace_root = workspace_root
+        self.config = config
 
 
 def create_server(
@@ -53,6 +55,7 @@ def create_server(
     agents_enabled: bool = False,
     agents_cfg: dict[str, Any] | None = None,
     workspace_root: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> SwarmboardServer:
     os.makedirs(storage_dir, exist_ok=True)
     return SwarmboardServer(
@@ -67,6 +70,7 @@ def create_server(
         agents_enabled=agents_enabled,
         agents_cfg=agents_cfg,
         workspace_root=workspace_root,
+        config=config,
     )
 
 
@@ -83,6 +87,7 @@ def run_server(
     agents_enabled: bool = False,
     agents_cfg: dict[str, Any] | None = None,
     workspace_root: str | None = None,
+    config: dict[str, Any] | None = None,
 ) -> None:
     server = create_server(
         host,
@@ -97,6 +102,7 @@ def run_server(
         agents_enabled=agents_enabled,
         agents_cfg=agents_cfg,
         workspace_root=workspace_root,
+        config=config,
     )
     actual_host, actual_port = server.server_address[0], server.server_address[1]
     print(
