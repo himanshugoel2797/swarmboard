@@ -21,7 +21,7 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 LockPersonality=true
-ReadWritePaths=/var/lib/swarmboard
+ReadWritePaths=/var/lib/swarmboard /srv/projects
 
 [Install]
 WantedBy=multi-user.target
