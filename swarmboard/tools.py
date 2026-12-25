@@ -34,10 +34,12 @@ def _schema(name: str, description: str, properties: dict[str, Any], required: l
 
 
 class BoardTools:
-    def __init__(self, conn: sqlite3.Connection, actor: sqlite3.Row, source_card_id: int | None = None):
+    def __init__(self, conn: sqlite3.Connection, actor: sqlite3.Row, source_card_id: int | None = None, *, max_plan_size: int = service.MAX_PLAN_SIZE_DEFAULT, safe_repo_roots: list[str] | None = None):
         self.conn = conn
         self.actor = actor
         self.source_card_id = int(source_card_id) if source_card_id is not None else None
+        self.max_plan_size = max(1, int(max_plan_size or service.MAX_PLAN_SIZE_DEFAULT))
+        self.safe_repo_roots = [str(x) for x in (safe_repo_roots or []) if str(x).strip()]
 
     def _link_planned_by(self, card_id: int) -> None:
         if self.source_card_id is not None:
@@ -45,6 +47,131 @@ class BoardTools:
                 service._edge_add(self.conn, "card", int(card_id), "card", int(self.source_card_id), "planned_by", self.actor["id"])
             except Exception:
                 pass
+
+    def planned_card_ids(self) -> list[int]:
+        if self.source_card_id is None:
+            return []
+        rows = self.conn.execute(
+            "SELECT DISTINCT src_id FROM edges WHERE src_type='card' AND dst_type='card' AND dst_id=? AND kind='planned_by' ORDER BY src_id",
+            (int(self.source_card_id),),
+        ).fetchall()
+        return [int(r["src_id"]) for r in rows]
+
+    def remaining_plan_slots(self) -> int | None:
+        """Remaining cards this plan attempt may create (None when not scoped to a plan card)."""
+        if self.source_card_id is None:
+            return None
+        return max(0, self.max_plan_size - len(self.planned_card_ids()))
+
+    def _check_plan_limit(self) -> None:
+        rem = self.remaining_plan_slots()
+        if rem is not None and rem <= 0:
+            raise service.ApiError(409, "plan_limit_exceeded", f"plan size limit reached ({self.max_plan_size} cards per plan); finish the plan or ask a human to raise agents.max_plan_size")
+
+    def list_ideas(self, *, project_id: int | None = None, scope: str | None = None, status: str | None = None, include_new_projects: bool = False, limit: int = 200) -> list[dict[str, Any]]:
+        return service.list_ideas(self.conn, project_id=project_id, scope=scope, status=status, include_new_projects=include_new_projects, limit=min(1000, max(1, int(limit or 200))))
+
+    def get_idea(self, idea_id: int) -> dict[str, Any]:
+        return service.get_idea_detail(self.conn, int(idea_id))
+
+    def comment_idea(self, idea_id: int, body: str) -> dict[str, Any]:
+        return service.add_idea_comment(self.conn, self.actor, int(idea_id), body)
+
+    def promote_idea(self, idea_id: int, *, target: str | None = None, title: str | None = None, description: str | None = None, acceptance_criteria: str = "", verification_instructions: str = "", priority: int = 0, labels: list[str] | None = None, board_id: int | None = None, parent_card_id: int | None = None, project_fields: dict[str, Any] | None = None, request_plan: bool = True, rationale: str = "") -> dict[str, Any]:
+        if target in (None, "task"):
+            idea_row = service._get_idea_row(self.conn, int(idea_id))
+            if idea_row["project_id"] is not None:
+                self._check_plan_limit()
+        result = service.promote_idea(
+            self.conn,
+            self.actor,
+            int(idea_id),
+            target=target,
+            title=title,
+            description=description,
+            acceptance_criteria=acceptance_criteria,
+            verification_instructions=verification_instructions,
+            priority=priority,
+            labels=labels,
+            board_id=board_id,
+            parent_card_id=parent_card_id,
+            project_fields=project_fields,
+            request_plan=request_plan,
+            rationale=rationale,
+            source_card_id=self.source_card_id,
+            safe_repo_roots=self.safe_repo_roots,
+        )
+        plan_card = result.get("plan_card")
+        if plan_card and self.source_card_id is not None:
+            try:
+                service._edge_add(self.conn, "card", int(plan_card["id"]), "card", int(self.source_card_id), "planned_by", self.actor["id"])
+            except Exception:
+                pass
+        return result
+
+    def split_idea(self, idea_id: int, tasks: list[dict[str, Any]], *, board_id: int | None = None, parent_card_id: int | None = None, rationale: str = "") -> dict[str, Any]:
+        rem = self.remaining_plan_slots()
+        max_tasks = self.max_plan_size if rem is None else rem
+        if rem is not None and rem <= 0:
+            self._check_plan_limit()
+        return service.split_idea(
+            self.conn,
+            self.actor,
+            int(idea_id),
+            tasks,
+            board_id=board_id,
+            parent_card_id=parent_card_id,
+            rationale=rationale,
+            source_card_id=self.source_card_id,
+            max_tasks=max_tasks,
+            safe_repo_roots=self.safe_repo_roots,
+        )
+
+    def create_project(
+        self,
+        name: str,
+        description: str = "",
+        *,
+        repo_path: str = "",
+        base_branch: str = "main",
+        setup_command: str = "",
+        test_command: str = "",
+        lint_command: str = "",
+        protected_paths: list[str] | None = None,
+        merge_target: str = "main",
+        default_model: str = "",
+        default_tools: list[str] | None = None,
+        board_name: str = "Main",
+        request_plan: bool = True,
+    ) -> dict[str, Any]:
+        project = service.create_project(
+            self.conn,
+            self.actor,
+            name,
+            description=description,
+            repo_path=repo_path,
+            base_branch=base_branch,
+            setup_command=setup_command,
+            test_command=test_command,
+            lint_command=lint_command,
+            protected_paths=protected_paths,
+            merge_target=merge_target,
+            default_model=default_model,
+            default_tools=default_tools,
+            autonomy=service.PLANNER_PROJECT_AUTONOMY,
+            safe_repo_roots=self.safe_repo_roots,
+        )
+        board = service.create_board(self.conn, self.actor, int(project["id"]), board_name or "Main", description="Default project board")
+        if self.source_card_id is not None:
+            try:
+                service._edge_add(self.conn, "project", int(project["id"]), "card", int(self.source_card_id), "planned_by", self.actor["id"])
+            except Exception:
+                pass
+        out: dict[str, Any] = {"project": project, "board": board, "plan_card": None}
+        if request_plan:
+            plan = service.create_plan_request(self.conn, self.actor, int(project["id"]))
+            out["plan_card"] = plan["plan_card"]
+        return out
 
     def list_projects(self) -> list[dict[str, Any]]:
         return service.list_projects(self.conn)
@@ -102,6 +229,7 @@ class BoardTools:
         dup = self._find_duplicate(bid, "epic", title)
         if dup is not None:
             return dup
+        self._check_plan_limit()
         card = service.create_card(self.conn, self.actor, bid, title, kind="epic", description=description, priority=priority, labels=labels, status="Backlog")
         self._link_planned_by(int(card["id"]))
         return card
@@ -125,6 +253,7 @@ class BoardTools:
         dup = self._find_duplicate(bid, "task", title)
         if dup is not None:
             return dup
+        self._check_plan_limit()
         if status == "Pending":
             try:
                 board_row = service._get_board_row(self.conn, bid)
@@ -304,13 +433,15 @@ class ToolRegistry:
         protected_paths: list[str] | None = None,
         source_card_id: int | None = None,
         max_output_chars: int = 64 * 1024,
+        max_plan_size: int = service.MAX_PLAN_SIZE_DEFAULT,
+        safe_repo_roots: list[str] | None = None,
     ):
         self.conn = conn
         self.actor = actor
         self.role = role
         self.workspace = os.path.realpath(workspace)
         self.sb_cfg = sandbox_config or sandbox.SandboxConfig()
-        self.board = BoardTools(conn, actor, source_card_id=source_card_id)
+        self.board = BoardTools(conn, actor, source_card_id=source_card_id, max_plan_size=max_plan_size, safe_repo_roots=safe_repo_roots)
         self.fs = sandbox.WorkspaceTools(self.workspace, max_file_bytes=self.sb_cfg.max_file_bytes)
         self.browser_allowlist = [str(x).rstrip("/") for x in (browser_allowlist or []) if str(x).strip()]
         self.max_output_chars = max(1024, int(max_output_chars))
@@ -340,12 +471,18 @@ class ToolRegistry:
             tools.append(_schema("board_list_boards", "List boards for a project.", {"project_id": {"type": "integer"}}, ["project_id"]))
             tools.append(_schema("board_create_epic", "Create an epic container (non-claimable, rolls up children) on the project board for planning.", {"project_id": {"type": "integer"}, "board_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "priority": {"type": "integer"}, "labels": {"type": "array", "items": {"type": "string"}}}, ["title"]))
             tools.append(_schema("board_create_task", "Create a planned leaf task (Pending by default, or Backlog) with required acceptance criteria and verification instructions; optional epic parent and dependencies.", {"project_id": {"type": "integer"}, "board_id": {"type": "integer"}, "title": {"type": "string"}, "description": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "verification_instructions": {"type": "string"}, "parent_card_id": {"type": "integer"}, "status": {"type": "string", "enum": ["Pending", "Backlog"]}, "priority": {"type": "integer"}, "labels": {"type": "array", "items": {"type": "string"}}, "depends_on": {"type": "array", "items": {"type": "integer"}}}, ["title", "acceptance_criteria", "verification_instructions"]))
+            tools.append(_schema("board_list_ideas", "List idea seeds (global Ideas inbox and/or project ideas) so the planner can turn them into tasks or projects.", {"project_id": {"type": "integer"}, "scope": {"type": "string", "enum": ["project", "task"]}, "status": {"type": "string", "enum": ["Open", "Promoted", "Dismissed"]}, "include_new_projects": {"type": "boolean"}, "limit": {"type": "integer"}}, []))
+            tools.append(_schema("board_get_idea", "Read an idea seed with its comments, linked tasks/plan cards and graph edges (provenance).", {"idea_id": {"type": "integer"}}, ["idea_id"]))
+            tools.append(_schema("board_comment_idea", "Add a comment to an idea (discussion/rationale; consumed as constraints by planning).", {"idea_id": {"type": "integer"}, "body": {"type": "string"}}, ["idea_id", "body"]))
+            tools.append(_schema("board_promote_idea", "Promote an Open idea seed: target='project' creates a project + board + plan card; target='task' creates one linked task (requires acceptance_criteria + verification_instructions; planner-created projects use safe semi_auto defaults, no external repo_url, repo_path only under allowed roots).", {"idea_id": {"type": "integer"}, "target": {"type": "string", "enum": ["project", "task"]}, "title": {"type": "string"}, "description": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "verification_instructions": {"type": "string"}, "priority": {"type": "integer"}, "labels": {"type": "array", "items": {"type": "string"}}, "board_id": {"type": "integer"}, "parent_card_id": {"type": "integer"}, "project_fields": {"type": "object"}, "request_plan": {"type": "boolean"}, "rationale": {"type": "string"}}, ["idea_id"]))
+            tools.append(_schema("board_split_idea", "Split one Open project-scoped idea into multiple linked leaf tasks (each requires title + acceptance_criteria + verification_instructions; provenance edges promoted_from/planned_by; honors supervised policy, dedupe and max plan size).", {"idea_id": {"type": "integer"}, "tasks": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}, "description": {"type": "string"}, "acceptance_criteria": {"type": "string"}, "verification_instructions": {"type": "string"}, "parent_card_id": {"type": "integer"}, "priority": {"type": "integer"}, "labels": {"type": "array", "items": {"type": "string"}}}}}, "board_id": {"type": "integer"}, "parent_card_id": {"type": "integer"}, "rationale": {"type": "string"}}, ["idea_id", "tasks"]))
+            tools.append(_schema("board_create_project", "Create a new project (+ default board + optional plan card) directly from planning. Guardrails: semi_auto policy, merge approval required, no token budget, no repo_url, repo_path only under allowed roots; a human can adjust policy later.", {"name": {"type": "string"}, "description": {"type": "string"}, "repo_path": {"type": "string"}, "base_branch": {"type": "string"}, "setup_command": {"type": "string"}, "test_command": {"type": "string"}, "lint_command": {"type": "string"}, "protected_paths": {"type": "array", "items": {"type": "string"}}, "merge_target": {"type": "string"}, "default_model": {"type": "string"}, "board_name": {"type": "string"}, "request_plan": {"type": "boolean"}}, ["name"]))
         if self.browser_allowlist:
             from . import browser as browser_mod
             tools.append(browser_mod.tool_schema())
             tools.append(_schema("browser_open", "Open a URL in headless browser, capture DOM/title/console errors and a screenshot artifact.", {"url": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}}, ["url"]))
         if self.role in ("builder", "reviewer", "both", "planner"):
-            tools.append(_schema("finish_task", "Finish the current work attempt with a concise summary of what changed and tests run.", {"summary": {"type": "string"}}, ["summary"]))
+            tools.append(_schema("finish_task", "Finish the current attempt with a concise summary/rationale of what was done (for planners: what tasks/projects/ideas were created or promoted and why).", {"summary": {"type": "string"}}, ["summary"]))
         if self.role in ("reviewer", "both"):
             tools.append(
                 _schema(
@@ -378,6 +515,8 @@ class ToolRegistry:
             return True, out
         except Exception as exc:  # noqa: BLE001 - tool errors go back to the model
             if isinstance(exc, ToolError):
+                msg = f"{exc.code}: {exc.message}"
+            elif isinstance(exc, service.ApiError):
                 msg = f"{exc.code}: {exc.message}"
             else:
                 msg = f"{type(exc).__name__}: {exc}"
@@ -437,6 +576,66 @@ class ToolRegistry:
             priority=int(a.get("priority") or 0),
             labels=a.get("labels"),
             depends_on=a.get("depends_on"),
+        )
+
+    def _tool_board_list_ideas(self, a: dict[str, Any]) -> Any:
+        return self.board.list_ideas(
+            project_id=a.get("project_id"),
+            scope=a.get("scope"),
+            status=a.get("status"),
+            include_new_projects=bool(a.get("include_new_projects", False)),
+            limit=int(a.get("limit", 200) or 200),
+        )
+
+    def _tool_board_get_idea(self, a: dict[str, Any]) -> Any:
+        return self.board.get_idea(int(a["idea_id"]))
+
+    def _tool_board_comment_idea(self, a: dict[str, Any]) -> Any:
+        return self.board.comment_idea(int(a["idea_id"]), str(a.get("body") or ""))
+
+    def _tool_board_promote_idea(self, a: dict[str, Any]) -> Any:
+        return self.board.promote_idea(
+            int(a["idea_id"]),
+            target=a.get("target"),
+            title=a.get("title"),
+            description=a.get("description"),
+            acceptance_criteria=str(a.get("acceptance_criteria") or ""),
+            verification_instructions=str(a.get("verification_instructions") or ""),
+            priority=int(a.get("priority") or 0),
+            labels=a.get("labels"),
+            board_id=a.get("board_id"),
+            parent_card_id=a.get("parent_card_id"),
+            project_fields=a.get("project_fields"),
+            request_plan=bool(a.get("request_plan", True)),
+            rationale=str(a.get("rationale") or ""),
+        )
+
+    def _tool_board_split_idea(self, a: dict[str, Any]) -> Any:
+        tasks = a.get("tasks")
+        if not isinstance(tasks, list):
+            raise ToolError("tasks must be a list of task objects", "invalid_tasks")
+        return self.board.split_idea(
+            int(a["idea_id"]),
+            tasks,
+            board_id=a.get("board_id"),
+            parent_card_id=a.get("parent_card_id"),
+            rationale=str(a.get("rationale") or ""),
+        )
+
+    def _tool_board_create_project(self, a: dict[str, Any]) -> Any:
+        return self.board.create_project(
+            str(a.get("name") or ""),
+            str(a.get("description") or ""),
+            repo_path=str(a.get("repo_path") or ""),
+            base_branch=str(a.get("base_branch") or "main"),
+            setup_command=str(a.get("setup_command") or ""),
+            test_command=str(a.get("test_command") or ""),
+            lint_command=str(a.get("lint_command") or ""),
+            protected_paths=a.get("protected_paths"),
+            merge_target=str(a.get("merge_target") or "main"),
+            default_model=str(a.get("default_model") or ""),
+            board_name=str(a.get("board_name") or "Main"),
+            request_plan=bool(a.get("request_plan", True)),
         )
 
     def _tool_board_create_child_card(self, a: dict[str, Any]) -> Any:

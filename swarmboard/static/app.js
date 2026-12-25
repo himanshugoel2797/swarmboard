@@ -389,22 +389,73 @@ function renderIdeaModal() {
     ? comments.map((x) => `<div class="comment ${x.reply_to ? "reply" : ""}"><div class="comment-head"><b>${esc(x.author ? x.author.handle : "actor")}</b><span>${timeAgo(x.created_at)}</span></div><div class="comment-body">${esc(x.body)}</div></div>`).join("")
     : `<div class="empty">No comments yet.</div>`;
   const scopeLabel = it.scope === "project" ? (it.project_id == null ? "new project seed" : "project seed") : "task seed";
+  const derivedTasks = (it.promoted_tasks || []).length
+    ? `<div class="box"><b>Derived tasks (${it.promoted_tasks.length})</b><ul>${it.promoted_tasks.map((c) => `<li><a href="#/card/${c.id}" data-action="open-card" data-id="${c.id}">#${c.id} ${esc(c.title)}</a> <span class="pill ${statusClass(c.status)}">${esc(c.status)}</span></li>`).join("")}</ul></div>`
+    : "";
+  const planCards = (it.plan_cards || []).length
+    ? `<div class="box"><b>Plan cards</b><ul>${it.plan_cards.map((c) => `<li><a href="#/card/${c.id}" data-action="open-card" data-id="${c.id}">#${c.id} ${esc(c.title)}</a> <span class="pill ${statusClass(c.status)}">${esc(c.status)}</span></li>`).join("")}</ul></div>`
+    : "";
   const promoted = it.promoted ? `<div class="box"><b>Promoted to ${esc(it.promoted.type)} #${it.promoted.id}</b> — ${esc(it.promoted.title || "")}</div>` : "";
   const actions = it.status === "Open" && canPromote
     ? `<div class="row" style="margin-bottom:10px">
         ${(it.scope === "project" && it.project_id == null) ? `<button class="btn btn-sm btn-ok" data-action="promote-idea-project">Promote → new project</button>` : ""}
         ${(it.project_id != null || it.scope === "task") ? `<button class="btn btn-sm btn-ok" data-action="promote-idea-task">Promote → task</button>` : ""}
+        ${it.project_id != null ? `<button class="btn btn-sm" data-action="split-idea">Split into tasks</button> <button class="btn btn-sm" data-action="plan-idea">Plan with planner</button>` : ""}
         <button class="btn btn-sm btn-ghost" data-action="dismiss-idea">Dismiss</button>
       </div>`
     : (it.status === "Open" ? `<div class="help" style="margin-bottom:10px">Promotion is done by humans or planner agents.</div>` : "");
   modal(`Idea #${it.id} — ${it.title}`, `
     <div class="row" style="margin-bottom:8px"><span class="pill kind-idea">${esc(scopeLabel)}</span><span class="pill">${esc(it.status)}</span>${it.project ? `<span class="pill">${esc(it.project.name)}</span>` : ""}<span class="faint" style="font-size:12px">by ${esc(it.author ? it.author.handle : "?")} · ${timeAgo(it.created_at)}</span></div>
-    ${actions}${promoted}
+    ${actions}${promoted}${derivedTasks}${planCards}
     <div class="section"><h3>Description</h3><div class="prose">${esc(it.description) || `<span class="faint">No description.</span>`}</div></div>
     <div class="section"><h3>Discussion (${comments.length})</h3>${commentsHtml}
       <div class="field" style="margin-top:8px"><textarea id="idea-comment-body" placeholder="Add a comment…"></textarea></div>
       <div class="row" style="margin-top:6px"><span class="grow"></span><button class="btn btn-sm" data-action="idea-comment">Post comment</button></div>
     </div>`, { wide: true });
+}
+async function planIdea() {
+  const it = state.idea;
+  if (!it) return;
+  try {
+    const r = await api("POST", `/api/ideas/${it.id}/plan`, {});
+    closeModal();
+    toast(r.created ? `Plan card #${r.plan_card.id} created - planner will plan this idea` : `Plan card #${r.plan_card.id} already exists`, "ok");
+    if (state.view === "ideas") await renderIdeas();
+    await openCard(r.plan_card.id);
+  } catch (e) { toast(e.message, "err"); }
+}
+function splitTaskRowHtml() {
+  return `<div class="box split-row" style="margin-bottom:8px">
+    ${fieldHtml("Task title", "split_title", { placeholder: "e.g. Render red squares" })}
+    ${fieldHtml("Acceptance criteria", "split_acceptance", { textarea: true, placeholder: "Concrete, checkable outcome" })}
+    ${fieldHtml("Verification instructions", "split_verification", { textarea: true, placeholder: "How a fresh reviewer verifies it" })}
+  </div>`;
+}
+function openSplitIdeaForm() {
+  const it = state.idea;
+  if (!it) return;
+  formModal(`Split idea #${it.id} into tasks`, `
+    <div class="help" style="margin-bottom:8px">Each task becomes a linked leaf task with provenance edges back to this idea. Every task needs acceptance criteria and verification instructions.</div>
+    <div id="split-rows">${splitTaskRowHtml()}${splitTaskRowHtml()}</div>
+    <div class="row" style="margin-bottom:8px"><button type="button" class="btn btn-sm btn-ghost" data-action="add-split-row">+ Add task</button></div>
+    ${fieldHtml("Rationale (optional)", "rationale", { textarea: true, placeholder: "Why this split / how the idea maps to tasks" })}
+  `, async () => {
+    const rows = Array.from(document.querySelectorAll("#split-rows .split-row"));
+    const tasks = [];
+    rows.forEach((row) => {
+      const t = (row.querySelector('[name="split_title"]') || {}).value || "";
+      const a = (row.querySelector('[name="split_acceptance"]') || {}).value || "";
+      const v = (row.querySelector('[name="split_verification"]') || {}).value || "";
+      if (!t.trim()) return;
+      tasks.push({ title: t.trim(), acceptance_criteria: a.trim(), verification_instructions: v.trim() });
+    });
+    if (!tasks.length) { toast("Add at least one task with a title", "err"); return; }
+    const r = await api("POST", `/api/ideas/${it.id}/split`, { tasks, rationale: fieldVal("rationale") });
+    closeModal();
+    toast(`Split into ${r.tasks.length} task(s)`, "ok");
+    if (state.view === "ideas") await renderIdeas();
+    await openIdea(it.id);
+  }, { submitLabel: "Split idea" });
 }
 function openIdeaForm() {
   const opts = [];
@@ -1130,6 +1181,9 @@ function openPromoteIdeaProjectForm() {
         case "resume-project": return setProjectPaused(el.dataset.projectId ? Number(el.dataset.projectId) : state.projectId, false);
         case "promote-idea-project": return openPromoteIdeaProjectForm();
         case "promote-idea-task": return openPromoteIdeaTaskForm();
+        case "plan-idea": return planIdea();
+        case "split-idea": return openSplitIdeaForm();
+        case "add-split-row": { const rows = $("#split-rows"); if (rows) rows.insertAdjacentHTML("beforeend", splitTaskRowHtml()); return; }
         case "dismiss-idea": { await api("POST", `/api/ideas/${state.idea.id}/dismiss`, { reason: "dismissed from UI" }); closeModal(); toast("Idea dismissed", "ok"); if (state.view === "ideas") await renderIdeas(); return; }
         case "idea-comment": { const b = ($("#idea-comment-body") || {}).value || ""; if (!b.trim()) return; await api("POST", `/api/ideas/${state.idea.id}/comments`, { body: b }); await openIdea(state.idea.id); return; }
         default: toast("Unknown action: " + action, "err");

@@ -47,6 +47,9 @@ class AgentConfig:
     browser_allowlist: list[str] = field(default_factory=list)
     runner_name: str = "builtin-agent"
     pause_sleep_seconds: float = 0.25
+    max_plan_size: int = 50
+    safe_repo_roots: list[str] = field(default_factory=list)
+    planner_auto_intake: bool = True
 
 
 class AgentError(Exception):
@@ -70,6 +73,84 @@ class AgentRuntime:
         self.proxy_call = proxy_call
 
     # -- claims -----------------------------------------------------------
+    def _triage_ideas(self) -> dict[str, Any] | None:
+        """Planner intake from the Ideas inbox: promote the oldest Open global project idea into a project +
+        board + plan card, or create a plan card for an Open project-scoped idea that has no active plan yet.
+        Returns a claimed plan-card attempt (so the planner immediately plans it) or None."""
+        try:
+            ideas = service.list_ideas(self.conn, status="Open", limit=200)
+        except Exception:
+            return None
+        global_ideas = [i for i in ideas if i.get("scope") == "project" and i.get("project_id") is None]
+        global_ideas.sort(key=lambda i: (-int(i.get("priority") or 0), int(i["id"])))
+        for idea in global_ideas:
+            try:
+                res = service.promote_idea(
+                    self.conn,
+                    self.actor,
+                    int(idea["id"]),
+                    target="project",
+                    request_plan=True,
+                    rationale="planner intake: promote new-project idea",
+                    safe_repo_roots=self.cfg.safe_repo_roots,
+                )
+            except Exception:
+                continue
+            plan_card = res.get("plan_card")
+            if not plan_card:
+                continue
+            try:
+                claimed = service.claim_card(self.conn, self.actor, int(plan_card["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)
+                return {"mode": "work", **claimed}
+            except Exception:
+                return None
+        project_ideas = [i for i in ideas if i.get("project_id") is not None]
+        project_ideas.sort(key=lambda i: (-int(i.get("priority") or 0), int(i["id"])))
+        for idea in project_ideas:
+            iid = int(idea["id"])
+            pid = int(idea["project_id"])
+            try:
+                project = service._get_project_row(self.conn, pid)
+            except Exception:
+                continue
+            if int(project["paused"] or 0) == 1:
+                continue
+            budget = int(project["token_budget"] or 0)
+            if budget > 0:
+                spent = int(self.conn.execute(
+                    "SELECT COALESCE(SUM(a.prompt_tokens + a.completion_tokens),0) FROM attempts a JOIN cards c ON c.id=a.card_id JOIN boards b ON b.id=c.board_id WHERE b.project_id=?",
+                    (pid,),
+                ).fetchone()[0])
+                if spent >= budget:
+                    continue
+            # skip ideas already attached to a plan card (active one will be claimed; finished one means handled)
+            linked = self.conn.execute(
+                "SELECT COUNT(*) FROM edges e JOIN cards c ON c.id=e.src_id WHERE e.src_type='card' AND e.dst_type='idea' AND e.dst_id=? AND e.kind='derived_from' AND c.kind='plan'",
+                (iid,),
+            ).fetchone()[0]
+            if int(linked) > 0:
+                continue
+            # if the project already has an active plan card, it will pick up open ideas from its prompt
+            active_proj_plan = self.conn.execute(
+                "SELECT c.id FROM cards c JOIN boards b ON b.id=c.board_id WHERE b.project_id=? AND c.kind='plan' AND c.status NOT IN ('Done','Cancelled') LIMIT 1",
+                (pid,),
+            ).fetchone()
+            if active_proj_plan is not None:
+                continue
+            try:
+                res = service.create_idea_plan_request(self.conn, self.actor, iid)
+            except Exception:
+                continue
+            plan_card = res.get("plan_card")
+            if not plan_card:
+                continue
+            try:
+                claimed = service.claim_card(self.conn, self.actor, int(plan_card["id"]), self.cfg.lease_seconds, runner=self.cfg.runner_name, model=self.cfg.model)
+                return {"mode": "work", **claimed}
+            except Exception:
+                return None
+        return None
+
     def _claim(self) -> dict[str, Any] | None:
         role = self.cfg.role
         if role == "planner":
@@ -92,6 +173,14 @@ class AgentRuntime:
                         continue
             except Exception:
                 pass
+            # No plan card pending: triage Open ideas from the Ideas inbox (autonomous intake).
+            if self.cfg.planner_auto_intake:
+                try:
+                    triaged = self._triage_ideas()
+                    if triaged is not None:
+                        return triaged
+                except Exception:
+                    pass
             return None
         # Needs Improvement resumes the original builder identity first
         if role in ("builder", "both"):
@@ -211,7 +300,10 @@ class AgentRuntime:
                 "existing tasks or write code; avoid duplicates (existing tasks with the same title are returned instead of recreated); every leaf task that belongs to an epic must be created with "
                 "parent_card_id=<epic id> in board_create_task (board_link_cards only supports needs/blocks/related/duplicate_of/derived_from — never use it for parent links); "
                 "never leave an epic empty; keep tasks small enough for one agent attempt; typical plans are 4-12 leaf tasks; create tasks Pending (the harness turns them into Backlog automatically when the project policy plan_requires_approval is true); be efficient (inspect existing cards once, avoid re-reading long transcripts), and as soon as the plan is complete call finish_task "
-                "with a concise summary of what you created (ids/titles) — do not keep polishing indefinitely."
+                "with a concise summary of what you created (ids/titles) and the rationale for the plan - do not keep polishing indefinitely. "
+                "Ideas: when the card is linked to a source idea or the project has Open ideas (board_list_ideas / board_get_idea), turn actionable ideas into tasks with board_split_idea (one idea -> multiple leaf tasks, preferred) or board_promote_idea (idea -> one task), which record provenance edges back to the idea; add board_comment_idea with your rationale when useful. "
+                "If a new project is needed you may use board_create_project (safe defaults: semi_auto policy, merge approval required, no external repo_url, repo_path only under allowed roots) or board_promote_idea(target='project') for a new-project idea. "
+                "Never try to change project policy/budgets/protected paths, weaken verification, verify your own plan, or exceed the plan size limit (the harness rejects extra cards with plan_limit_exceeded); work within it."
             )
             if mode == "improvement":
                 planner += " This is a resumed Needs Improvement attempt: read the reviewer feedback/comments and improve the plan accordingly."
@@ -292,6 +384,31 @@ class AgentRuntime:
                 [{"id": c.get("id"), "title": c.get("title"), "kind": c.get("kind"), "status": c.get("status"), "parent_card_id": c.get("parent_card_id")} for c in existing],
                 ensure_ascii=False,
             )
+            source_idea = None
+            for e in ((card_detail.get("edges") or {}).get("outgoing") or []):
+                node = e.get("node") or {}
+                if e.get("kind") == "derived_from" and node.get("type") == "idea":
+                    try:
+                        source_idea = service.get_idea_detail(self.conn, int(node["id"]))
+                    except Exception:
+                        source_idea = None
+                    break
+            if source_idea is not None:
+                extra += "\nSource idea for this plan card (turn it into linked tasks with board_split_idea / board_promote_idea):\n" + json.dumps(
+                    {k: source_idea.get(k) for k in ("id", "title", "description", "scope", "priority", "labels", "status", "comments")},
+                    ensure_ascii=False,
+                )
+            open_ideas: list[dict[str, Any]] = []
+            if project.get("id"):
+                try:
+                    open_ideas = service.list_ideas(self.conn, project_id=int(project["id"]), status="Open", limit=100)
+                except Exception:
+                    open_ideas = []
+            if open_ideas:
+                extra += "\nOpen ideas for this project (promote/split actionable ones with provenance; leave or comment on the rest):\n" + json.dumps(
+                    [{"id": i.get("id"), "title": i.get("title"), "description": i.get("description"), "scope": i.get("scope"), "priority": i.get("priority"), "labels": i.get("labels")} for i in open_ideas],
+                    ensure_ascii=False,
+                )
         if trusted_checks:
             extra += "\n\nTrusted test/lint command results (run automatically by the harness in your materialized workspace):\n" + trusted_checks
         text = (
@@ -577,6 +694,8 @@ class AgentRuntime:
             browser_allowlist=self.cfg.browser_allowlist,
             protected_paths=list(project_info.get("protected_paths") or []),
             source_card_id=card_id if detail.get("kind") == "plan" else None,
+            max_plan_size=self.cfg.max_plan_size,
+            safe_repo_roots=list(self.cfg.safe_repo_roots),
         )
         if mode == "review":
             self._materialize_artifacts(detail, workspace)

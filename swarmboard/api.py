@@ -85,6 +85,19 @@ class Handler(BaseHTTPRequestHandler):
         self._send_bytes(204, b"", "text/plain", extra={"Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS"})
 
     # -- plumbing ---------------------------------------------------------
+    def _planner_limits(self) -> tuple[int, list[str]]:
+        """Planner guardrails from server config: max plan size and allowed repository roots."""
+        agents_cfg = getattr(self.server, "agents_cfg", None) or {}
+        try:
+            max_plan_size = int(agents_cfg.get("max_plan_size") or service.MAX_PLAN_SIZE_DEFAULT)
+        except (TypeError, ValueError):
+            max_plan_size = service.MAX_PLAN_SIZE_DEFAULT
+        roots = [str(x) for x in (agents_cfg.get("safe_repo_roots") or []) if str(x).strip()]
+        ws = getattr(self.server, "workspace_root", None)
+        if ws:
+            roots.append(str(ws))
+        return max(1, max_plan_size), roots
+
     def _conn(self) -> sqlite3.Connection:
         if getattr(self, "_db_conn", None) is None:
             self._db_conn = db.connect(self.server.db_path)
@@ -352,11 +365,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if len(parts) == 2 and method == "POST":
             p = self._json()
+            _max_plan, safe_roots = self._planner_limits()
             with db.transaction(conn):
                 created = service.create_project(
                     conn,
                     actor,
                     p.get("name", ""),
+                    safe_repo_roots=safe_roots,
                     slug=p.get("slug"),
                     description=p.get("description", ""),
                     repo_path=p.get("repo_path", ""),
@@ -671,6 +686,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if tail == "promote" and method == "POST" and len(parts) == 4:
             p = self._json()
+            _max_plan, safe_roots = self._planner_limits()
             with db.transaction(conn):
                 result = service.promote_idea(
                     conn,
@@ -687,8 +703,33 @@ class Handler(BaseHTTPRequestHandler):
                     parent_card_id=p.get("parent_card_id"),
                     project_fields=p.get("project_fields"),
                     request_plan=bool(p.get("request_plan", True)),
+                    rationale=str(p.get("rationale") or ""),
+                    safe_repo_roots=safe_roots,
                 )
             self._send_json(201, result)
+            return
+        if tail == "split" and method == "POST" and len(parts) == 4:
+            p = self._json()
+            max_plan, safe_roots = self._planner_limits()
+            with db.transaction(conn):
+                result = service.split_idea(
+                    conn,
+                    actor,
+                    idea_id,
+                    p.get("tasks"),
+                    board_id=p.get("board_id"),
+                    parent_card_id=p.get("parent_card_id"),
+                    rationale=str(p.get("rationale") or ""),
+                    max_tasks=max_plan,
+                    safe_repo_roots=safe_roots,
+                )
+            self._send_json(201, result)
+            return
+        if tail == "plan" and method == "POST" and len(parts) == 4:
+            p = self._json()
+            with db.transaction(conn):
+                result = service.create_idea_plan_request(conn, actor, idea_id, title=p.get("title"), description=p.get("description"))
+            self._send_json(201 if result.get("created") else 200, result)
             return
         if tail == "dismiss" and method == "POST" and len(parts) == 4:
             p = self._json()
