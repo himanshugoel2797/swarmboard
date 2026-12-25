@@ -2048,15 +2048,34 @@ def claim_review(
             ).fetchone()[0]
             if int(prior_work) > 0:
                 raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this task (no prior work attempts)")
-            # failed/released review attempts (no outcome recorded) may be retried; completed review outcomes block re-review
+            # failed/released review attempts (no outcome recorded) may be retried. A completed review outcome normally
+            # blocks re-review so a different reviewer checks the new work; if no other eligible agent identity exists
+            # (bounded reviewer pool exhausted), the prior reviewer may re-review (never the builder/creator).
             prior_outcome = conn.execute(
                 "SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind='review' AND status IN ('verified','needs_improvement')", (card_id, actor["id"])
             ).fetchone()[0]
-            if int(prior_outcome) > 0:
-                raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this review (no prior review outcome on this task)")
             prior_verify = conn.execute("SELECT COUNT(*) FROM verifications WHERE card_id=? AND reviewer_actor_id=?", (card_id, actor["id"])).fetchone()[0]
-            if int(prior_verify) > 0:
-                raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this review (no prior reviews on this task)")
+            if int(prior_outcome) > 0 or int(prior_verify) > 0:
+                candidates = conn.execute(
+                    """SELECT a.id FROM actors a WHERE a.kind='agent' AND a.id != ? AND COALESCE(a.role,'') != 'planner'
+                       AND (LOWER(a.handle) LIKE '%review%' OR EXISTS (SELECT 1 FROM attempts x WHERE x.actor_id=a.id AND x.kind='review'))""",
+                    (actor["id"],),
+                ).fetchall()
+                other_eligible = False
+                for cand in candidates:
+                    cid = int(cand["id"])
+                    if cid == row["created_by"] or cid == row["builder_actor_id"]:
+                        continue
+                    if int(conn.execute("SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind IN ('work','improvement')", (card_id, cid)).fetchone()[0]) > 0:
+                        continue
+                    if int(conn.execute("SELECT COUNT(*) FROM verifications WHERE card_id=? AND reviewer_actor_id=?", (card_id, cid)).fetchone()[0]) > 0:
+                        continue
+                    if int(conn.execute("SELECT COUNT(*) FROM attempts WHERE card_id=? AND actor_id=? AND kind='review' AND status IN ('verified','needs_improvement')", (card_id, cid)).fetchone()[0]) > 0:
+                        continue
+                    other_eligible = True
+                    break
+                if other_eligible:
+                    raise ApiError(403, "not_fresh_reviewer", "reviewer must be fresh for this review (another eligible reviewer is available)")
         _expire_running_attempts(conn, card_id, ("review",), now)
         token = _new_token("sbreview_")
         expires = now + lease
@@ -3654,6 +3673,8 @@ def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | 
 
 
 def _create_integration_for_verified(conn: sqlite3.Connection, card_row: sqlite3.Row, actor_id: int | None, storage_dir: str | None) -> sqlite3.Row | None:
+    if card_row["kind"] not in ("task", "bug"):
+        return None  # planning cards/containers are not code changes
     builder = _latest_builder_attempt(conn, int(card_row["id"]))
     if builder is None:
         return None

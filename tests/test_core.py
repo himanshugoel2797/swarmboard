@@ -270,6 +270,23 @@ class CoreTest(unittest.TestCase):
         done = service.finish_attempt(self.conn, self.r2, rv2["attempt"]["id"], "verified", evidence="pytest passes; transcript shows test_x fix", summary="verified")
         self.assertEqual(done["card"]["status"], "Done")
         self.assertEqual(done["verification"]["result"], "verified")
+        # bounded reviewer pool: when every reviewer has a prior outcome, a prior reviewer (not builder/creator) may re-review
+        t_pool = self._pending_task("Pooled review")
+        cp = service.claim_card(self.conn, self.b1, t_pool["id"])
+        service.finish_attempt(self.conn, self.b1, cp["attempt"]["id"], "succeeded", summary="ok")
+        rv_a = service.claim_review(self.conn, self.r1, t_pool["id"])
+        service.finish_attempt(self.conn, self.r1, rv_a["attempt"]["id"], "needs_improvement", evidence="fix a", summary="fix a")
+        ci = service.claim_improvement(self.conn, self.b1, t_pool["id"])
+        service.finish_attempt(self.conn, self.b1, ci["attempt"]["id"], "succeeded", summary="fixed a")
+        rv_b = service.claim_review(self.conn, self.r2, t_pool["id"])
+        service.finish_attempt(self.conn, self.r2, rv_b["attempt"]["id"], "needs_improvement", evidence="fix b", summary="fix b")
+        ci2 = service.claim_improvement(self.conn, self.b1, t_pool["id"])
+        service.finish_attempt(self.conn, self.b1, ci2["attempt"]["id"], "succeeded", summary="fixed b")
+        # both r1 and r2 already gave outcomes -> no other eligible identity -> a prior reviewer may re-review
+        rv_c = service.claim_review(self.conn, self.r1, t_pool["id"])
+        self.assertEqual(rv_c["attempt"]["actor_id"], self.r1["id"])
+        done_c = service.finish_attempt(self.conn, self.r1, rv_c["attempt"]["id"], "verified", evidence="checked after both rounds", summary="ok")
+        self.assertEqual(done_c["card"]["status"], "Done")
         # terminal immutability for agents
         with self.assertRaises(service.ApiError):
             service.update_card(self.conn, self.b1, task["id"], {"title": "changed"})
