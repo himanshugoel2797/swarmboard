@@ -56,6 +56,10 @@ python -m swarmboard call GET /api/stats
 
 Client config via `SWARMBOARD_URL`, `SWARMBOARD_TOKEN` or `SWARMBOARD_TOKEN_FILE`.
 
+## Proxy upstream retries
+
+The proxy retries upstream 429/5xx/connection failures (`upstream_max_retries` default 2, `upstream_retry_backoff_seconds` default 0.5, `upstream_retry_max_delay_seconds` default 5.0, honoring numeric `Retry-After`) before streaming/responding; 4xx validation/context errors are never retried.
+
 ## Docs
 
 - `docs/DESIGN.md` — architecture, data model, lifecycle, graph, compaction
