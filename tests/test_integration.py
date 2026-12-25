@@ -201,5 +201,32 @@ class IntegrationTest(unittest.TestCase):
         self.assertIn("README.md", out["integration"]["files_changed"])
 
 
+    def test_concurrent_integrations_serialized_by_repo_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        proj, board, repo = self._project("Conc", autonomy="semi_auto")
+        t1 = service.create_card(self.conn, self.op, board["id"], "File one", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        t2 = service.create_card(self.conn, self.op, board["id"], "File two", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        d1 = self._run_work_and_review(t1["id"], {"one.txt": "1\n"})
+        d2 = self._run_work_and_review(t2["id"], {"two.txt": "2\n"})
+        self.assertEqual(d1["integration"]["status"], "pending")
+        self.assertEqual(d2["integration"]["status"], "pending")
+
+        def run(card_id):
+            c = db.connect(self.db_path)
+            try:
+                return service.integrate_card(c, service._get_actor_row(c, self.op["id"]), card_id, self.storage)
+            finally:
+                c.close()
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            r1, r2 = list(ex.map(run, [t1["id"], t2["id"]]))
+        self.assertEqual(r1["integration"]["status"], "integrated", r1["integration"])
+        self.assertEqual(r2["integration"]["status"], "integrated", r2["integration"])
+        self.assertTrue(os.path.isfile(os.path.join(repo, "one.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(repo, "two.txt")))
+        log = _git(repo, "log", "--oneline", "-6")
+        self.assertGreaterEqual(log.count("swarmboard: card #"), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
