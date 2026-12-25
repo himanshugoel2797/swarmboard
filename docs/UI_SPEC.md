@@ -50,3 +50,11 @@ No fake data: stats/proxy/status/transcript viewer read live server state; trans
 
 
 Token accounting: UI shows **billed tokens** = prompt tokens (full context re-sent every step, parallel prefill) + completion tokens (generated), summed over all model calls, with the prompt/generated split on the Status page, card drawer Attempts/Cost, attempt metadata, and transcript viewer. Project token budget forms label the budget as billed tokens; per-attempt generation is separately capped by `max_completion_tokens`.
+
+### Project result access (app preview links)
+
+- **Board toolbar**: when the selected project has `preview_available` (its repo working tree contains `index.html`), the toolbar shows a prominent **Open app** link (`a[data-preview-link]`, `href=preview_url`, `target=_blank`, `rel=noopener`) next to Refresh / Plan / Pause; when the project has no preview nothing is rendered.
+- **Board header**: a preview bar under the toolbar shows an "App preview" pill, the full absolute preview URL (`a[data-preview-url]`, opens in a new tab) and a **Copy link** button (`data-action="copy-preview-url"`, toast confirms the URL). The no-boards project state also shows the Open app link when available.
+- **Admin -> Projects**: each previewable project row has an **Open app** link (`a[data-preview-link]`, same href/target/rel).
+- **Mobile**: the link/bar wrap and never overflow horizontally; the preview app itself renders on mobile viewports.
+- **Playwright coverage**: `tests/test_ui_preview.py` (desktop + mobile) verifies link visibility/href/target/rel, the copy-link toast, absence of links for non-previewable projects, `/preview/<id>/` + asset responses, clicking the link opens the app in a new tab, and no page errors/horizontal overflow.
