@@ -247,5 +247,26 @@ class IntegrationTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(repo, "retry.txt")))
 
 
+    def test_force_integrate_resolves_conflict_for_human(self):
+        proj, board, repo = self._project("Force", autonomy="semi_auto")
+        with open(os.path.join(repo, "shared.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v0\n")
+        _git(repo, "add", "-A"); _git(repo, "commit", "-m", "add shared")
+        t1 = service.create_card(self.conn, self.op, board["id"], "A", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        t2 = service.create_card(self.conn, self.op, board["id"], "B", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        self._run_work_and_review(t1["id"], {"shared.txt": "A\n"})
+        self._run_work_and_review(t2["id"], {"shared.txt": "B\n"})
+        service.integrate_card(self.conn, self.op, t1["id"], self.storage)
+        # normal integrate detects conflict
+        r = service.integrate_card(self.conn, self.op, t2["id"], self.storage)
+        self.assertEqual(r["integration"]["status"], "conflict")
+        # force=True accepts builder snapshot over conflicting target file
+        r2 = service.integrate_card(self.conn, self.op, t2["id"], self.storage, force=True)
+        self.assertEqual(r2["integration"]["status"], "integrated", r2["integration"])
+        self.assertEqual(open(os.path.join(repo, "shared.txt"), encoding="utf-8").read(), "B\n")
+        events = [e["type"] for e in service.list_events(self.conn, t2["id"])]
+        self.assertIn("integration_force_resolved", events)
+
+
 if __name__ == "__main__":
     unittest.main()

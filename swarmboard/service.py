@@ -3391,7 +3391,8 @@ def _read_workspace_tar(full_path: str) -> dict[str, tuple[bytes, int]]:
             if not m.isfile():
                 continue
             name = m.name.replace("\\", "/").lstrip("./")
-            if not name or name.startswith("artifacts/") or name.startswith(".git/") or ".." in name.split("/"):
+            junk_prefixes = ("artifacts/", ".git/", "node_modules/", ".npm/", "npm/", "__pycache__/", ".cache/", ".home/", ".pytest_cache/", ".venv/")
+            if not name or name.startswith(junk_prefixes) or ".." in name.split("/"):
                 continue
             fh = tar.extractfile(m)
             if fh is None:
@@ -3547,7 +3548,7 @@ def _merge_integration_branch(conn: sqlite3.Connection, integ: sqlite3.Row, acto
         return _merge_integration_branch_locked(conn, integ, actor_id)
 
 
-def _do_integrate_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool) -> sqlite3.Row:
+def _do_integrate_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool, force: bool = False) -> sqlite3.Row:
     """Create branch/commit from the verified workspace snapshot (conflict-aware vs builder base commit); optionally merge."""
     project = _get_project_row(conn, int(integ["project_id"]))
     repo_path = str(project["repo_path"] or "")
@@ -3621,11 +3622,13 @@ def _do_integrate_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id:
             tar_c = tar_files[rel][0] if rel in tar_files else None
             if cur_c != base_c and cur_c != tar_c:
                 conflicts.append(rel)
-    if conflicts:
+    if conflicts and not force:
         _git_run(repo_path, ["checkout", "--", "."])
         row = _update_integration(conn, int(integ["id"]), status="conflict", error="conflict: files changed since builder base: " + ", ".join(conflicts[:10]), files_changed=db.json_dump(builder_changed), actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_conflict", {"files": conflicts[:20]})
         return row
+    if conflicts and force:
+        _log_event(conn, card_id=int(integ["card_id"]), actor_id=actor_id, type_="integration_force_resolved", payload={"files": conflicts[:50], "integration_id": int(integ["id"])})
     branch = f"swarm/card-{int(integ['card_id'])}-attempt-{attempt_id}"
     r = _git_run(repo_path, ["checkout", "-B", branch, target])
     if r.returncode != 0:
@@ -3675,10 +3678,10 @@ def _do_integrate_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id:
     return conn.execute("SELECT * FROM integrations WHERE id=?", (int(integ["id"]),)).fetchone()
 
 
-def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool) -> sqlite3.Row:
+def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool, force: bool = False) -> sqlite3.Row:
     project = _get_project_row(conn, int(integ["project_id"]))
     with _repo_lock(str(project["repo_path"] or "")):
-        return _do_integrate_locked(conn, integ, actor_id, storage_dir, merge_now=merge_now)
+        return _do_integrate_locked(conn, integ, actor_id, storage_dir, merge_now=merge_now, force=force)
 
 
 def _create_integration_for_verified(conn: sqlite3.Connection, card_row: sqlite3.Row, actor_id: int | None, storage_dir: str | None) -> sqlite3.Row | None:
@@ -3704,8 +3707,9 @@ def _create_integration_for_verified(conn: sqlite3.Connection, card_row: sqlite3
     return integ
 
 
-def integrate_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, storage_dir: str) -> dict[str, Any]:
-    """Human/planner integrates a verified card's workspace snapshot into the project repository/branch."""
+def integrate_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, storage_dir: str, *, force: bool = False) -> dict[str, Any]:
+    """Human/planner integrates a verified card's workspace snapshot into the project repository/branch.
+    force=True resolves content conflicts by accepting the builder snapshot over changed target files (audited)."""
     _require_human_or_planner(actor)
     card = _get_card_row(conn, int(card_id))
     if card["status"] != "Done":
@@ -3733,7 +3737,7 @@ def integrate_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, s
     if integ["status"] == "pending" and integ["commit_sha"] and integ["branch"]:
         row = _merge_integration_branch(conn, integ, actor["id"])
     else:
-        row = _do_integrate(conn, integ, actor["id"], storage_dir, merge_now=True)
+        row = _do_integrate(conn, integ, actor["id"], storage_dir, merge_now=True, force=force)
     return {"integration": _integration_public(row), "card": _card_public(conn, _get_card_row(conn, int(card_id)))}
 
 

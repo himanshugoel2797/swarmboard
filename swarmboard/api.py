@@ -669,8 +669,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, updated)
             return
         if tail == "integrate" and method == "POST" and len(parts) == 4:
+            p = self._json()
             with db.transaction(conn):
-                result = service.integrate_card(conn, actor, card_id, self.server.storage_dir)
+                result = service.integrate_card(conn, actor, card_id, self.server.storage_dir, force=bool(p.get("force", False)))
             self._send_json(200, result)
             return
         if tail == "reject-integration" and method == "POST" and len(parts) == 4:

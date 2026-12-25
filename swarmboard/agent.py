@@ -763,7 +763,7 @@ class AgentRuntime:
         file_count = 0
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for root, dirs, files in os.walk(ws):
-                dirs[:] = [d for d in dirs if d not in (".git", "artifacts", "__pycache__", "node_modules")]
+                dirs[:] = [d for d in dirs if d not in (".git", "artifacts", "__pycache__", "node_modules", ".npm", "npm", ".cache", ".home", ".pytest_cache", ".venv")]
                 for name in files:
                     full = os.path.join(root, name)
                     rel = os.path.relpath(full, ws).replace(os.sep, "/")
