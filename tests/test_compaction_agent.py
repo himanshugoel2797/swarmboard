@@ -55,6 +55,41 @@ class AgentLoopCompactionTest(unittest.TestCase):
             msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "call_finish", "type": "function", "function": {"name": "finish_task", "arguments": json.dumps({"summary": "wrote artifacts/out.txt and finished with compaction"})}}]}
         return {"id": f"chatcmpl-compact-{n}", "object": "chat.completion", "model": "default", "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}}
 
+    def test_compaction_uses_model_summary_when_enabled(self):
+        calls = {"n": 0}
+        summary_requests = {"n": 0}
+
+        def fake(payload):
+            if not payload.get("tools"):
+                summary_requests["n"] += 1
+                return {"id": "chatcmpl-sum", "object": "chat.completion", "model": "default", "choices": [{"index": 0, "message": {"role": "assistant", "content": "MODEL SUMMARY: earlier turns condensed by model"}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 20, "completion_tokens": 8, "total_tokens": 28}}
+            calls["n"] += 1
+            n = calls["n"]
+            if n == 1:
+                msg = {"role": "assistant", "content": "Writing artifact.", "tool_calls": [{"id": "call_write", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "artifacts/out.txt", "content": "hello\n"})}}]}
+            elif n in (2, 3, 4):
+                msg = {"role": "assistant", "content": f"Reading back artifact (turn {n}).", "tool_calls": [{"id": f"call_read_{n}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "artifacts/out.txt"})}}]}
+            else:
+                msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "call_finish", "type": "function", "function": {"name": "finish_task", "arguments": json.dumps({"summary": "wrote artifact with model compaction"})}}]}
+            return {"id": f"chatcmpl-m-{n}", "object": "chat.completion", "model": "default", "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60}}
+
+        cfg = agent.AgentConfig(
+            proxy_url="http://127.0.0.1:1/v1", model="default", token="unused", actor_handle="builder-1", role="builder", workspace_root=self.ws,
+            lease_seconds=60, heartbeat_seconds=5, max_steps=10, max_attempt_seconds=60, context_length=2000, max_output_tokens=100,
+            compaction=compaction.CompactionConfig(threshold_ratio=0.05, keep_recent_turns=1, summarize_with_model=True),
+        )
+        runtime = agent.AgentRuntime(self.conn, self.builder_row, self.storage, cfg, proxy_call=fake)
+        self.assertIsNotNone(runtime.run_once())
+        detail = service.get_card_detail(self.conn, self.card["id"])
+        self.assertEqual(detail["status"], "Pending Review", [(a["kind"], a["status"], a.get("error")) for a in detail["attempts"]])
+        work = [a for a in detail["attempts"] if a["kind"] == "work"][0]
+        tr = service.get_attempt_transcript(self.conn, work["id"], self.storage)
+        comp_entries = [e for e in tr["entries"] if e.get("type") == "compaction"]
+        self.assertGreaterEqual(len(comp_entries), 1)
+        self.assertTrue(any("MODEL SUMMARY" in (e.get("summary") or "") for e in comp_entries), [e.get("summary") for e in comp_entries])
+        self.assertGreaterEqual(summary_requests["n"], 1)
+        self.assertTrue(any(e.get("fallback") is False for e in comp_entries), comp_entries)
+
     def test_agent_loop_emits_canonical_compaction_entry_and_context_summary(self):
         cfg = agent.AgentConfig(
             proxy_url="http://127.0.0.1:1/v1",

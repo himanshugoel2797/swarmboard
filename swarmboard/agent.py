@@ -220,7 +220,7 @@ class AgentRuntime:
             "You are a swarmboard agent working on a task card. Your workspace is isolated: other workspaces and attempts are not accessible — build from the project repository files present in your workspace and the task description; do not try to read sibling workspaces or other agents' files. Use the provided tools to inspect the workspace/card, "
             "make concrete changes, and run tests/checks. Work only inside the workspace; never attempt to verify your own work, "
             "access admin endpoints, or leak secrets. Keep the final summary concise and factual. "
-            "For code changes, prefer editing files and running tests with run_shell. Files in the workspace (outside artifacts/) are captured as workspace artifacts/diff for review automatically. Be efficient: implement the task with focused edits, run the relevant tests/checks once or twice, and call finish_task promptly once the acceptance criteria are met — do not over-engineer or polish indefinitely."
+            "For code changes, prefer editing files and running tests with run_shell (use the project's setup_command/test_command/lint_command from the project JSON when present). Files in the workspace (outside artifacts/) are captured as workspace artifacts/diff for review automatically. Be efficient: implement the task with focused edits, run the relevant tests/checks once or twice, and call finish_task promptly once the acceptance criteria are met — do not over-engineer or polish indefinitely."
         )
         if mode == "review":
             base_review = (
@@ -390,6 +390,42 @@ class AgentRuntime:
                     continue
             raise AgentError(f"model call failed ({status}/{code}): {msg}")
 
+    def _summarize_dropped(self, dropped: list[dict[str, Any]]) -> str | None:
+        """Model-based compaction summary via the proxy (counted by the proxy usage ledger); None => deterministic fallback."""
+        try:
+            text_parts: list[str] = []
+            for e in dropped[:200]:
+                t = e.get("type")
+                if t == "message":
+                    text_parts.append(f"{e.get('role')}: {str(e.get('content') or '')[:1500]}")
+                elif t == "tool_call":
+                    text_parts.append(f"tool_call {e.get('name')}: {json.dumps(e.get('arguments') or {})[:600]}")
+                elif t == "tool_result":
+                    text_parts.append(f"tool_result {e.get('name') or ''} ok={e.get('ok')}: {str(e.get('output') or e.get('error') or '')[:1000]}")
+                elif t == "compaction":
+                    text_parts.append(f"previous_summary: {str(e.get('summary') or '')[:1000]}")
+            excerpt = "\n".join(text_parts)[:24000]
+            if not excerpt.strip():
+                return None
+            payload = {
+                "model": self.cfg.model,
+                "messages": [
+                    {"role": "system", "content": "Summarize the following agent conversation excerpt concisely for context compaction. Preserve task facts, decisions, files changed, commands/tests and results, errors, open questions and review findings. Output plain text only."},
+                    {"role": "user", "content": excerpt},
+                ],
+                "max_tokens": 600,
+            }
+            status, data, _headers, _err = self._post_model(payload)
+            if status == 200 and isinstance(data, dict):
+                choices = data.get("choices") or []
+                msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+        except Exception:
+            pass
+        return None
+
     def _workspace_artifacts(self, workspace: str) -> list[dict[str, Any]]:
         """Capture workspace state as artifacts for reviewers/improvements: tar.gz of files (excluding .git/artifacts)
         and, for git repos, a binary diff of all changes."""
@@ -410,7 +446,8 @@ class AgentRuntime:
                         file_count += 1
                     except OSError:
                         continue
-        if file_count > 0 and buf.tell() <= 20 * 1024 * 1024:
+        if buf.tell() <= 20 * 1024 * 1024:
+            # upload even an empty snapshot (file_count == 0): deletions are meaningful changes
             out.append({"filename": "workspace-files.tar.gz", "data": buf.getvalue(), "content_type": "application/gzip", "kind": "workspace"})
         if os.path.isdir(os.path.join(ws, ".git")):
             try:
@@ -508,13 +545,22 @@ class AgentRuntime:
         workspace = None
         if mode == "improvement":
             workspace = self._previous_workspace(card_id)
+        fresh_workspace = False
         if workspace is None:
             workspace = self._make_workspace(detail, attempt_id)
+            fresh_workspace = True
             if mode == "improvement":
                 self._materialize_prior_workspace(detail, workspace)
         if mode == "review":
             self._materialize_prior_workspace(detail, workspace)
         self._record_workspace_ref(attempt_id, workspace)
+        if fresh_workspace and mode != "review":
+            try:
+                base = subprocess.run(["git", "-C", workspace, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+                if base.returncode == 0 and base.stdout.strip():
+                    service.append_attempt_event(self.conn, self.actor, attempt_id, "workspace_base", {"base_sha": base.stdout.strip()})
+            except Exception:
+                pass
         if mode == "review":
             role_for_tools = "reviewer"
         elif detail.get("kind") == "plan" or self.cfg.role == "planner":
@@ -632,12 +678,23 @@ class AgentRuntime:
                     raise
                 except Exception:
                     pass
-                # compaction check on context entries/messages
-                if compaction.should_compact(compaction.estimate_tokens(messages), self.cfg.context_length, self.cfg.max_output_tokens, config=self.cfg.compaction):
+                # compaction check on context entries/messages (reserve tool-schema tokens from the context budget)
+                try:
+                    tools_tokens = compaction.estimate_tokens(registry.schemas())
+                except Exception:
+                    tools_tokens = 0
+                effective_context = max(1024, int(self.cfg.context_length) - int(tools_tokens))
+                if compaction.should_compact(compaction.estimate_tokens(messages), effective_context, self.cfg.max_output_tokens, config=self.cfg.compaction):
+                    def _summary_fn(dropped: list[dict[str, Any]]) -> str | None:
+                        if not getattr(self.cfg.compaction, "summarize_with_model", False):
+                            return None
+                        return self._summarize_dropped(dropped)
+
                     comp = compaction.compact_entries(
                         context_entries,
-                        context_length=self.cfg.context_length,
+                        context_length=effective_context,
                         max_output_tokens=self.cfg.max_output_tokens,
+                        summary_fn=_summary_fn,
                         config=self.cfg.compaction,
                         model=self.cfg.model,
                     )

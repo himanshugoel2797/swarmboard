@@ -158,6 +158,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     keep_recent_turns=int(comp_cfg.get("keep_recent_turns", 4)),
                     max_output_reserve_tokens=int(comp_cfg.get("reserve_tokens", 4096)),
                     inline_output_cap=int(comp_cfg.get("max_tool_output_inline", 65536)),
+                    summarize_with_model=bool(comp_cfg.get("summarize_with_model", True)),
                 )
                 sb_kwargs: dict[str, Any] = {}
                 mode = str(sb_cfg_dict.get("mode") or "auto")

@@ -36,6 +36,7 @@ class CompactionConfig:
     tool_schema_reserve_tokens: int = DEFAULT_TOOL_SCHEMA_RESERVE
     inline_output_cap: int = DEFAULT_INLINE_OUTPUT_CAP
     preserve_first_user: bool = True
+    summarize_with_model: bool = False
 
     def __post_init__(self) -> None:
         self.threshold_ratio = min(0.95, max(0.1, float(self.threshold_ratio)))

@@ -151,5 +151,55 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 403)
 
 
+    def test_conflict_detected_when_shared_file_changed_since_builder_base(self):
+        proj, board, repo = self._project("Conf", autonomy="semi_auto")
+        with open(os.path.join(repo, "shared.txt"), "w", encoding="utf-8") as fh:
+            fh.write("v0\n")
+        _git(repo, "add", "-A"); _git(repo, "commit", "-m", "add shared")
+        t1 = service.create_card(self.conn, self.op, board["id"], "Change A", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        t2 = service.create_card(self.conn, self.op, board["id"], "Change B", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        d1 = self._run_work_and_review(t1["id"], {"shared.txt": "A\n"})
+        d2 = self._run_work_and_review(t2["id"], {"shared.txt": "B\n"})
+        self.assertEqual(d1["integration"]["status"], "pending")
+        self.assertEqual(d2["integration"]["status"], "pending")
+        r1 = service.integrate_card(self.conn, self.op, t1["id"], self.storage)
+        self.assertEqual(r1["integration"]["status"], "integrated")
+        self.assertEqual(open(os.path.join(repo, "shared.txt"), encoding="utf-8").read(), "A\n")
+        r2 = service.integrate_card(self.conn, self.op, t2["id"], self.storage)
+        self.assertEqual(r2["integration"]["status"], "conflict", r2["integration"])
+        self.assertIn("shared.txt", r2["integration"]["error"])
+        self.assertEqual(open(os.path.join(repo, "shared.txt"), encoding="utf-8").read(), "A\n")  # not overwritten
+        att = service.get_attention(self.conn)
+        self.assertTrue(any(i["type"] == "integration_problem" and i.get("card_id") == t2["id"] for i in att["items"]))
+
+    def test_deletion_in_builder_workspace_is_integrated(self):
+        proj, board, repo = self._project("Del", autonomy="semi_auto")
+        task = service.create_card(self.conn, self.op, board["id"], "Remove README", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        # builder model: remove README via shell then finish (uses unprivileged sandbox on test host)
+        state = {"n": 0}
+        def bmodel(payload):
+            state["n"] += 1
+            if state["n"] == 1:
+                import sys as _sys
+                exe = _sys.executable.replace("\\", "/")
+                cmd = f'"{exe}" -c "import os; os.remove(\'README.md\')"'
+                msg = {"role": "assistant", "content": "remove", "tool_calls": [{"id": "rm1", "type": "function", "function": {"name": "run_shell", "arguments": json.dumps({"command": cmd})}}]}
+            else:
+                msg = {"role": "assistant", "content": "", "tool_calls": [{"id": "fin", "type": "function", "function": {"name": "finish_task", "arguments": json.dumps({"summary": "removed README"})}}]}
+            return {"id": f"chatcmpl-d-{state['n']}", "object": "chat.completion", "model": "default", "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+        bcfg = agent.AgentConfig(proxy_url="http://127.0.0.1:1/v1", model="default", token="unused", actor_handle="builder-1", role="builder", workspace_root=self.ws, lease_seconds=60, heartbeat_seconds=5, max_steps=8, max_attempt_seconds=60, sandbox=sandbox.SandboxConfig(mode="unprivileged"))
+        b = agent.AgentRuntime(self.conn, self.b1, self.storage, bcfg, proxy_call=bmodel)
+        self.assertIsNotNone(b.run_once())
+        rcfg = agent.AgentConfig(proxy_url="http://127.0.0.1:1/v1", model="default", token="unused", actor_handle="reviewer-1", role="reviewer", workspace_root=self.ws, lease_seconds=60, heartbeat_seconds=5, max_steps=6, max_attempt_seconds=60, sandbox=sandbox.SandboxConfig(mode="unprivileged"))
+        r = agent.AgentRuntime(self.conn, self.r1, self.storage, rcfg, proxy_call=self._reviewer_model())
+        self.assertIsNotNone(r.run_once())
+        detail = service.get_card_detail(self.conn, task["id"])
+        self.assertEqual(detail["status"], "Done", [(a["kind"], a["status"], a.get("error")) for a in detail["attempts"]])
+        out = service.integrate_card(self.conn, self.op, task["id"], self.storage)
+        self.assertEqual(out["integration"]["status"], "integrated", out["integration"])
+        self.assertFalse(os.path.exists(os.path.join(repo, "README.md")))
+        self.assertIn("README.md", out["integration"]["files_changed"])
+
+
 if __name__ == "__main__":
     unittest.main()

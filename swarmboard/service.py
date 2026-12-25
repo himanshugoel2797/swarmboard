@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import subprocess
 import tarfile
+import threading
 from typing import Any
 
 from . import db, transcript as transcript_mod
@@ -2927,7 +2928,66 @@ def _update_integration(conn: sqlite3.Connection, integration_id: int, **fields:
     return conn.execute("SELECT * FROM integrations WHERE id=?", (integration_id,)).fetchone()
 
 
-def _merge_integration_branch(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None) -> sqlite3.Row:
+_REPO_LOCKS: dict[str, threading.Lock] = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+def _repo_lock(repo_path: str) -> threading.Lock:
+    key = os.path.realpath(repo_path or ".")
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
+
+
+def _git_bytes(repo: str, args: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    e = dict(os.environ)
+    e.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return subprocess.run(["git", "-C", repo] + args, capture_output=True, timeout=timeout, env=e)
+
+
+def _base_tree_files(repo_path: str, base_sha: str) -> dict[str, bytes]:
+    """Read all files of a git commit into {path: bytes} (used to distinguish builder changes from later repo changes)."""
+    out: dict[str, bytes] = {}
+    r = _git_bytes(repo_path, ["ls-tree", "-r", "-z", "--full-tree", base_sha])
+    if r.returncode != 0:
+        return out
+    for entry in r.stdout.split(b"\x00"):
+        if not entry:
+            continue
+        try:
+            meta, name = entry.split(b"\t", 1)
+            _mode, typ, sha = meta.split()
+            if typ != b"blob":
+                continue
+            rel = name.decode("utf-8", errors="replace")
+            blob = _git_bytes(repo_path, ["cat-file", "blob", sha.decode()])
+            if blob.returncode == 0:
+                out[rel] = blob.stdout
+        except Exception:
+            continue
+    return out
+
+
+def _workspace_base_sha(conn: sqlite3.Connection, card_id: int) -> str | None:
+    row = conn.execute(
+        """SELECT e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
+           WHERE a.card_id=? AND a.kind IN ('work','improvement') AND e.type='workspace_base' ORDER BY e.id ASC LIMIT 1""",
+        (int(card_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = db.json_load(row["payload"], {})
+        sha = payload.get("base_sha")
+        return str(sha) if sha else None
+    except Exception:
+        return None
+
+
+def _merge_integration_branch_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None) -> sqlite3.Row:
     project = _get_project_row(conn, int(integ["project_id"]))
     repo_path = str(project["repo_path"] or "")
     target = str(integ["target_branch"] or project["merge_target"] or "main")
@@ -2941,7 +3001,9 @@ def _merge_integration_branch(conn: sqlite3.Connection, integ: sqlite3.Row, acto
     m = _git_run(repo_path, ["merge", "--no-ff", branch, "-m", f"swarmboard: integrate card #{int(integ['card_id'])} ({branch})"], env=env)
     if m.returncode != 0:
         _git_run(repo_path, ["merge", "--abort"])
-        return _update_integration(conn, int(integ["id"]), status="conflict", error=f"merge_conflict: {(m.stderr or m.stdout).strip()[:300]}", actor_id=actor_id)
+        row = _update_integration(conn, int(integ["id"]), status="conflict", error=f"merge_conflict: {(m.stderr or m.stdout).strip()[:300]}", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_conflict", {"error": row["error"]})
+        return row
     sha = _git_run(repo_path, ["rev-parse", "HEAD"]).stdout.strip()
     row = _update_integration(conn, int(integ["id"]), status="integrated", integrated_at=db.now(), actor_id=actor_id, error=None, commit_sha=sha or integ["commit_sha"])
     _edge_add(conn, "card", int(integ["card_id"]), "project", int(integ["project_id"]), "integrated_as", actor_id, metadata={"integration_id": int(integ["id"]), "branch": branch, "commit_sha": sha or integ["commit_sha"], "target_branch": target})
@@ -2949,35 +3011,27 @@ def _merge_integration_branch(conn: sqlite3.Connection, integ: sqlite3.Row, acto
     return row
 
 
-def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool) -> sqlite3.Row:
-    """Create branch/commit from the verified workspace snapshot; optionally merge into merge_target."""
+def _merge_integration_branch(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None) -> sqlite3.Row:
+    project = _get_project_row(conn, int(integ["project_id"]))
+    with _repo_lock(str(project["repo_path"] or "")):
+        return _merge_integration_branch_locked(conn, integ, actor_id)
+
+
+def _do_integrate_locked(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool) -> sqlite3.Row:
+    """Create branch/commit from the verified workspace snapshot (conflict-aware vs builder base commit); optionally merge."""
     project = _get_project_row(conn, int(integ["project_id"]))
     repo_path = str(project["repo_path"] or "")
     if not repo_path or not os.path.isdir(os.path.join(repo_path, ".git")):
         row = _update_integration(conn, int(integ["id"]), status="failed", error="repo_not_git: project repo_path is missing or not a git repository", actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
         return row
-    # pending row that already has a branch/commit: just merge if asked
     if integ["status"] == "pending" and integ["commit_sha"] and integ["branch"] and merge_now:
-        return _merge_integration_branch(conn, integ, actor_id)
+        return _merge_integration_branch_locked(conn, integ, actor_id)
     attempt_id = int(integ["attempt_id"])
     try:
-        tar_files, _repo_files_map, changed, violations = _workspace_changes(conn, project, attempt_id, storage_dir)
+        tar_files, repo_files, _raw_changed, _raw_violations = _workspace_changes(conn, project, attempt_id, storage_dir)
     except ApiError as exc:
         row = _update_integration(conn, int(integ["id"]), status="failed", error=f"{exc.code}: {exc.message}", actor_id=actor_id)
-        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
-        return row
-    if violations:
-        row = _update_integration(conn, int(integ["id"]), status="protected_path_violation", error="protected paths modified: " + ", ".join(violations[:10]), files_changed=db.json_dump(changed), actor_id=actor_id)
-        _record_integration_event(conn, row, actor_id, "integration_blocked", {"reason": "protected_path_violation", "files": violations[:20]})
-        return row
-    if not changed:
-        row = _update_integration(conn, int(integ["id"]), status="failed", error="no_changes: workspace matches repository", files_changed="[]", actor_id=actor_id)
-        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
-        return row
-    status_porcelain = _git_run(repo_path, ["status", "--porcelain"]).stdout.strip()
-    if status_porcelain:
-        row = _update_integration(conn, int(integ["id"]), status="failed", error="repo_dirty: project repository working tree has uncommitted changes", actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
         return row
     target = str(project["merge_target"] or project["base_branch"] or "main")
@@ -2987,37 +3041,87 @@ def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | 
             row = _update_integration(conn, int(integ["id"]), status="failed", error=f"target_branch_missing: {target}", actor_id=actor_id)
             _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
             return row
-    branch = f"swarm/card-{int(integ['card_id'])}-attempt-{attempt_id}"
+    # Builder changes are computed against the commit the builder workspace was cloned from (when recorded),
+    # so files changed by other integrations after the builder started are not silently overwritten.
+    base_sha = _workspace_base_sha(conn, int(integ["card_id"]))
+    base_files: dict[str, bytes] | None = None
+    if base_sha and _git_run(repo_path, ["cat-file", "-e", base_sha + "^{commit}"]).returncode == 0:
+        base_files = _base_tree_files(repo_path, base_sha)
+    if base_files is not None:
+        builder_changed: list[str] = []
+        for name, (data, _mode) in tar_files.items():
+            if base_files.get(name) != data:
+                builder_changed.append(name)
+        for name in base_files:
+            if name not in tar_files:
+                builder_changed.append(name)
+        builder_changed = sorted(set(builder_changed))
+        patterns = [".github/workflows/", ".forgejo/workflows/"] + [str(x) for x in db.json_load(project["protected_paths"], [])]
+        violations = [c for c in builder_changed if _is_protected_path(c, patterns)]
+    else:
+        builder_changed = _raw_changed
+        patterns = [".github/workflows/", ".forgejo/workflows/"] + [str(x) for x in db.json_load(project["protected_paths"], [])]
+        violations = _raw_violations
+    if violations:
+        row = _update_integration(conn, int(integ["id"]), status="protected_path_violation", error="protected paths modified: " + ", ".join(violations[:10]), files_changed=db.json_dump(builder_changed), actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_blocked", {"reason": "protected_path_violation", "files": violations[:20]})
+        return row
+    if not builder_changed:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error="no_changes: workspace matches repository", files_changed="[]", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    status_porcelain = _git_run(repo_path, ["status", "--porcelain"]).stdout.strip()
+    if status_porcelain:
+        row = _update_integration(conn, int(integ["id"]), status="failed", error="repo_dirty: project repository working tree has uncommitted changes", actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
+        return row
+    # checkout target and detect conflicts against current target state
     r = _git_run(repo_path, ["checkout", target])
     if r.returncode != 0:
         row = _update_integration(conn, int(integ["id"]), status="failed", error=f"checkout_failed: {(r.stderr or r.stdout).strip()[:300]}", actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
         return row
+    target_sha = _git_run(repo_path, ["rev-parse", "HEAD"]).stdout.strip()
+    current_files = _base_tree_files(repo_path, target_sha)  # git blobs (normalized), not working-tree bytes
+    conflicts: list[str] = []
+    if base_files is not None:
+        for rel in builder_changed:
+            base_c = base_files.get(rel)
+            cur_c = current_files.get(rel)
+            tar_c = tar_files[rel][0] if rel in tar_files else None
+            if cur_c != base_c and cur_c != tar_c:
+                conflicts.append(rel)
+    if conflicts:
+        _git_run(repo_path, ["checkout", "--", "."])
+        row = _update_integration(conn, int(integ["id"]), status="conflict", error="conflict: files changed since builder base: " + ", ".join(conflicts[:10]), files_changed=db.json_dump(builder_changed), actor_id=actor_id)
+        _record_integration_event(conn, row, actor_id, "integration_conflict", {"files": conflicts[:20]})
+        return row
+    branch = f"swarm/card-{int(integ['card_id'])}-attempt-{attempt_id}"
     r = _git_run(repo_path, ["checkout", "-B", branch, target])
     if r.returncode != 0:
         row = _update_integration(conn, int(integ["id"]), status="failed", error=f"branch_failed: {(r.stderr or r.stdout).strip()[:300]}", actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
         return row
-    # apply snapshot changes to the project repository
     try:
-        for rel, (data, mode) in tar_files.items():
+        for rel in builder_changed:
             full = os.path.join(repo_path, rel)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, "wb") as fh:
-                fh.write(data)
-            try:
-                os.chmod(full, mode)
-            except OSError:
-                pass
-        for rel in changed:
-            if rel not in tar_files:
-                full = os.path.join(repo_path, rel)
+            if rel in tar_files:
+                data, mode = tar_files[rel]
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "wb") as fh:
+                    fh.write(data)
+                try:
+                    os.chmod(full, mode)
+                except OSError:
+                    pass
+            else:
                 try:
                     os.remove(full)
                 except OSError:
                     pass
     except OSError as exc:
         _git_run(repo_path, ["checkout", "--", "."])
+        _git_run(repo_path, ["checkout", target])
         row = _update_integration(conn, int(integ["id"]), status="failed", error=f"apply_failed: {exc}", actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
         return row
@@ -3029,16 +3133,22 @@ def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | 
     c = _git_run(repo_path, ["commit", "-m", f"swarmboard: card #{int(integ['card_id'])} {card_row['title']} (attempt #{attempt_id})"], env=env)
     if c.returncode != 0:
         _git_run(repo_path, ["checkout", target])
-        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"commit_failed: {(c.stderr or c.stdout).strip()[:300]}", files_changed=db.json_dump(changed), actor_id=actor_id)
+        row = _update_integration(conn, int(integ["id"]), status="failed", error=f"commit_failed: {(c.stderr or c.stdout).strip()[:300]}", files_changed=db.json_dump(builder_changed), actor_id=actor_id)
         _record_integration_event(conn, row, actor_id, "integration_failed", {"error": row["error"]})
         return row
     commit_sha = _git_run(repo_path, ["rev-parse", "HEAD"]).stdout.strip()
-    row = _update_integration(conn, int(integ["id"]), branch=branch, commit_sha=commit_sha, target_branch=target, files_changed=db.json_dump(changed), diff_sha256=hashlib.sha256(db.json_dump(changed).encode()).hexdigest(), error=None, actor_id=actor_id)
-    _record_integration_event(conn, row, actor_id, "integration_branch_created", {"files": changed[:50], "target_branch": target})
+    row = _update_integration(conn, int(integ["id"]), branch=branch, commit_sha=commit_sha, target_branch=target, files_changed=db.json_dump(builder_changed), diff_sha256=hashlib.sha256(db.json_dump(builder_changed).encode()).hexdigest(), error=None, actor_id=actor_id)
+    _record_integration_event(conn, row, actor_id, "integration_branch_created", {"files": builder_changed[:50], "target_branch": target, "base_sha": base_sha})
     if merge_now:
-        return _merge_integration_branch(conn, row, actor_id)
+        return _merge_integration_branch_locked(conn, row, actor_id)
     _git_run(repo_path, ["checkout", target])
     return conn.execute("SELECT * FROM integrations WHERE id=?", (int(integ["id"]),)).fetchone()
+
+
+def _do_integrate(conn: sqlite3.Connection, integ: sqlite3.Row, actor_id: int | None, storage_dir: str, *, merge_now: bool) -> sqlite3.Row:
+    project = _get_project_row(conn, int(integ["project_id"]))
+    with _repo_lock(str(project["repo_path"] or "")):
+        return _do_integrate_locked(conn, integ, actor_id, storage_dir, merge_now=merge_now)
 
 
 def _create_integration_for_verified(conn: sqlite3.Connection, card_row: sqlite3.Row, actor_id: int | None, storage_dir: str | None) -> sqlite3.Row | None:
