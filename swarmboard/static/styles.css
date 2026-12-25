@@ -377,3 +377,14 @@ pre.code { background: var(--bg); border: 1px solid var(--border); border-radius
   .prov-stage:not(:last-child) .prov-rail::after { left: 10px; top: 20px; }
   .prov-card { padding: 8px; }
 }
+
+/* Provenance lineage chips (idea split / planner intake / plan cards) */
+.integration-lineage { gap: 5px; font-size: 12px; }
+.lineage-idea { color: var(--info); border-color: rgba(75, 184, 232, .5); background: rgba(75, 184, 232, .08); white-space: normal; overflow-wrap: anywhere; }
+.lineage-split { color: var(--accent-2); border-color: rgba(139, 123, 255, .55); background: rgba(139, 123, 255, .1); }
+.lineage-intake { color: var(--warn); border-color: rgba(240, 176, 63, .55); background: rgba(240, 176, 63, .1); }
+.lineage-plan { color: var(--accent); white-space: normal; overflow-wrap: anywhere; }
+.lineage-plan-for, .lineage-project-origin { white-space: normal; overflow-wrap: anywhere; }
+.lineage-parent { color: var(--text-dim); white-space: normal; overflow-wrap: anywhere; }
+.lineage-rationale { color: var(--text-dim); font-size: 12px; overflow-wrap: anywhere; }
+a.pill.lineage-plan:hover { text-decoration: none; border-color: var(--accent); }
