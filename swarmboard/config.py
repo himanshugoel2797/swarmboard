@@ -36,6 +36,9 @@ DEFAULTS: dict[str, Any] = {
         "human_idle_seconds": 60,
         "human_requests_log_content": False,
         "request_timeout_seconds": 600,
+        "upstream_max_retries": 2,
+        "upstream_retry_backoff_seconds": 0.5,
+        "upstream_retry_max_delay_seconds": 5.0,
         "models": {},
     },
     "agents": {

@@ -60,6 +60,10 @@ Client config via `SWARMBOARD_URL`, `SWARMBOARD_TOKEN` or `SWARMBOARD_TOKEN_FILE
 
 Failed work/improvement attempts return to `Pending` with an exponential retry delay (`cards.next_attempt_at`): project policy `retry_backoff_seconds` (default 30) × 2^(failures-1), capped by `retry_backoff_max_seconds` (default 600); set both to 0 to disable. Cards in backoff are skipped by the ready queue and claims return `429 retry_backoff` with `retry_after_seconds`; quarantine at `max_work_attempts` still wins, and success/override/unblock/approve/release clear the backoff.
 
+## Proxy upstream retries
+
+The proxy retries upstream 429/5xx/connection failures (`upstream_max_retries` default 2, `upstream_retry_backoff_seconds` default 0.5, `upstream_retry_max_delay_seconds` default 5.0, honoring numeric `Retry-After`) before streaming/responding; 4xx validation/context errors are never retried.
+
 ## Docs
 
 - `docs/DESIGN.md` — architecture, data model, lifecycle, graph, compaction
