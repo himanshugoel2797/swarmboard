@@ -81,6 +81,10 @@ class LeaseAndControlsTest(ControlsBase):
         for i in range(service.MAX_WORK_ATTEMPTS):
             c = service.claim_card(self.conn, self.b1, t["id"])
             service.finish_attempt(self.conn, self.b1, c["attempt"]["id"], "failed", summary=f"fail {i}", error="boom")
+            if i < service.MAX_WORK_ATTEMPTS - 1:
+                # simulate retry backoff elapsing between attempts
+                self.conn.execute("UPDATE cards SET next_attempt_at=? WHERE id=?", (db.now() - 1, t["id"]))
+                self.conn.commit()
         row = service._get_card_row(self.conn, t["id"])
         self.assertEqual(row["status"], "Blocked")
         events = service.list_events(self.conn, t["id"])
