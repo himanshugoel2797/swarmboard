@@ -47,3 +47,6 @@ No fake data: stats/proxy/status/transcript viewer read live server state; trans
 - **Provenance timeline (card drawer)**: the Origin stage additionally shows `Derived from idea #X - sibling cards (N)` with status pills and click-through links to each sibling derived card (e.g. the other tasks produced by an idea split); cards without siblings render unchanged.
 - **Ready-to-integrate queue**: each integration card's lineage row adds a `+N sibling derived` pill (tooltip lists sibling titles) next to the idea lineage chips; integrations also carry `card_title`, `source_idea` and `origin_idea` from the API.
 - **Playwright coverage**: `tests/test_ui_idea_provenance.py` (desktop + mobile) covers the Integrate lineage chips + sibling pill, the Provenance sibling derived-task list, and the Ideas modal derived-tasks list / Split-Plan actions.
+
+
+Token accounting: UI shows **billed tokens** = prompt tokens (full context re-sent every step, parallel prefill) + completion tokens (generated), summed over all model calls, with the prompt/generated split on the Status page, card drawer Attempts/Cost, attempt metadata, and transcript viewer. Project token budget forms label the budget as billed tokens; per-attempt generation is separately capped by `max_completion_tokens`.

@@ -78,6 +78,18 @@ Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`
 - **Surfaces**: dispatcher notification loop thread (every `interval_seconds`, enabled+configured only); CLI `python -m swarmboard notify [--dry-run]` (direct DB); `GET /api/notifications` (list rows); `POST /api/notifications/test` (human-only test message using configured ntfy URL/topic).
 - **Attention acks**: every attention item carries a stable `key` (`<type>:card:<id>`, `<type>:project:<id>`, `<type>:integration:<id>[:<status>]`), `acked` bool and `ack` metadata when acknowledged. `service.ack_attention(conn, actor, key, note)` (human/planner only, audited `attention_acked`) upserts `attention_acks(key, acked_by, acked_at, note)`. `GET /api/attention` includes acked items flagged `acked` (plus `unacked_count`); `include_acked=0` hides them; acknowledged items are excluded from notification digests. `POST /api/attention/ack {key, note}` is the API. UI attention panel shows an Acknowledge button (human/planner) and dims acknowledged items.
 
+## Token accounting & budgets
+
+- Token counts come from the upstream OpenAI-compatible `usage` block on each model call and are **summed over every call in an attempt** (and across attempts for project budgets).
+  - `prompt_tokens` = **billed input**: the full conversation context (system prompt, tool schemas, history) is re-sent on every step, so this accumulates quickly (~50k per step in a long builder attempt). It is processed by parallel prefill, not sequential generation, so it does not imply hours of generation.
+  - `completion_tokens` = **generated output**: the actual model output tokens across all steps (~100-300 per step).
+- Budgets are enforced separately in the agent loop:
+  - `max_tokens` (default 8,000,000; per-attempt and per-worker/agents config) caps **billed tokens** = `prompt_tokens + completion_tokens` summed over steps. This is the main cost/context-work guard.
+  - `max_completion_tokens` (default 500,000; per-attempt, configurable per worker/`agents.max_completion_tokens`; `0` = unlimited) caps **generated tokens only** (`completion_tokens`), independent of prompt/prefill volume.
+  - Wall-clock is guarded separately by `max_attempt_seconds`.
+- Failure messages distinguish the two: `attempt billed token budget exceeded (...)` vs `attempt completion token budget exceeded (...)`. Project-level `token_budget` also counts billed tokens (prompt + completion, summed over attempts in the project).
+- UI labels these as "billed tokens" with the prompt/generated split (Status page, Admin budget pill, card drawer Attempts/Cost, attempt metadata, transcript viewer, project forms) so cumulative billed counts are not mistaken for generation length.
+
 ## Agent loop: parallel tool calls & continuation
 
 - **Parallel tool calls**: when an assistant turn contains multiple tool calls, the runtime executes independent tools concurrently (`ThreadPoolExecutor`, default up to 8 workers; config `agents.parallel_tools`, `agents.parallel_tool_workers`), while serializing shared-state tools (`board_*` DB access and `browser*` session) with a lock. Transcript entries keep the original call order (all `tool_call` entries, then `tool_result` entries in the same order); `finish_task`/`submit_review` are handled on the main thread and never run in parallel with side-effecting tools.

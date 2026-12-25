@@ -40,7 +40,10 @@ class AgentConfig:
     lease_seconds: float = 1800.0
     heartbeat_seconds: float = 30.0
     max_steps: int = 120
+    # Billed tokens: prompt (full context re-sent each step) + completion (generated), summed over all model calls.
     max_tokens: int = 8_000_000
+    # Generated (completion) tokens only, summed over all model calls; 0 = unlimited.
+    max_completion_tokens: int = 500_000
     max_attempt_seconds: float = 3600.0
     context_length: int = 100_000
     max_output_tokens: int = 4096
@@ -1148,8 +1151,18 @@ class AgentRuntime:
                     cost_usd += float(usage.get("cost") or usage.get("total_cost") or 0.0)
                 except (TypeError, ValueError):
                     pass
-                if prompt_tokens + completion_tokens > self.cfg.max_tokens:
-                    raise AgentError("attempt token budget exceeded")
+                billed_tokens = prompt_tokens + completion_tokens
+                if self.cfg.max_tokens and billed_tokens > self.cfg.max_tokens:
+                    raise AgentError(
+                        f"attempt billed token budget exceeded ({billed_tokens} > {self.cfg.max_tokens} "
+                        f"billed tokens = prompt {prompt_tokens} re-sent context + completion {completion_tokens} generated, "
+                        f"summed over {steps} model calls)"
+                    )
+                if self.cfg.max_completion_tokens and completion_tokens > self.cfg.max_completion_tokens:
+                    raise AgentError(
+                        f"attempt completion token budget exceeded ({completion_tokens} > {self.cfg.max_completion_tokens} "
+                        f"generated tokens over {steps} model calls; prompt/prefill tokens are not counted)"
+                    )
                 choices = data.get("choices") or []
                 msg = (choices[0].get("message") if choices and isinstance(choices[0], dict) else None) or {}
                 content = msg.get("content")

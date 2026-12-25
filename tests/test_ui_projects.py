@@ -52,6 +52,13 @@ class UiMultipleProjectsTest(unittest.TestCase):
         sess.click("#modal-submit")
         sess.wait_for(selector="#project-select")
         sess.wait_for(text="First project task")
+        # Status page labels cumulative prompt+completion tokens as billed, with generated split
+        sess.click('a[data-view="status"]')
+        sess.wait_for(text="Tokens billed")
+        snap_status = sess.snapshot()
+        self.assertIn("generated", snap_status["text"])
+        sess.click('a[data-view="board"]')
+        sess.wait_for(text="First project task")
         # switcher offers new project option + button for humans
         self.assertTrue(os.path.exists(self.shots))
         html = sess._page.inner_html("#project-switcher")

@@ -2731,9 +2731,23 @@ def finish_attempt(
                     "SELECT COALESCE(MAX(created_at),0) FROM events WHERE card_id=? AND type='state_change' AND payload LIKE '%\"source\":\"unblock\"%'",
                     (card["id"],),
                 ).fetchone()[0]
+                last_unblock_event_id = conn.execute(
+                    "SELECT COALESCE(MAX(id),0) FROM events WHERE card_id=? AND type='state_change' AND payload LIKE '%\"source\":\"unblock\"%'",
+                    (card["id"],),
+                ).fetchone()[0]
+                # Count failures since the latest unblock by event order (not timestamps: wall-clock resolution can
+                # tie on Windows, which previously miscounted the first failure after an unblock).
                 failed_count = int(conn.execute(
-                    "SELECT COUNT(*) FROM attempts WHERE card_id=? AND kind IN ('work','improvement') AND status IN ('failed','cancelled','preempted') AND COALESCE(ended_at,0) > ?",
-                    (card["id"], float(last_unblock or 0)),
+                    """SELECT COUNT(*) FROM attempts a
+                       WHERE a.card_id=? AND a.kind IN ('work','improvement') AND a.status IN ('failed','cancelled','preempted')
+                         AND (
+                           EXISTS (SELECT 1 FROM events e WHERE e.card_id=a.card_id AND e.type='attempt_finished'
+                                   AND CAST(json_extract(e.payload,'$.attempt_id') AS INTEGER)=a.id AND e.id > ?)
+                           OR (NOT EXISTS (SELECT 1 FROM events e2 WHERE e2.card_id=a.card_id AND e2.type='attempt_finished'
+                                   AND CAST(json_extract(e2.payload,'$.attempt_id') AS INTEGER)=a.id)
+                               AND COALESCE(a.ended_at,0) > ?)
+                         )""",
+                    (card["id"], int(last_unblock_event_id or 0), float(last_unblock or 0)),
                 ).fetchone()[0]) + 1  # include the current failure (attempt row not yet updated)
                 base_backoff = 30.0
                 max_backoff = 600.0
