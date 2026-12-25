@@ -280,8 +280,20 @@
     const byStatus = {};
     columns.forEach((c) => (byStatus[c] = []));
     leafCards.forEach((c) => { if (!byStatus[c.status]) byStatus[c.status] = []; byStatus[c.status].push(c); });
-    // epics first, then priority
-    Object.values(byStatus).forEach((arr) => arr.sort((a, b) => (a.kind === "epic" ? -1 : 0) - (b.kind === "epic" ? -1 : 0) || b.priority - a.priority || a.sort_key - b.sort_key));
+    // Column ordering: epics first; Done/Cancelled/Promoted newest-completed first (updated_at desc);
+    // active/queued columns by priority desc, sort_key asc, id asc.
+    const finishedStatuses = new Set(["Done", "Cancelled", "Promoted"]);
+    function cardOrder(status) {
+      return (a, b) => {
+        const epic = (a.kind === "epic" ? 0 : 1) - (b.kind === "epic" ? 0 : 1);
+        if (epic) return epic;
+        if (finishedStatuses.has(status)) {
+          return (Number(b.updated_at || 0) - Number(a.updated_at || 0)) || (Number(b.id || 0) - Number(a.id || 0));
+        }
+        return (Number(b.priority || 0) - Number(a.priority || 0)) || (Number(a.sort_key || 0) - Number(b.sort_key || 0)) || (Number(a.id || 0) - Number(b.id || 0));
+      };
+    }
+    Object.entries(byStatus).forEach(([status, arr]) => arr.sort(cardOrder(status)));
 
     const wip = board.wip_limits || {};
     main.innerHTML = `

@@ -83,12 +83,21 @@ Agents cannot PATCH `status`, `acceptance_criteria`, `verification_instructions`
 - Token counts come from the upstream OpenAI-compatible `usage` block on each model call and are **summed over every call in an attempt** (and across attempts for project budgets).
   - `prompt_tokens` = **billed input**: the full conversation context (system prompt, tool schemas, history) is re-sent on every step, so this accumulates quickly (~50k per step in a long builder attempt). It is processed by parallel prefill, not sequential generation, so it does not imply hours of generation.
   - `completion_tokens` = **generated output**: the actual model output tokens across all steps (~100-300 per step).
-- Budgets are enforced separately in the agent loop:
-  - `max_tokens` (default 8,000,000; per-attempt and per-worker/agents config) caps **billed tokens** = `prompt_tokens + completion_tokens` summed over steps. This is the main cost/context-work guard.
-  - `max_completion_tokens` (default 500,000; per-attempt, configurable per worker/`agents.max_completion_tokens`; `0` = unlimited) caps **generated tokens only** (`completion_tokens`), independent of prompt/prefill volume.
-  - Wall-clock is guarded separately by `max_attempt_seconds`.
-- Failure messages distinguish the two: `attempt billed token budget exceeded (...)` vs `attempt completion token budget exceeded (...)`. Project-level `token_budget` also counts billed tokens (prompt + completion, summed over attempts in the project).
-- UI labels these as "billed tokens" with the prompt/generated split (Status page, Admin budget pill, card drawer Attempts/Cost, attempt metadata, transcript viewer, project forms) so cumulative billed counts are not mistaken for generation length.
+- Budgets: there is **no billed/prompt-token cap** in the agent loop (the old per-attempt `max_tokens` billed cap was removed — cumulative prompt tokens are dominated by repeated context re-sends and killed legitimate long attempts). Attempt length is bounded by `max_steps` and wall-clock `max_attempt_seconds`.
+  - `max_completion_tokens` (default 500,000; per-attempt, configurable per worker/`agents.max_completion_tokens`; `0` = unlimited) caps **generated tokens only** (`completion_tokens`), independent of prompt/prefill volume. Failure message: `attempt completion token budget exceeded (...)`.
+  - Project-level `token_budget` remains an optional policy cap (default `0` = unlimited); it sums prompt+completion over attempts in the project.
+- UI shows token usage split into prompt (billed input, re-sent context) and generated (completion) tokens for accounting; only generated tokens have a per-attempt budget.
+
+## Reasoning effort per stage
+
+- The upstream `default` model advertises `supported_parameters` including `reasoning`/`reasoning_effort` with `supported_efforts: ["low", "medium", "high", "xhigh", "max"]`. Agent model calls send a top-level `reasoning_effort` field (validated against that list; `default`/`none`/empty omits the field so the provider default applies).
+- **Default effort levels by stage** (`agents.reasoning_effort`):
+  - `planner`: **high** — planning/decomposition and plan review.
+  - `builder`: **high** — work and improvement attempts on tasks/bugs.
+  - `reviewer`: **medium** — independent verification/review attempts (task and plan review).
+  - `compaction`: **low** — model-based conversation summarization during context compaction (`_summarize_dropped`).
+- **Configuration**: `agents.reasoning_effort` can be an object with keys `planner`, `builder`, `reviewer`, `compaction` or a single string applied to all stages. Per-worker overrides: `workers[].reasoning_effort` (string or object with stage keys / `default` / `compaction`) and `workers[].compaction_reasoning_effort`. Invalid values fail fast at dispatcher startup with a clear error.
+- Reasoning tokens are reported by the provider in `completion_tokens` (`completion_tokens_details.reasoning_tokens`) and therefore count toward `max_completion_tokens`; they do not affect prompt-token accounting. The proxy forwards `reasoning_effort` unchanged to the upstream.
 
 ## Project app preview & parallel planning
 

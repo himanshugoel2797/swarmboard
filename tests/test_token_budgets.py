@@ -45,23 +45,6 @@ class TokenBudgetTest(unittest.TestCase):
     def _call(self, cid, name, args):
         return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
 
-    def test_billed_budget_counts_prompt_plus_completion_summed_over_steps(self):
-        task = self._task("Billed cap")
-        n = {"n": 0}
-
-        def fake(payload):
-            n["n"] += 1
-            return self._resp([self._call(f"w{n['n']}", "write_file", {"path": f"f{n['n']}.txt", "content": "x"})], prompt_tokens=60, completion_tokens=10)
-
-        # max_tokens=100 is billed (prompt+completion): step1=70 ok, step2=140 > 100 -> fail
-        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(max_steps=6, max_tokens=100, max_completion_tokens=0), proxy_call=fake)
-        res = rt.run_once()
-        self.assertEqual(res["status"], "failed")
-        self.assertIn("attempt billed token budget exceeded", res["error"])
-        self.assertIn("prompt 120", res["error"])
-        self.assertIn("completion 20", res["error"])
-        self.assertEqual(n["n"], 2)
-
     def test_completion_budget_only_counts_generated_tokens_not_prompt(self):
         task = self._task("Completion cap")
         n = {"n": 0}
@@ -72,8 +55,8 @@ class TokenBudgetTest(unittest.TestCase):
                 return self._resp([self._call("f1", "finish_task", {"summary": "done"})], prompt_tokens=1000, completion_tokens=1)
             return self._resp([self._call(f"w{n['n']}", "write_file", {"path": f"f{n['n']}.txt", "content": "x"})], prompt_tokens=1000, completion_tokens=10)
 
-        # completion cap 15: step1=10 ok, step2=20 > 15 -> fail, despite 2000 prompt tokens (< max_tokens)
-        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(max_steps=6, max_tokens=1_000_000, max_completion_tokens=15), proxy_call=fake)
+        # completion cap 15: step1=10 ok, step2=20 > 15 -> fail, despite 2000 prompt tokens
+        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(max_steps=6, max_completion_tokens=15), proxy_call=fake)
         res = rt.run_once()
         self.assertEqual(res["status"], "failed")
         self.assertIn("attempt completion token budget exceeded", res["error"])
@@ -91,17 +74,34 @@ class TokenBudgetTest(unittest.TestCase):
                 return self._resp([self._call("w1", "write_file", {"path": "a.txt", "content": "A\n"})], prompt_tokens=50_000, completion_tokens=5)
             return self._resp([self._call("f1", "finish_task", {"summary": "done"})], prompt_tokens=60_000, completion_tokens=5)
 
-        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(max_steps=6, max_tokens=8_000_000, max_completion_tokens=100), proxy_call=fake)
+        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(max_steps=6, max_completion_tokens=100), proxy_call=fake)
         res = rt.run_once()
         self.assertEqual(res["status"], "succeeded")
         self.assertEqual(res["tokens"]["completion"], 10)
         self.assertEqual(res["tokens"]["prompt"], 110_000)
 
-    def test_default_config_includes_separate_completion_budget(self):
+    def test_no_billed_token_budget_huge_prompt_accumulation_succeeds(self):
+        task = self._task("No billed cap")
+        n = {"n": 0}
+
+        def fake(payload):
+            n["n"] += 1
+            if n["n"] == 1:
+                return self._resp([self._call("w1", "write_file", {"path": "a.txt", "content": "A\n"})], prompt_tokens=10_000_000, completion_tokens=5)
+            return self._resp([self._call("f1", "finish_task", {"summary": "done"})], prompt_tokens=10_000_000, completion_tokens=5)
+
+        rt = agent.AgentRuntime(self.conn, self.builder_row, self.storage, self._cfg(max_steps=6, max_completion_tokens=100), proxy_call=fake)
+        res = rt.run_once()
+        self.assertEqual(res["status"], "succeeded", res.get("error"))
+        self.assertEqual(res["tokens"]["prompt"], 20_000_000)
+        self.assertEqual(res["tokens"]["completion"], 10)
+
+    def test_default_config_has_completion_budget_only_no_billed_cap(self):
         agents_cfg = config.DEFAULTS["agents"]
-        self.assertEqual(agents_cfg["max_tokens"], 8_000_000)
+        self.assertNotIn("max_tokens", agents_cfg)
         self.assertEqual(agents_cfg["max_completion_tokens"], 500_000)
         self.assertEqual(agent.AgentConfig().max_completion_tokens, 500_000)
+        self.assertFalse(hasattr(agent.AgentConfig(), "max_tokens"))
 
 
 if __name__ == "__main__":

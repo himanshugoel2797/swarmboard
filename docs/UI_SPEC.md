@@ -53,7 +53,7 @@ No fake data: stats/proxy/status/transcript viewer read live server state; trans
 - **Playwright coverage**: `tests/test_ui_idea_provenance.py` (desktop + mobile) covers the Integrate lineage chips + sibling pill, the Provenance sibling derived-task list, and the Ideas modal derived-tasks list / Split-Plan actions.
 
 
-Token accounting: UI shows **billed tokens** = prompt tokens (full context re-sent every step, parallel prefill) + completion tokens (generated), summed over all model calls, with the prompt/generated split on the Status page, card drawer Attempts/Cost, attempt metadata, and transcript viewer. Project token budget forms label the budget as billed tokens; per-attempt generation is separately capped by `max_completion_tokens`.
+Token accounting: UI shows **billed tokens** = prompt tokens (full context re-sent every step, parallel prefill) + completion tokens (generated), summed over all model calls, with the prompt/generated split on the Status page, card drawer Attempts/Cost, attempt metadata, and transcript viewer. Per-attempt generation is capped by `max_completion_tokens` (generated tokens only); there is no per-attempt billed/prompt-token budget. Project-level token_budget (optional, default 0 = unlimited) sums prompt+completion over attempts.
 
 ### Project result access (app preview links)
 
@@ -62,3 +62,6 @@ Token accounting: UI shows **billed tokens** = prompt tokens (full context re-se
 - **Admin -> Projects**: each previewable project row has an **Open app** link (`a[data-preview-link]`, same href/target/rel).
 - **Mobile**: the link/bar wrap and never overflow horizontally; the preview app itself renders on mobile viewports.
 - **Playwright coverage**: `tests/test_ui_preview.py` (desktop + mobile) verifies link visibility/href/target/rel, the copy-link toast, absence of links for non-previewable projects, `/preview/<id>/` + asset responses, clicking the link opens the app in a new tab, and no page errors/horizontal overflow.
+
+
+Column ordering: epics first within each column; **Done/Cancelled/Promoted** sorted newest-finished first (`updated_at` desc, id desc) so the Done column reflects completion order; **Backlog/Pending/In Progress/Pending Review/Needs Improvement/Blocked** sorted by priority desc, then sort_key/id asc.

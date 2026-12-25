@@ -40,10 +40,15 @@ class AgentConfig:
     lease_seconds: float = 1800.0
     heartbeat_seconds: float = 30.0
     max_steps: int = 120
-    # Billed tokens: prompt (full context re-sent each step) + completion (generated), summed over all model calls.
-    max_tokens: int = 8_000_000
     # Generated (completion) tokens only, summed over all model calls; 0 = unlimited.
+    # (No billed/prompt-token budget: cumulative prompt tokens are dominated by context re-sends and
+    # are not a meaningful work limit; max_steps / max_attempt_seconds guard attempt length instead.)
     max_completion_tokens: int = 500_000
+    # Provider reasoning effort for this worker's work/review/plan calls and for compaction summaries.
+    # Values: low | medium | high | xhigh | max | default (omit the parameter). Configured per stage
+    # in agents.reasoning_effort {planner,builder,reviewer,compaction} and overridable per worker.
+    reasoning_effort: str | None = None
+    compaction_reasoning_effort: str | None = None
     max_attempt_seconds: float = 3600.0
     context_length: int = 100_000
     max_output_tokens: int = 4096
@@ -684,6 +689,9 @@ class AgentRuntime:
     def _call_model(self, messages: list[dict[str, Any]], tool_schemas: list[dict[str, Any]], ctx: dict[str, Any]) -> dict[str, Any]:
         """Call proxy with human-preemption pause handling; returns response dict."""
         payload: dict[str, Any] = {"model": str(ctx.get("model") or self.cfg.model), "messages": messages, "tools": tool_schemas, "tool_choice": "auto"}
+        effort = ctx.get("reasoning_effort") or self.cfg.reasoning_effort
+        if effort and str(effort).strip().lower() not in ("", "default", "none", "off"):
+            payload["reasoning_effort"] = str(effort).strip().lower()
         attempts = 0
         while True:
             attempts += 1
@@ -760,6 +768,9 @@ class AgentRuntime:
                 ],
                 "max_tokens": 600,
             }
+            comp_effort = self.cfg.compaction_reasoning_effort if self.cfg.compaction_reasoning_effort is not None else self.cfg.reasoning_effort
+            if comp_effort and str(comp_effort).strip().lower() not in ("", "default", "none", "off"):
+                payload["reasoning_effort"] = str(comp_effort).strip().lower()
             status, data, _headers, _err = self._post_model(payload)
             if status == 200 and isinstance(data, dict):
                 choices = data.get("choices") or []
@@ -1162,13 +1173,6 @@ class AgentRuntime:
                     cost_usd += float(usage.get("cost") or usage.get("total_cost") or 0.0)
                 except (TypeError, ValueError):
                     pass
-                billed_tokens = prompt_tokens + completion_tokens
-                if self.cfg.max_tokens and billed_tokens > self.cfg.max_tokens:
-                    raise AgentError(
-                        f"attempt billed token budget exceeded ({billed_tokens} > {self.cfg.max_tokens} "
-                        f"billed tokens = prompt {prompt_tokens} re-sent context + completion {completion_tokens} generated, "
-                        f"summed over {steps} model calls)"
-                    )
                 if self.cfg.max_completion_tokens and completion_tokens > self.cfg.max_completion_tokens:
                     raise AgentError(
                         f"attempt completion token budget exceeded ({completion_tokens} > {self.cfg.max_completion_tokens} "

@@ -20,6 +20,67 @@ _WORKERS: dict[str, dict[str, Any]] = {}
 _WORKERS_LOCK = threading.Lock()
 
 
+
+REASONING_EFFORT_VALUES = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_REASONING_EFFORTS = {"planner": "high", "builder": "high", "reviewer": "medium", "compaction": "low"}
+
+
+def _normalize_effort(value: Any, *, where: str) -> str | None:
+    """Normalize a reasoning effort setting. None/''/'default' => omit the parameter."""
+    if value is None:
+        return None
+    v = str(value).strip().lower()
+    if v in ("", "default", "none", "off"):
+        return "default"
+    if v not in REASONING_EFFORT_VALUES:
+        raise ValueError(f"invalid reasoning_effort {value!r} for {where}; expected one of {', '.join(REASONING_EFFORT_VALUES)} or 'default'")
+    return v
+
+
+def resolve_reasoning_efforts(role: str, worker: dict[str, Any], agents_cfg: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Return (primary_stage_effort, compaction_effort) for a worker role.
+
+    Config precedence:
+      primary:    worker.reasoning_effort (str or {stage/...}) > agents.reasoning_effort (str or {stage})
+                  > DEFAULT_REASONING_EFFORTS[stage] (planner=high, builder=high, reviewer=medium)
+      compaction: worker.compaction_reasoning_effort (or worker.reasoning_effort.compaction)
+                  > agents.reasoning_effort.compaction (or agents string) > DEFAULT_REASONING_EFFORTS['compaction'] (low)
+    """
+    stage = "planner" if role == "planner" else ("reviewer" if role == "reviewer" else "builder")
+    cfg_eff = agents_cfg.get("reasoning_effort")
+    w_eff = worker.get("reasoning_effort")
+    handle = worker.get("handle") or role
+
+    primary_raw: Any = None
+    comp_raw: Any = None
+    if isinstance(w_eff, dict):
+        primary_raw = w_eff.get(stage) if w_eff.get(stage) is not None else w_eff.get("default")
+        comp_raw = w_eff.get("compaction")
+    elif w_eff is not None:
+        primary_raw = w_eff
+    if primary_raw is None:
+        if isinstance(cfg_eff, dict):
+            primary_raw = cfg_eff.get(stage)
+        elif cfg_eff is not None:
+            primary_raw = cfg_eff
+    if primary_raw is None:
+        primary_raw = DEFAULT_REASONING_EFFORTS.get(stage)
+
+    if comp_raw is None:
+        comp_raw = worker.get("compaction_reasoning_effort")
+    if comp_raw is None:
+        if isinstance(cfg_eff, dict):
+            comp_raw = cfg_eff.get("compaction")
+        elif cfg_eff is not None:
+            comp_raw = cfg_eff
+    if comp_raw is None:
+        comp_raw = DEFAULT_REASONING_EFFORTS.get("compaction")
+
+    return (
+        _normalize_effort(primary_raw, where=f"worker {handle} ({stage})"),
+        _normalize_effort(comp_raw, where=f"worker {handle} (compaction)"),
+    )
+
 def get_workers_status() -> list[dict[str, Any]]:
     with _WORKERS_LOCK:
         return [dict(v) for v in _WORKERS.values()]
@@ -227,6 +288,7 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     sb_cfg = sandbox_mod.SandboxConfig(**sb_kwargs)
                 except Exception:
                     sb_cfg = sandbox_mod.SandboxConfig()
+                primary_effort, compaction_effort = resolve_reasoning_efforts(role, worker, agents_cfg)
                 a_cfg = agent_mod.AgentConfig(
                     proxy_url=proxy_url,
                     model=model,
@@ -238,9 +300,10 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
                     heartbeat_seconds=float(worker.get("heartbeat_seconds") or agents_cfg.get("heartbeat_seconds", 30)),
                     max_steps=int(worker.get("max_steps") or (40 if role == "planner" else agents_cfg.get("max_steps", 120))),
                     parallel_tools=bool(worker.get("parallel_tools", agents_cfg.get("parallel_tools", True))),
-                    max_tokens=int(worker.get("max_tokens") or (8_000_000 if role == "planner" else (8_000_000 if role == "reviewer" else agents_cfg.get("max_tokens", 8_000_000)))),
                     max_completion_tokens=int(worker["max_completion_tokens"]) if worker.get("max_completion_tokens") is not None else int(agents_cfg.get("max_completion_tokens", 500_000)),
                     max_attempt_seconds=float(worker.get("max_attempt_seconds") or agents_cfg.get("max_attempt_seconds", 3600)),
+                    reasoning_effort=primary_effort,
+                    compaction_reasoning_effort=compaction_effort,
                     context_length=context_length,
                     max_output_tokens=max_output,
                     compaction=compaction_cfg,
