@@ -9,6 +9,7 @@ Integration hook called by `swarmboard serve`:
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -140,6 +141,175 @@ def _local_proxy_url(cfg: dict[str, Any]) -> str:
     return f"http://{host}:{port}/v1"
 
 
+def _exploration_description(project: dict[str, Any], max_proposals: int) -> str:
+    return (
+        f"Autonomous exploration cycle for project '{project.get('name')}' — the human is idle and there is no active or pending work.\n\n"
+        f"Project description:\n{project.get('description') or '(none)'}\n\n"
+        f"Repository: {project.get('repo_path') or project.get('repo_url') or '(none)'} (base branch {project.get('base_branch')})\n"
+        f"Test command: {project.get('test_command') or '(none)'}\n\n"
+        "You are the swarm's research and improvement planner. Inspect the repository (read-only), existing cards, ideas, comments, "
+        "recent events/attempts/artifacts, and propose the highest-value next work. Do NOT modify code.\n\n"
+        "Focus areas:\n"
+        "1. Bug/fix review: find real bugs, regressions, missing edge cases, weak tests, security or performance issues in the current repo and recent changes; create concrete fix tasks.\n"
+        "2. Research and iterative development: propose promising research directions, hypotheses, experiments, metrics/evaluation tasks and incremental improvements. "
+        "Create ideas (board_create_idea, scope='project') for open-ended/longer-horizon directions and concrete tasks for experiments/implementation.\n"
+        "3. Idea refinement: review open project ideas; refine/comment and split clear ones into actionable tasks.\n"
+        "4. Follow-ups: review recent cards/comments/verification evidence and propose follow-up fixes or next iterations where warranted.\n\n"
+        "Rules:\n"
+        f"- Create at most {max_proposals} new tasks total; prefer small, concrete, independently verifiable tasks with explicit acceptance_criteria and verification_instructions (tests/checks/metrics to run).\n"
+        "- Avoid duplicates of existing cards or ideas (inspect board_list_cards and board_list_ideas first); no empty epics; no code changes.\n"
+        "- For research/experiment tasks state the hypothesis/metric/experiment and how to verify it; for bug tasks state the concrete failure and regression test.\n"
+        "- Create tasks Pending (the harness converts them to Backlog when plan approval is required); create ideas with board_create_idea.\n"
+        "- Call finish_task with a concise summary of proposals (ids/titles and rationale) as soon as the plan is complete."
+    )
+
+
+def run_exploration_cycle(paths: dict[str, str], cfg: dict[str, Any], proxy: Any = None, conn: Any = None) -> list[dict[str, Any]]:
+    """One autonomous exploration pass: when enabled, human idle, and a project has no active/pending work,
+    create an exploration plan card so the planner reviews the repo/ideas and proposes research directions,
+    bug fixes and follow-up tasks. Rate-limited/cooldown per project; safe to call periodically."""
+    ecfg = ((cfg or {}).get("agents") or {}).get("exploration") or {}
+    if not ecfg.get("enabled", False):
+        return []
+    if ecfg.get("idle_only", True):
+        if proxy is None or not hasattr(proxy, "human_active"):
+            return []
+        try:
+            if proxy.human_active():
+                return []
+        except Exception:
+            return []
+    own_conn = conn is None
+    c = conn if conn is not None else db.connect(paths["db_path"])
+    try:
+        # planner actor (must have role planner); use configured planner worker if present
+        planner_row = None
+        workers = ((cfg or {}).get("agents") or {}).get("workers") or []
+        for w in workers:
+            if isinstance(w, dict) and str(w.get("role") or "") == "planner" and w.get("handle"):
+                row = service._get_actor_by_handle(c, str(w["handle"]).strip().lower())
+                if row is not None and dict(row).get("role") == "planner":
+                    planner_row = row
+                    break
+        if planner_row is None:
+            row = c.execute("SELECT * FROM actors WHERE kind='agent' AND role='planner' AND disabled=0 ORDER BY id LIMIT 1").fetchone()
+            if row is None:
+                return []
+            planner_row = row
+
+        now = db.now()
+        try:
+            max_per_hour = max(0, int(ecfg.get("max_cycles_per_hour", 2) or 0))
+        except (TypeError, ValueError):
+            max_per_hour = 2
+        try:
+            cooldown = max(0.0, float(ecfg.get("cooldown_seconds", 600) or 0))
+        except (TypeError, ValueError):
+            cooldown = 600.0
+        try:
+            max_projects = max(1, int(ecfg.get("max_projects_per_cycle", 1) or 1))
+        except (TypeError, ValueError):
+            max_projects = 1
+        try:
+            max_proposals = max(1, int(ecfg.get("max_proposals", 6) or 6))
+        except (TypeError, ValueError):
+            max_proposals = 6
+
+        recent_rows = c.execute(
+            "SELECT payload, created_at FROM events WHERE type='exploration_requested' AND created_at > ? ORDER BY id DESC",
+            (now - 3600.0,),
+        ).fetchall()
+        recent: list[tuple[int | None, float]] = []
+        for r in recent_rows:
+            try:
+                payload = json.loads(r["payload"]) if isinstance(r["payload"], str) else (r["payload"] or {})
+            except Exception:
+                payload = {}
+            try:
+                recent.append((int(payload.get("project_id")) if payload.get("project_id") is not None else None, float(r["created_at"] or 0)))
+            except Exception:
+                recent.append((None, float(r["created_at"] or 0)))
+        if max_per_hour and len(recent) >= max_per_hour:
+            return []
+
+        wanted_ids = {int(x) for x in (ecfg.get("project_ids") or []) if str(x).strip().isdigit()}
+        created: list[dict[str, Any]] = []
+        for proj in service.list_projects(c):
+            if len(created) >= max_projects:
+                break
+            pid = int(proj["id"])
+            if wanted_ids and pid not in wanted_ids:
+                continue
+            if int(proj.get("paused") or 0) == 1:
+                continue
+            # cooldown per project
+            if cooldown and any(rpid == pid and ts > now - cooldown for rpid, ts in recent):
+                continue
+            # idle check: no active work/review/improvement/pending claimable work, and no pending Backlog proposals
+            counts = c.execute(
+                """SELECT
+                     SUM(CASE WHEN c.status IN ('In Progress','Pending Review','Needs Improvement') THEN 1 ELSE 0 END) AS active,
+                     SUM(CASE WHEN c.status = 'Pending' AND c.kind IN ('task','bug','plan') THEN 1 ELSE 0 END) AS pending,
+                     SUM(CASE WHEN c.status = 'Backlog' THEN 1 ELSE 0 END) AS backlog
+                   FROM cards c JOIN boards b ON b.id=c.board_id
+                   WHERE b.project_id=? AND c.kind IN ('task','bug','plan')""",
+                (pid,),
+            ).fetchone()
+            if int(counts["active"] or 0) > 0 or int(counts["pending"] or 0) > 0 or int(counts["backlog"] or 0) > 0:
+                continue
+            desc = _exploration_description(dict(proj), max_proposals)
+            res = service.create_plan_request(
+                c, planner_row, pid,
+                title=f"Explore: {proj['name']} — research & improvement cycle",
+                description=desc,
+            )
+            if not res.get("created"):
+                continue
+            plan_card = res["plan_card"]
+            try:
+                service._log_event(
+                    c,
+                    card_id=int(plan_card["id"]),
+                    actor_id=int(planner_row["id"]),
+                    type_="exploration_requested",
+                    payload={"project_id": pid, "plan_card_id": int(plan_card["id"]), "trigger": "idle_exploration", "human_idle": True, "max_proposals": max_proposals},
+                )
+            except Exception:
+                pass
+            created.append({"project_id": pid, "plan_card_id": int(plan_card["id"])})
+        return created
+    finally:
+        if own_conn:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def _exploration_loop(paths: dict[str, str], stop_event: threading.Event, cfg: dict[str, Any], proxy: Any = None, interval: float | None = None) -> None:
+    """Periodically run the autonomous exploration cycle when the human is idle (config: agents.exploration)."""
+    ecfg = ((cfg or {}).get("agents") or {}).get("exploration") or {}
+    try:
+        every = float(interval if interval is not None else ecfg.get("interval_seconds", 60) or 60)
+    except (TypeError, ValueError):
+        every = 60.0
+    every = max(1.0, every)
+    conn = db.connect(paths["db_path"])
+    try:
+        while not stop_event.is_set():
+            try:
+                if ecfg.get("enabled", False):
+                    run_exploration_cycle(paths, cfg, proxy=proxy, conn=conn)
+            except Exception:
+                pass
+            stop_event.wait(every)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _notify_loop(paths: dict[str, str], stop_event: threading.Event, cfg: dict[str, Any], interval: float | None = None) -> None:
     """Periodically dispatch high-severity attention notifications to ntfy (when enabled)."""
     ncfg = (cfg or {}).get("notifications") or {}
@@ -226,6 +396,9 @@ def start_agents(cfg: dict[str, Any], paths: dict[str, str], proxy: Any = None) 
     reaper_thread.start()
     notify_thread = threading.Thread(target=_notify_loop, args=(paths, stop_event, cfg), name="swarmboard-notifications", daemon=True)
     notify_thread.start()
+    if ((agents_cfg.get("exploration") or {}).get("enabled", False)):
+        exploration_thread = threading.Thread(target=_exploration_loop, args=(paths, stop_event, cfg, proxy), name="swarmboard-exploration", daemon=True)
+        exploration_thread.start()
 
     for worker in workers:
         if not isinstance(worker, dict) or not worker.get("handle"):

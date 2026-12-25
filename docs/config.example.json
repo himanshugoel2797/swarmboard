@@ -40,6 +40,16 @@
       "reviewer": "medium",
       "compaction": "low"
     },
+    "exploration": {
+      "enabled": false,
+      "interval_seconds": 60,
+      "idle_only": true,
+      "cooldown_seconds": 600,
+      "max_cycles_per_hour": 2,
+      "max_projects_per_cycle": 1,
+      "max_proposals": 6,
+      "project_ids": []
+    },
     "max_plan_size": 50,
     "safe_repo_roots": [],
     "planner_auto_intake": true,
