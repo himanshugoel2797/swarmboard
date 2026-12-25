@@ -172,6 +172,10 @@ def _project_public(row: sqlite3.Row) -> dict[str, Any]:
     d["retry_backoff_seconds"] = float(d.get("retry_backoff_seconds") if d.get("retry_backoff_seconds") is not None else 30.0)
     d["retry_backoff_max_seconds"] = float(d.get("retry_backoff_max_seconds") if d.get("retry_backoff_max_seconds") is not None else 600.0)
     d["paused"] = int(d.get("paused") or 0)
+    repo_path = str(d.get("repo_path") or "")
+    preview_available = bool(repo_path and os.path.isdir(repo_path) and os.path.isfile(os.path.join(repo_path, "index.html")))
+    d["preview_available"] = preview_available
+    d["preview_url"] = f"/preview/{int(d.get('id') or 0)}/" if preview_available else ""
     return d
 
 

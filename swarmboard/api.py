@@ -21,14 +21,31 @@ IDEMPOTENCY_TTL_SECONDS = 24 * 3600
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
     ".ico": "image/x-icon",
+    ".wasm": "application/wasm",
     ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".woff": "font/woff",
     ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
 }
 
 MAX_BODY = 25 * 1024 * 1024
@@ -301,6 +318,11 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static(path)
             return
 
+        # Read-only project app preview (serves the project's repo working tree, e.g. static web apps)
+        if method == "GET" and path.startswith("/preview/"):
+            self._serve_preview(path)
+            return
+
         if not path.startswith("/api/"):
             self._send_error(404, "not_found", "not found")
             return
@@ -438,6 +460,62 @@ class Handler(BaseHTTPRequestHandler):
         with open(full, "rb") as fh:
             data = fh.read()
         ctype = CONTENT_TYPES.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
+        self._send_bytes(200, data, ctype)
+
+    def _serve_preview(self, path: str) -> None:
+        """Serve a project's repo working tree read-only at /preview/<project_id>/<path>.
+
+        No auth: same visibility as the static UI (read-only project output, LAN/internal deployment).
+        Never serves .git or anything outside the project's repo_path.
+        """
+        rest = path[len("/preview/"):]
+        parts = rest.split("/", 1)
+        try:
+            project_id = int(parts[0])
+        except (TypeError, ValueError):
+            self._send_error(404, "not_found", "project preview not found")
+            return
+        rel = unquote(parts[1]) if len(parts) > 1 else ""
+        if "\\" in rel or "\x00" in rel:
+            self._send_error(400, "invalid_path", "invalid preview path")
+            return
+        row = self._conn().execute("SELECT id, repo_path FROM projects WHERE id=?", (project_id,)).fetchone()
+        if row is None or not str(row["repo_path"] or "").strip():
+            self._send_error(404, "not_found", "project preview is not available")
+            return
+        repo = os.path.realpath(str(row["repo_path"]))
+        if not os.path.isdir(repo):
+            self._send_error(404, "not_found", "project repository not found")
+            return
+        segments = [seg for seg in rel.lstrip("/").split("/") if seg not in ("", ".")]
+        if any(seg == ".." or seg == ".git" for seg in segments):
+            self._send_error(403, "forbidden", "path is not served in project preview")
+            return
+        target = os.path.realpath(os.path.join(repo, *segments)) if segments else repo
+        try:
+            inside = os.path.commonpath([repo, target]) == repo
+        except ValueError:
+            inside = False
+        if not inside:
+            self._send_error(403, "forbidden", "path is not served in project preview")
+            return
+        if os.path.isdir(target):
+            target = os.path.join(target, "index.html")
+        if not os.path.isfile(target):
+            # SPA-style fallback to root index.html for extensionless routes
+            root_index = os.path.join(repo, "index.html")
+            if segments and "." not in segments[-1] and os.path.isfile(root_index):
+                target = root_index
+            else:
+                self._send_error(404, "not_found", "preview file not found")
+                return
+        try:
+            with open(target, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            self._send_error(404, "not_found", "preview file not found")
+            return
+        ctype = CONTENT_TYPES.get(os.path.splitext(target)[1].lower(), "application/octet-stream")
         self._send_bytes(200, data, ctype)
 
     # -- actors -----------------------------------------------------------
