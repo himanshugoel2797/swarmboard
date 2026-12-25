@@ -344,7 +344,7 @@ class ToolRegistry:
             from . import browser as browser_mod
             tools.append(browser_mod.tool_schema())
             tools.append(_schema("browser_open", "Open a URL in headless browser, capture DOM/title/console errors and a screenshot artifact.", {"url": {"type": "string"}, "width": {"type": "integer"}, "height": {"type": "integer"}}, ["url"]))
-        if self.role in ("builder", "reviewer", "both"):
+        if self.role in ("builder", "reviewer", "both", "planner"):
             tools.append(_schema("finish_task", "Finish the current work attempt with a concise summary of what changed and tests run.", {"summary": {"type": "string"}}, ["summary"]))
         if self.role in ("reviewer", "both"):
             tools.append(

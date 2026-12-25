@@ -51,6 +51,10 @@ class AutonomyPolicyTest(unittest.TestCase):
         plan_card_id = plan["plan_card"]["id"]
         # planner tool registry scoped to the plan card
         reg = tools.ToolRegistry(self.conn, self.planner, self.tmp.name, role="planner", sandbox_config=sandbox.SandboxConfig(mode="unprivileged"), source_card_id=plan_card_id)
+        names = [t["function"]["name"] for t in reg.schemas()]
+        self.assertIn("finish_task", names)
+        self.assertNotIn("submit_review", names)
+        self.assertIn("board_create_task", names)
         ok, out = reg.execute("board_create_task", {"project_id": proj["id"], "title": "Task under supervision", "description": "d", "acceptance_criteria": "a", "verification_instructions": "v"})
         self.assertTrue(ok, out)
         import json as _json
