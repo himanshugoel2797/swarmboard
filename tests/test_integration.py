@@ -228,5 +228,24 @@ class IntegrationTest(unittest.TestCase):
         self.assertGreaterEqual(log.count("swarmboard: card #"), 2)
 
 
+    def test_retry_after_failed_integration_reuses_record(self):
+        proj, board, repo = self._project("RetryInt", autonomy="semi_auto")
+        task = service.create_card(self.conn, self.op, board["id"], "Retry integrate", acceptance_criteria="a", verification_instructions="v", status="Pending")
+        detail = self._run_work_and_review(task["id"], {"retry.txt": "ok\n"})
+        self.assertEqual(detail["status"], "Done")
+        # make repo dirty -> integration fails
+        with open(os.path.join(repo, "dirty.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dirty\n")
+        r1 = service.integrate_card(self.conn, self.op, task["id"], self.storage)
+        self.assertEqual(r1["integration"]["status"], "failed")
+        self.assertIn("repo_dirty", r1["integration"]["error"])
+        os.remove(os.path.join(repo, "dirty.txt"))
+        # retry succeeds and reuses the same integration row (no UNIQUE violation)
+        r2 = service.integrate_card(self.conn, self.op, task["id"], self.storage)
+        self.assertEqual(r2["integration"]["status"], "integrated", r2["integration"])
+        self.assertEqual(r2["integration"]["id"], r1["integration"]["id"])
+        self.assertTrue(os.path.isfile(os.path.join(repo, "retry.txt")))
+
+
 if __name__ == "__main__":
     unittest.main()

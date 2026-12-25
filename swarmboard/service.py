@@ -3708,11 +3708,17 @@ def integrate_card(conn: sqlite3.Connection, actor: sqlite3.Row, card_id: int, s
             raise ApiError(409, "no_builder_attempt", "card has no succeeded builder attempt to integrate")
         board = _get_board_row(conn, int(card["board_id"]))
         project = _get_project_row(conn, int(board["project_id"]))
-        cur = conn.execute(
-            "INSERT INTO integrations (card_id, attempt_id, project_id, target_branch, status, policy, created_at) VALUES (?,?,?,?,?,?,?)",
-            (int(card_id), int(builder["id"]), int(project["id"]), str(project["merge_target"] or project["base_branch"] or "main"), "pending", "human_approval", db.now()),
-        )
-        integ = conn.execute("SELECT * FROM integrations WHERE id=?", (int(cur.lastrowid),)).fetchone()
+        # retry: reuse an existing integration row for the same builder attempt (UNIQUE(card_id, attempt_id))
+        same = conn.execute("SELECT * FROM integrations WHERE card_id=? AND attempt_id=?", (int(card_id), int(builder["id"]))).fetchone()
+        if same is not None:
+            integ = _update_integration(conn, int(same["id"]), status="pending", policy="human_approval", error=None, branch=None, commit_sha=None, files_changed="[]", diff_sha256=None, actor_id=None, integrated_at=None)
+            _record_integration_event(conn, integ, actor["id"], "integration_retry_requested", {"policy": "human_approval"})
+        else:
+            cur = conn.execute(
+                "INSERT INTO integrations (card_id, attempt_id, project_id, target_branch, status, policy, created_at) VALUES (?,?,?,?,?,?,?)",
+                (int(card_id), int(builder["id"]), int(project["id"]), str(project["merge_target"] or project["base_branch"] or "main"), "pending", "human_approval", db.now()),
+            )
+            integ = conn.execute("SELECT * FROM integrations WHERE id=?", (int(cur.lastrowid),)).fetchone()
     if integ["status"] == "integrated":
         return {"integration": _integration_public(integ), "card": _card_public(conn, card)}
     if integ["status"] == "pending" and integ["commit_sha"] and integ["branch"]:
